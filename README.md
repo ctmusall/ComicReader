@@ -33,6 +33,10 @@ A desktop comic book reader and library manager for Windows and Linux, written i
 - Touch mode turns on automatically and enlarges hit targets
 - Tap zones, swipe or drag to turn pages, pinch zoom, and long-press for context menus
 
+## Download
+
+Prebuilt Windows and Linux binaries are on the [Releases](https://github.com/ctmusall/ComicReader/releases) page.
+
 ## Building
 
 Requires Rust 1.88 or newer (edition 2024, let-chains) and a C/C++ compiler. SQLite and unrar are compiled from source.
@@ -83,6 +87,8 @@ cargo clippy --all-targets
 | `src/meta.rs` | `ComicInfo.xml` reading and writing, and file-name parsing |
 | `src/sources/` | Online sources (`Source` trait) and the shared downloader |
 | `src/browse.rs`, `src/downloads.rs` | Browse/series views and the Downloads page |
+
+CI (`.github/workflows/build.yml`) builds and tests every push on Windows and Linux. To publish a release, bump `version` in `Cargo.toml`, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
 
 To add another site, implement the `Source` trait in `src/sources/` and register it in `sources::all()`.
 
