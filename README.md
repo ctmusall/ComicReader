@@ -1,0 +1,91 @@
+# ComicReader
+
+A desktop comic book reader and library manager for Windows and Linux, written in Rust with [egui](https://github.com/emilk/egui).
+
+## Features
+
+**Reader**
+- CBZ/ZIP, CBR/RAR, PDF, image-based EPUB, and plain folders of images
+- Single page, dual page, and dual page with the cover on its own
+- Right-to-left reading for manga
+- 3D page curl that follows your mouse or finger, plus slide or no animation
+- Pinch, Ctrl+scroll or double-tap to zoom; drag to pan; "Fit page" and "Fit width"
+- Pages are decoded at the window's real size, so they stay sharp in fullscreen
+- Toolbars hide while you read. Hover near the top or bottom edge, swipe in from it, or tap the center to show them.
+- Keyboard: arrows, PgUp/PgDn, Space, Home/End, F11 for fullscreen, Esc to go back
+
+**Library**
+- Import files or whole folders, or rescan your library folder
+- Reads `ComicInfo.xml` metadata and falls back to parsing file names (`Series (Year) #N`)
+- Metadata editor, which can also write `ComicInfo.xml` back into a CBZ
+- Read/unread state and per-comic progress, plus a "Continue reading" row
+- Filter by Unread / Reading / Read / Downloaded, and search
+- Browse by Series, Writers, Artists, Publishers, Genres or Years
+- Everything works offline
+
+**Browse and download**
+- Browse and search [GetComics](https://getcomics.org/) through its WordPress API
+- One-click downloads go straight into the library. Packs are unpacked into separate issues.
+- A Downloads page to queue, cancel and retry downloads
+- Links that need a browser (file hosts with captchas or wait pages) open in your default browser
+
+**Touch**
+- Touch mode turns on automatically and enlarges hit targets
+- Tap zones, swipe or drag to turn pages, pinch zoom, and long-press for context menus
+
+## Building
+
+Requires Rust 1.88 or newer (edition 2024, let-chains) and a C/C++ compiler. SQLite and unrar are compiled from source.
+
+```sh
+cargo build --release
+```
+
+The binary is `target/release/ComicReader` (`.exe` on Windows).
+
+### Linux
+
+Building natively works the same way: install `build-essential` and Rust, then run `cargo build --release`. Running it needs an X11 or Wayland session and Vulkan or OpenGL drivers.
+
+On Windows you can build the Linux binary through WSL:
+
+```powershell
+.\build-linux.ps1            # uses the "Debian" distro by default
+.\build-linux.ps1 -Distro Ubuntu
+```
+
+The output goes to `dist/linux/ComicReader`.
+
+### PDF support
+
+PDF rendering uses [pdfium](https://pdfium.googlesource.com/pdfium/). Download a prebuilt library from [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) and put `pdfium.dll` (Windows) or `libpdfium.so` (Linux) next to the executable. Without it, PDFs show an error and everything else works. Settings shows whether the library was found.
+
+## Usage
+
+- `ComicReader path/to/comic.cbz` adds the file to the library and opens it. This also works as the target of "Open with".
+- Data (library database and cover cache): `%APPDATA%\ComicReader` on Windows, `$XDG_DATA_HOME/ComicReader` or `~/.local/share/ComicReader` on Linux.
+- Downloads go to `~/Comics` (`%USERPROFILE%\Comics` on Windows). You can change this in Settings.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets
+```
+
+| Path | Contents |
+|---|---|
+| `src/main.rs` | App shell, views, settings, background message handling, download worker |
+| `src/reader/` | Reader view; `curl.rs` holds the page-curl geometry |
+| `src/formats/` | Archive formats (CBZ, CBR, PDF, EPUB, folders) |
+| `src/library.rs` | Library grid, grouping, details panel, metadata editor |
+| `src/db.rs` | SQLite schema, migrations and queries |
+| `src/meta.rs` | `ComicInfo.xml` reading and writing, and file-name parsing |
+| `src/sources/` | Online sources (`Source` trait) and the shared downloader |
+| `src/browse.rs`, `src/downloads.rs` | Browse/series views and the Downloads page |
+
+To add another site, implement the `Source` trait in `src/sources/` and register it in `sources::all()`.
+
+## Disclaimer
+
+ComicReader is a reader and library tool. You are responsible for making sure you have the right to download and read the content you use with it.
