@@ -1,0 +1,544 @@
+//! Library view: offline grid of local comics, filters, import, metadata editing.
+
+use crate::db::Comic;
+use crate::{app_dir, App};
+use egui::{Color32, Rect, Sense, Vec2, pos2, vec2};
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Filter {
+    #[default]
+    All,
+    Unread,
+    Reading,
+    Read,
+    Downloaded,
+}
+
+/// How the library is browsed: every comic, or grouped by a metadata field.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum GroupBy {
+    #[default]
+    Comics,
+    Series,
+    Writers,
+    Artists,
+    Publishers,
+    Genres,
+    Years,
+}
+
+const UNKNOWN: &str = "Unknown";
+
+/// The groups a comic belongs to. Multi-value fields ("A, B") put it in several groups.
+fn group_keys(c: &Comic, g: GroupBy) -> Vec<String> {
+    let split = |s: &str| s.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>();
+    let keys = match g {
+        GroupBy::Comics => return vec![],
+        GroupBy::Series => vec![c.series.clone()],
+        GroupBy::Writers => split(&c.writer),
+        GroupBy::Artists => split(&c.penciller),
+        GroupBy::Publishers => vec![c.publisher.clone()],
+        GroupBy::Genres => split(&c.genres),
+        GroupBy::Years => vec![c.year.clone()],
+    };
+    let keys: Vec<String> = keys.into_iter().filter(|k| !k.trim().is_empty()).collect();
+    if keys.is_empty() { vec![UNKNOWN.into()] } else { keys }
+}
+
+/// Group name -> indices into `comics`, sorted by name (naturally; years newest first), "Unknown" last.
+fn build_groups(comics: &[Comic], shown: &[usize], g: GroupBy) -> Vec<(String, Vec<usize>)> {
+    let mut map: std::collections::HashMap<String, Vec<usize>> = Default::default();
+    for &i in shown {
+        for k in group_keys(&comics[i], g) {
+            map.entry(k).or_default().push(i);
+        }
+    }
+    let mut groups: Vec<_> = map.into_iter().collect();
+    groups.sort_by(|a, b| {
+        let by_name = crate::formats::natural_cmp(&a.0, &b.0);
+        (a.0 == UNKNOWN).cmp(&(b.0 == UNKNOWN)).then(if g == GroupBy::Years { by_name.reverse() } else { by_name })
+    });
+    groups
+}
+
+#[derive(Default)]
+pub struct LibraryState {
+    search: String,
+    filter: Filter,
+    group_by: GroupBy,
+    /// Group currently opened (e.g. one series); `None` shows the list of groups.
+    group: Option<String>,
+    selected: Option<i64>,
+    edit: Option<Comic>,
+    write_to_file: bool,
+    confirm_remove: Option<i64>,
+}
+
+enum Action {
+    Open(i64),
+    Select(i64),
+    SetRead(i64, bool),
+    Edit(i64),
+    ShowInFolder(i64),
+    Remove(i64),
+}
+
+const CARD: Vec2 = vec2(150.0, 268.0);
+const COVER_H: f32 = 220.0;
+/// Covers decoded per frame, so scrolling a big library stays smooth.
+const COVER_LOADS_PER_FRAME: usize = 6;
+
+fn matches(c: &Comic, filter: Filter, q: &str) -> bool {
+    let state_ok = match filter {
+        Filter::All => true,
+        Filter::Unread => !c.read && c.last_page == 0,
+        Filter::Reading => !c.read && c.last_page > 0,
+        Filter::Read => c.read,
+        Filter::Downloaded => c.downloaded,
+    };
+    state_ok
+        && (q.is_empty()
+            || [&c.series, &c.title, &c.publisher, &c.genres, &c.writer, &c.number]
+                .iter()
+                .any(|f| f.to_lowercase().contains(q)))
+}
+
+impl App {
+    pub fn library_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut actions = Vec::new();
+
+        egui::Panel::top("lib_tools").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.lib.search).hint_text("Search title, series, publisher, genre…").desired_width(260.0));
+                ui.separator();
+                for (f, label) in [
+                    (Filter::All, "All"),
+                    (Filter::Unread, "Unread"),
+                    (Filter::Reading, "Reading"),
+                    (Filter::Read, "Read"),
+                    (Filter::Downloaded, "Downloaded"),
+                ] {
+                    ui.selectable_value(&mut self.lib.filter, f, label);
+                }
+                ui.separator();
+                let before = self.lib.group_by;
+                egui::ComboBox::from_id_salt("group_by").selected_text(format!("View: {:?}", self.lib.group_by)).show_ui(ui, |ui| {
+                    for g in [GroupBy::Comics, GroupBy::Series, GroupBy::Writers, GroupBy::Artists, GroupBy::Publishers, GroupBy::Genres, GroupBy::Years] {
+                        ui.selectable_value(&mut self.lib.group_by, g, format!("{g:?}"));
+                    }
+                });
+                if before != self.lib.group_by {
+                    self.lib.group = None;
+                }
+                ui.separator();
+                if ui.button("Import files…").clicked()
+                    && let Some(files) = rfd::FileDialog::new()
+                        .add_filter("Comics", crate::formats::BOOK_EXTS)
+                        .pick_files()
+                {
+                    self.import_paths(files, &ctx);
+                }
+                if ui.button("Import folder…").clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.import_paths(crate::import::find_books(&dir), &ctx);
+                }
+                if ui.button("Rescan library folder").clicked() {
+                    let dir = self.lib_dir.clone();
+                    self.import_paths(crate::import::find_books(&dir), &ctx);
+                }
+            });
+        });
+
+        // Details panel for the selected comic: every context-menu action is also a button here.
+        if let Some(sel) = self.lib.selected.and_then(|id| self.comics.iter().find(|c| c.id == id).cloned()) {
+            egui::Panel::right("details").default_size(300.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading(sel.display_title());
+                        if ui.button("Close").clicked() {
+                            self.lib.selected = None;
+                        }
+                    });
+                    if let Some(Some(tex)) = self.covers.get(&sel.id) {
+                        let size = tex.size_vec2() * (260.0 / tex.size_vec2().x).min(1.0);
+                        ui.image((tex.id(), size));
+                    }
+                    action_buttons(ui, &sel, &mut actions);
+                    ui.separator();
+                    egui::Grid::new("meta").num_columns(2).show(ui, |ui| {
+                        for (k, v) in [
+                            ("Series", &sel.series),
+                            ("Number", &sel.number),
+                            ("Publisher", &sel.publisher),
+                            ("Year", &sel.year),
+                            ("Writer", &sel.writer),
+                            ("Artist", &sel.penciller),
+                            ("Genres", &sel.genres),
+                            ("Format", &sel.format),
+                        ] {
+                            if !v.is_empty() {
+                                ui.label(k);
+                                ui.label(v.as_str());
+                                ui.end_row();
+                            }
+                        }
+                        ui.label("Progress");
+                        ui.label(if sel.read { "Read".to_string() } else { format!("Page {} / {}", sel.last_page + 1, sel.page_count) });
+                        ui.end_row();
+                    });
+                    if !sel.summary.is_empty() {
+                        ui.separator();
+                        ui.label(&sel.summary);
+                    }
+                    ui.separator();
+                    ui.small(&sel.path);
+                });
+            });
+        }
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            let q = self.lib.search.to_lowercase();
+            let mut shown: Vec<usize> = (0..self.comics.len()).filter(|&i| matches(&self.comics[i], self.lib.filter, &q)).collect();
+            if self.comics.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label("Your library is empty.\nImport CBZ / CBR / PDF / EPUB files, or download issues from Browse.");
+                });
+                return;
+            }
+
+            // Continue reading strip.
+            let mut reading: Vec<&Comic> = self.comics.iter().filter(|c| !c.read && c.last_page > 0).collect();
+            reading.sort_by_key(|c| std::cmp::Reverse(c.read_at));
+            let reading: Vec<Comic> = reading.into_iter().take(12).cloned().collect();
+            let mut loads = 0;
+
+            // Grouped views: the list of groups, or the comics of the opened group.
+            if self.lib.group_by != GroupBy::Comics {
+                match self.lib.group.clone() {
+                    None => {
+                        let groups = build_groups(&self.comics, &shown, self.lib.group_by);
+                        if let Some(name) = self.group_grid(ui, &groups, &mut loads) {
+                            self.lib.group = Some(name);
+                        }
+                        return;
+                    }
+                    Some(name) => {
+                        shown.retain(|&i| group_keys(&self.comics[i], self.lib.group_by).contains(&name));
+                        ui.horizontal(|ui| {
+                            if ui.button(format!("‹ All {:?}", self.lib.group_by).to_lowercase()).clicked() {
+                                self.lib.group = None;
+                            }
+                            ui.heading(&name);
+                            let unread = shown.iter().filter(|&&i| !self.comics[i].read).count();
+                            ui.weak(format!("{} comics · {unread} unread", shown.len()));
+                        });
+                        ui.separator();
+                    }
+                }
+            }
+
+            if !reading.is_empty() && self.lib.filter == Filter::All && q.is_empty() && self.lib.group_by == GroupBy::Comics {
+                ui.strong("Continue reading");
+                egui::ScrollArea::horizontal().id_salt("continue").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for c in &reading {
+                            self.card(ui, c, &mut loads, &mut actions);
+                        }
+                    });
+                });
+                ui.separator();
+            }
+
+            let cols = ((ui.available_width() + 8.0) / (CARD.x + 8.0)).floor().max(1.0) as usize;
+            let rows = shown.len().div_ceil(cols);
+            egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, CARD.y + 8.0, rows, |ui, range| {
+                for row in range {
+                    ui.horizontal(|ui| {
+                        for &i in shown.iter().skip(row * cols).take(cols) {
+                            let c = self.comics[i].clone();
+                            self.card(ui, &c, &mut loads, &mut actions);
+                        }
+                    });
+                }
+            });
+        });
+
+        self.metadata_editor(&ctx);
+        self.remove_dialog(&ctx);
+
+        for a in actions {
+            match a {
+                Action::Open(id) => self.open_comic(&ctx, id),
+                Action::Select(id) => self.lib.selected = Some(id),
+                Action::SetRead(id, r) => {
+                    self.db.set_read(id, r);
+                    self.comics_dirty = true;
+                }
+                Action::Edit(id) => {
+                    self.lib.edit = self.comics.iter().find(|c| c.id == id).cloned();
+                    self.lib.write_to_file = false;
+                }
+                Action::ShowInFolder(id) => {
+                    if let Some(c) = self.comics.iter().find(|c| c.id == id) {
+                        let path = std::path::Path::new(&c.path);
+                        let _ = if cfg!(windows) {
+                            std::process::Command::new("explorer").arg(format!("/select,{}", c.path)).spawn()
+                        } else {
+                            // No portable "select file" on Linux; open the containing folder.
+                            std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn()
+                        };
+                    }
+                }
+                Action::Remove(id) => self.lib.confirm_remove = Some(id),
+            }
+        }
+    }
+
+    /// Grid of group cards (cover of the group's first comic, name, counts). Returns the clicked group.
+    fn group_grid(&mut self, ui: &mut egui::Ui, groups: &[(String, Vec<usize>)], loads: &mut usize) -> Option<String> {
+        if groups.is_empty() {
+            ui.label("Nothing matches.");
+            return None;
+        }
+        let mut clicked = None;
+        let cols = ((ui.available_width() + 8.0) / (CARD.x + 8.0)).floor().max(1.0) as usize;
+        let rows = groups.len().div_ceil(cols);
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, CARD.y + 8.0, rows, |ui, range| {
+            for row in range {
+                ui.horizontal(|ui| {
+                    for (name, members) in groups.iter().skip(row * cols).take(cols) {
+                        let (rect, resp) = ui.allocate_exact_size(CARD, Sense::click());
+                        if !ui.is_rect_visible(rect) {
+                            continue;
+                        }
+                        let cover_rect = Rect::from_min_size(rect.min, vec2(CARD.x, COVER_H));
+                        let painter = ui.painter_at(rect.expand2(vec2(0.0, 6.0)));
+                        // Stacked look: a second card edge behind the cover.
+                        painter.rect_filled(cover_rect.translate(vec2(4.0, -4.0)), 4.0, Color32::from_gray(60));
+                        painter.rect_filled(cover_rect, 4.0, Color32::from_gray(40));
+                        let first = self.comics[members[0]].id;
+                        if let Some(tex) = self.cover(ui.ctx(), first, loads) {
+                            let s = tex.size_vec2();
+                            let scale = (cover_rect.width() / s.x).min(cover_rect.height() / s.y);
+                            painter.image(tex.id(), Rect::from_center_size(cover_rect.center(), s * scale), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                        }
+                        if resp.hovered() {
+                            painter.rect_stroke(cover_rect, 4.0, egui::Stroke::new(2.0, ui.visuals().selection.bg_fill), egui::StrokeKind::Inside);
+                        }
+                        let unread = members.iter().filter(|&&i| !self.comics[i].read).count();
+                        let text_rect = Rect::from_min_max(pos2(rect.left(), cover_rect.bottom() + 4.0), rect.max);
+                        let title = painter.layout(name.clone(), egui::FontId::proportional(13.0), ui.visuals().strong_text_color(), CARD.x);
+                        let h = title.size().y;
+                        let p = painter.with_clip_rect(text_rect);
+                        p.galley(text_rect.min, title, Color32::WHITE);
+                        let sub = painter.layout(format!("{} · {unread} unread", members.len()), egui::FontId::proportional(11.0), ui.visuals().weak_text_color(), CARD.x);
+                        p.galley(text_rect.min + vec2(0.0, h + 2.0), sub, Color32::WHITE);
+                        if resp.on_hover_text(name).clicked() {
+                            clicked = Some(name.clone());
+                        }
+                    }
+                });
+            }
+        });
+        clicked
+    }
+
+    fn cover(&mut self, ctx: &egui::Context, id: i64, loads: &mut usize) -> Option<egui::TextureHandle> {
+        if let Some(t) = self.covers.get(&id) {
+            return t.clone();
+        }
+        if *loads >= COVER_LOADS_PER_FRAME {
+            ctx.request_repaint();
+            return None;
+        }
+        *loads += 1;
+        let tex = std::fs::read(app_dir().join("covers").join(format!("{id}.jpg")))
+            .ok()
+            .and_then(|b| image::load_from_memory(&b).ok())
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let ci = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+                ctx.load_texture(format!("cover-{id}"), ci, egui::TextureOptions::LINEAR)
+            });
+        self.covers.insert(id, tex.clone());
+        tex
+    }
+
+    fn card(&mut self, ui: &mut egui::Ui, c: &Comic, loads: &mut usize, actions: &mut Vec<Action>) {
+        let (rect, resp) = ui.allocate_exact_size(CARD, Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let cover_rect = Rect::from_min_size(rect.min, vec2(CARD.x, COVER_H));
+        let painter = ui.painter_at(rect);
+        let selected = self.lib.selected == Some(c.id);
+        painter.rect_filled(cover_rect, 4.0, Color32::from_gray(40));
+        if let Some(tex) = self.cover(ui.ctx(), c.id, loads) {
+            let s = tex.size_vec2();
+            let scale = (cover_rect.width() / s.x).min(cover_rect.height() / s.y);
+            let r = Rect::from_center_size(cover_rect.center(), s * scale);
+            painter.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        // Progress bar / read badge.
+        if c.read {
+            let badge = Rect::from_min_size(cover_rect.right_top() + vec2(-46.0, 6.0), vec2(40.0, 20.0));
+            painter.rect_filled(badge, 4.0, Color32::from_rgb(40, 140, 70));
+            painter.text(badge.center(), egui::Align2::CENTER_CENTER, "Read", egui::FontId::proportional(12.0), Color32::WHITE);
+        } else if c.last_page > 0 && c.page_count > 0 {
+            let frac = (c.last_page + 1) as f32 / c.page_count as f32;
+            let bar = Rect::from_min_size(cover_rect.left_bottom() - vec2(0.0, 5.0), vec2(CARD.x, 5.0));
+            painter.rect_filled(bar, 0.0, Color32::from_black_alpha(160));
+            painter.rect_filled(Rect::from_min_size(bar.min, vec2(CARD.x * frac, 5.0)), 0.0, Color32::from_rgb(70, 140, 230));
+        }
+        if resp.hovered() || selected {
+            painter.rect_stroke(cover_rect, 4.0, egui::Stroke::new(2.0, ui.visuals().selection.bg_fill), egui::StrokeKind::Inside);
+        }
+        let text_rect = Rect::from_min_max(pos2(rect.left(), cover_rect.bottom() + 4.0), rect.max);
+        let galley = painter.layout(c.display_title(), egui::FontId::proportional(13.0), ui.visuals().text_color(), CARD.x);
+        painter.with_clip_rect(text_rect).galley(text_rect.min, galley, Color32::WHITE);
+
+        let resp = resp.on_hover_text(c.display_title());
+        if resp.clicked() {
+            actions.push(Action::Open(c.id));
+        }
+        // Right-click or long-press (touch).
+        resp.context_menu(|ui| {
+            if ui.button("Details").clicked() {
+                actions.push(Action::Select(c.id));
+                ui.close();
+            }
+            action_buttons(ui, c, actions);
+        });
+    }
+
+    fn metadata_editor(&mut self, ctx: &egui::Context) {
+        let Some(edit) = &mut self.lib.edit else { return };
+        let mut open = true;
+        let mut save = false;
+        let is_cbz = matches!(edit.format.as_str(), "cbz" | "zip");
+        egui::Window::new("Edit metadata").open(&mut open).collapsible(false).resizable(true).default_width(460.0).show(ctx, |ui| {
+            egui::Grid::new("edit").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                for (k, v) in [
+                    ("Series", &mut edit.series),
+                    ("Number", &mut edit.number),
+                    ("Title", &mut edit.title),
+                    ("Publisher", &mut edit.publisher),
+                    ("Year", &mut edit.year),
+                    ("Writer", &mut edit.writer),
+                    ("Artist", &mut edit.penciller),
+                    ("Genres", &mut edit.genres),
+                ] {
+                    ui.label(k);
+                    ui.add(egui::TextEdit::singleline(v).desired_width(320.0));
+                    ui.end_row();
+                }
+                ui.label("Summary");
+                ui.add(egui::TextEdit::multiline(&mut edit.summary).desired_width(320.0).desired_rows(4));
+                ui.end_row();
+            });
+            ui.add_enabled(is_cbz, egui::Checkbox::new(&mut self.lib.write_to_file, "Also write ComicInfo.xml into the CBZ file"));
+            ui.horizontal(|ui| {
+                save = ui.button("Save").clicked();
+            });
+        });
+        if save {
+            let c = edit.clone();
+            match self.db.update_comic(&c) {
+                Ok(()) => self.status = "Metadata saved.".into(),
+                Err(e) => self.status = format!("Save failed: {e}"),
+            }
+            if self.lib.write_to_file && is_cbz
+                && let Err(e) = crate::meta::write_to_zip(std::path::Path::new(&c.path), &c.to_info())
+            {
+                self.status = format!("Saved to library, but writing the file failed: {e}");
+            }
+            self.comics_dirty = true;
+            self.lib.edit = None;
+        } else if !open {
+            self.lib.edit = None;
+        }
+    }
+
+    fn remove_dialog(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.lib.confirm_remove else { return };
+        let Some(c) = self.comics.iter().find(|c| c.id == id).cloned() else {
+            self.lib.confirm_remove = None;
+            return;
+        };
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("remove")).show(ctx, |ui| {
+            ui.heading(format!("Remove {}?", c.display_title()));
+            ui.label("Removing from the library keeps the file on disk.");
+            ui.label("Deleting the file is permanent and cannot be undone.");
+            ui.horizontal(|ui| {
+                if ui.button("Remove from library").clicked() {
+                    choice = Some(false);
+                }
+                if ui.button(egui::RichText::new("Remove and delete file").color(Color32::from_rgb(230, 90, 80))).clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    self.lib.confirm_remove = None;
+                }
+            });
+        });
+        if let Some(delete_file) = choice {
+            if delete_file {
+                let p = std::path::Path::new(&c.path);
+                let res = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+                if let Err(e) = res {
+                    self.status = format!("Could not delete {}: {e}", c.path);
+                }
+            }
+            self.db.remove_comic(id);
+            let _ = std::fs::remove_file(app_dir().join("covers").join(format!("{id}.jpg")));
+            self.covers.remove(&id);
+            if self.lib.selected == Some(id) {
+                self.lib.selected = None;
+            }
+            self.lib.confirm_remove = None;
+            self.comics_dirty = true;
+        }
+    }
+}
+
+fn action_buttons(ui: &mut egui::Ui, c: &Comic, actions: &mut Vec<Action>) {
+    let mut clicked = |ui: &mut egui::Ui, label: &str, a: Action| {
+        if ui.button(label).clicked() {
+            actions.push(a);
+            ui.close();
+        }
+    };
+    clicked(ui, if c.last_page > 0 && !c.read { "Continue reading" } else { "Read" }, Action::Open(c.id));
+    if c.read {
+        clicked(ui, "Mark as unread", Action::SetRead(c.id, false));
+    } else {
+        clicked(ui, "Mark as read", Action::SetRead(c.id, true));
+    }
+    clicked(ui, "Edit metadata…", Action::Edit(c.id));
+    clicked(ui, "Show in folder", Action::ShowInFolder(c.id));
+    clicked(ui, "Remove…", Action::Remove(c.id));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn comic(series: &str, writer: &str, year: &str) -> Comic {
+        Comic { series: series.into(), writer: writer.into(), year: year.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn groups_split_multi_value_fields_and_put_unknown_last() {
+        let comics = vec![comic("Saga", "Brian K. Vaughan", "2012"), comic("Paper Girls", "Brian K. Vaughan, Cliff Chiang", "2015"), comic("", "", "")];
+        let all: Vec<usize> = (0..comics.len()).collect();
+        let writers = build_groups(&comics, &all, GroupBy::Writers);
+        let names: Vec<&str> = writers.iter().map(|g| g.0.as_str()).collect();
+        assert_eq!(names, ["Brian K. Vaughan", "Cliff Chiang", "Unknown"]);
+        assert_eq!(writers[0].1, [0, 1]);
+        let years: Vec<String> = build_groups(&comics, &all, GroupBy::Years).into_iter().map(|g| g.0).collect();
+        assert_eq!(years, ["2015", "2012", "Unknown"]);
+    }
+}

@@ -1,0 +1,141 @@
+//! Downloads page: every queued, running, failed, cancelled and finished download.
+
+use crate::{App, DlState};
+use egui::Color32;
+
+enum Action {
+    Cancel(String),
+    Retry(String),
+    Read(String),
+    Forget(String),
+    CancelAll,
+    ClearFinished,
+}
+
+impl App {
+    pub(crate) fn dl_state(&self, key: &str) -> Option<&DlState> {
+        self.downloads.iter().find(|e| e.key == key).map(|e| &e.state)
+    }
+
+    pub(crate) fn set_dl(&mut self, key: &str, state: DlState) {
+        if let Some(e) = self.downloads.iter_mut().find(|e| e.key == key) {
+            e.state = state;
+        }
+    }
+
+    /// Cancel a queued or running download. The worker skips or aborts it; a partial file is deleted.
+    pub fn cancel_download(&mut self, key: &str) {
+        if self.dl_state(key).is_some_and(DlState::active) {
+            self.cancelled.lock().unwrap().insert(key.to_string());
+            self.set_dl(key, DlState::Cancelled);
+        }
+    }
+
+    pub fn downloads_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut actions = Vec::new();
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.heading("Downloads");
+            let active = self.downloads.iter().filter(|d| d.state.active()).count();
+            ui.horizontal(|ui| {
+                ui.label(format!("{active} active · {} total", self.downloads.len()));
+                if ui.add_enabled(active > 0, egui::Button::new("Cancel all")).clicked() {
+                    actions.push(Action::CancelAll);
+                }
+                if ui.button("Clear finished").clicked() {
+                    actions.push(Action::ClearFinished);
+                }
+            });
+            ui.separator();
+            if self.downloads.is_empty() {
+                ui.weak("Nothing downloaded yet. Use Download on a comic in Browse.");
+            }
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                for e in &self.downloads {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(&e.issue.title);
+                            ui.weak(&e.series.title);
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let key = e.key.clone();
+                            match &e.state {
+                                DlState::Queued => {
+                                    if ui.button("Cancel").clicked() {
+                                        actions.push(Action::Cancel(key));
+                                    }
+                                    ui.label("Queued");
+                                }
+                                DlState::Running(d, t) => {
+                                    if ui.button("Cancel").clicked() {
+                                        actions.push(Action::Cancel(key));
+                                    }
+                                    let mb = |b: usize| b as f32 / 1_048_576.0;
+                                    let (frac, text) = if *t > 0 {
+                                        (*d as f32 / *t as f32, format!("{:.0} / {:.0} MB", mb(*d), mb(*t)))
+                                    } else {
+                                        (0.0, format!("{:.0} MB", mb(*d)))
+                                    };
+                                    ui.add(egui::ProgressBar::new(frac).desired_width(160.0).text(text));
+                                }
+                                DlState::Done => {
+                                    if ui.button("Remove from list").clicked() {
+                                        actions.push(Action::Forget(key.clone()));
+                                    }
+                                    if ui.button("Read").clicked() {
+                                        actions.push(Action::Read(key));
+                                    }
+                                    ui.colored_label(Color32::from_rgb(90, 180, 110), "Done");
+                                }
+                                DlState::Failed(err) => {
+                                    if ui.button("Remove from list").clicked() {
+                                        actions.push(Action::Forget(key.clone()));
+                                    }
+                                    if ui.button("Retry").clicked() {
+                                        actions.push(Action::Retry(key));
+                                    }
+                                    ui.colored_label(Color32::from_rgb(230, 120, 100), "Failed").on_hover_text(err);
+                                }
+                                DlState::Cancelled => {
+                                    if ui.button("Remove from list").clicked() {
+                                        actions.push(Action::Forget(key.clone()));
+                                    }
+                                    if ui.button("Retry").clicked() {
+                                        actions.push(Action::Retry(key));
+                                    }
+                                    ui.weak("Cancelled");
+                                }
+                            }
+                        });
+                    });
+                    ui.separator();
+                }
+            });
+        });
+
+        for a in actions {
+            match a {
+                Action::Cancel(k) => self.cancel_download(&k),
+                Action::CancelAll => {
+                    let keys: Vec<String> = self.downloads.iter().filter(|d| d.state.active()).map(|d| d.key.clone()).collect();
+                    for k in keys {
+                        self.cancel_download(&k);
+                    }
+                }
+                Action::Retry(k) => {
+                    if let Some(e) = self.downloads.iter().find(|e| e.key == k) {
+                        let (series, issue) = (e.series.clone(), e.issue.clone());
+                        self.queue_download(&series, &issue);
+                    }
+                }
+                Action::Read(k) => {
+                    if let Some(id) = self.db.comic_by_source_key(&k) {
+                        self.open_comic(&ctx, id);
+                    }
+                }
+                Action::Forget(k) => self.downloads.retain(|e| e.key != k),
+                Action::ClearFinished => self.downloads.retain(|e| e.state.active()),
+            }
+        }
+    }
+}

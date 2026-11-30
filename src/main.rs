@@ -1,0 +1,612 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod browse;
+mod db;
+mod downloads;
+mod formats;
+mod import;
+mod library;
+mod meta;
+mod reader;
+mod sources;
+
+use db::{Comic, Db, SeriesMeta};
+use egui::{ColorImage, TextureHandle};
+use import::ImportItem;
+use reader::{Reader, ReaderEvent, ReaderSettings};
+use sources::{Issue, ListPage, SeriesInfo};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_title("ComicReader").with_inner_size([1280.0, 860.0]).with_min_inner_size([480.0, 400.0]),
+        ..Default::default()
+    };
+    // `ComicReader <file>` (or "Open with") adds the file to the library and opens it.
+    let open: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
+    eframe::run_native("ComicReader", options, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, open)))))
+}
+
+/// Per-user data folder: %APPDATA%\ComicReader on Windows, $XDG_DATA_HOME (or ~/.local/share)/ComicReader elsewhere.
+pub fn app_dir() -> PathBuf {
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let base = if cfg!(windows) {
+        env("APPDATA")
+    } else {
+        env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share")))
+    };
+    let dir = base.unwrap_or_else(|| PathBuf::from(".")).join("ComicReader");
+    let _ = std::fs::create_dir_all(dir.join("covers"));
+    let _ = std::fs::create_dir_all(dir.join("webcache"));
+    dir
+}
+
+fn default_library_dir() -> PathBuf {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    home.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("Comics")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Library,
+    Browse,
+    Series,
+    Downloads,
+    Reader,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TouchMode {
+    Auto,
+    On,
+    Off,
+}
+
+/// What a finished download contributes beyond the file itself.
+pub struct DownloadContext {
+    series: SeriesInfo,
+    issue: Issue,
+}
+
+enum Msg {
+    Imported(Result<ImportItem, String>, Option<Box<DownloadContext>>),
+    ImportBatchDone,
+    Listing(u64, Result<ListPage, String>),
+    Series(u64, Result<SeriesInfo, String>),
+    Thumb(String, Option<ColorImage>),
+    DlProgress(String, usize, usize),
+    DlFailed(String, String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum DlState {
+    Queued,
+    Running(usize, usize),
+    Failed(String),
+    Cancelled,
+    Done,
+}
+
+impl DlState {
+    fn active(&self) -> bool {
+        matches!(self, DlState::Queued | DlState::Running(..))
+    }
+}
+
+/// One row of the download manager.
+struct DlEntry {
+    key: String,
+    series: SeriesInfo,
+    issue: Issue,
+    state: DlState,
+}
+
+struct DownloadJob {
+    source: &'static dyn sources::Source,
+    series: SeriesInfo,
+    issue: Issue,
+    lib_dir: PathBuf,
+}
+
+pub struct App {
+    db: Db,
+    comics: Vec<Comic>,
+    comics_dirty: bool,
+    view: View,
+    reader: Option<Reader>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    dl_tx: Sender<DownloadJob>,
+    thumb_tx: Sender<String>,
+    status: String,
+    importing: bool,
+
+    // settings
+    lib_dir: PathBuf,
+    touch_mode: TouchMode,
+    touch_seen: bool,
+    touch_applied: Option<bool>,
+    reader_settings: ReaderSettings,
+    fullscreen: bool,
+
+    // library view
+    covers: HashMap<i64, Option<TextureHandle>>,
+    lib: library::LibraryState,
+
+    // browse / series views
+    browse: browse::BrowseState,
+    thumbs: HashMap<String, Option<TextureHandle>>,
+    downloads: Vec<DlEntry>,
+    /// Keys the downloader thread should skip or abort.
+    cancelled: Arc<Mutex<HashSet<String>>>,
+}
+
+impl App {
+    fn new(ctx: &egui::Context, open: Option<PathBuf>) -> App {
+        let db_path = app_dir().join("library.db");
+        let db = Db::open(&db_path).unwrap_or_else(|e| panic!("cannot open {}: {e}", db_path.display()));
+        let (tx, rx) = channel();
+        let lib_dir = db.setting("library_dir").map(PathBuf::from).unwrap_or_else(default_library_dir);
+        let touch_mode = match db.setting("touch_mode").as_deref() {
+            Some("On") => TouchMode::On,
+            Some("Off") => TouchMode::Off,
+            _ => TouchMode::Auto,
+        };
+        let reader_settings = ReaderSettings::decode(&db.setting("reader").unwrap_or_default());
+        let fullscreen = db.setting("fullscreen").as_deref() == Some("true");
+        if fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        }
+        let cancelled = Arc::new(Mutex::new(HashSet::new()));
+        let dl_tx = spawn_downloader(tx.clone(), ctx.clone(), cancelled.clone());
+        let thumb_tx = browse::spawn_thumb_loader(tx.clone(), ctx.clone());
+        let mut app = App {
+            db,
+            comics: Vec::new(),
+            comics_dirty: true,
+            view: View::Library,
+            reader: None,
+            tx,
+            rx,
+            dl_tx,
+            thumb_tx,
+            status: String::new(),
+            importing: false,
+            lib_dir,
+            touch_mode,
+            touch_seen: false,
+            touch_applied: None,
+            reader_settings,
+            fullscreen,
+            covers: HashMap::new(),
+            lib: Default::default(),
+            browse: Default::default(),
+            thumbs: HashMap::new(),
+            downloads: Vec::new(),
+            cancelled,
+        };
+        app.reload();
+        if let Some(path) = open.and_then(|p| std::path::absolute(&p).ok()) {
+            app.open_path(ctx, &path);
+        }
+        app
+    }
+
+    fn open_path(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        let key = path.to_string_lossy().into_owned();
+        if !self.db.has_path(&key) {
+            match import::scan(path) {
+                Ok(item) => self.add_imported(item, None),
+                Err(e) => {
+                    self.status = e;
+                    return;
+                }
+            }
+            self.reload();
+        }
+        if let Some(id) = self.comics.iter().find(|c| c.path == key).map(|c| c.id) {
+            self.open_comic(ctx, id);
+        }
+    }
+
+    fn reload(&mut self) {
+        match self.db.comics() {
+            Ok(c) => self.comics = c,
+            Err(e) => self.status = format!("Database error: {e}"),
+        }
+        self.comics_dirty = false;
+    }
+
+    fn open_comic(&mut self, ctx: &egui::Context, id: i64) {
+        let Some(c) = self.comics.iter().find(|c| c.id == id).cloned() else { return };
+        if !std::path::Path::new(&c.path).exists() {
+            self.status = format!("File not found: {}", c.path);
+            return;
+        }
+        let start = if c.read && c.last_page + 1 >= c.page_count { 0 } else { c.last_page };
+        match Reader::open(ctx, c.id, c.display_title(), PathBuf::from(&c.path), start, self.reader_settings) {
+            Ok(r) => {
+                if r.page_count() != c.page_count {
+                    self.db.set_page_count(c.id, r.page_count());
+                    self.comics_dirty = true;
+                }
+                self.reader = Some(r);
+                self.view = View::Reader;
+            }
+            Err(e) => self.status = format!("Cannot open {}: {e}", c.display_title()),
+        }
+    }
+
+    fn import_paths(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| !self.db.has_path(&p.to_string_lossy())).collect();
+        if paths.is_empty() {
+            self.status = "Nothing new to import.".into();
+            return;
+        }
+        self.status = format!("Importing {} item(s)…", paths.len());
+        self.importing = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            for p in paths {
+                let _ = tx.send(Msg::Imported(import::scan(&p), None));
+                ctx.request_repaint();
+            }
+            let _ = tx.send(Msg::ImportBatchDone);
+            ctx.request_repaint();
+        });
+    }
+
+    fn add_imported(&mut self, item: ImportItem, dl: Option<Box<DownloadContext>>) {
+        let path = item.path.to_string_lossy().into_owned();
+        if self.db.has_path(&path) {
+            return;
+        }
+        let mut info = item.info.clone();
+        let key = dl.as_ref().map(|d| dl_key(&d.series, &d.issue));
+        let (series, chapter) = match &dl {
+            Some(d) => (
+                // Grouped by series title (source_url left empty): sites post one issue per page.
+                Some(SeriesMeta {
+                    title: d.series.title.clone(),
+                    source: d.series.source.clone(),
+                    publisher: d.series.publisher.clone(),
+                    year: d.series.year.clone(),
+                    description: d.series.description.clone(),
+                    genres: d.series.genres.join(", "),
+                    cover: d.series.cover.clone(),
+                    source_url: String::new(),
+                }),
+                key.as_deref(),
+            ),
+            None if !info.series.is_empty() => (
+                Some(SeriesMeta {
+                    title: info.series.clone(),
+                    publisher: info.publisher.clone(),
+                    year: info.year.clone(),
+                    genres: info.genre.clone(),
+                    ..Default::default()
+                }),
+                None,
+            ),
+            None => (None, None),
+        };
+        let series_id = match series.map(|s| self.db.upsert_series(&s)).transpose() {
+            Ok(id) => id,
+            Err(e) => {
+                self.status = format!("Database error: {e}");
+                return;
+            }
+        };
+        if let Some(d) = &dl {
+            if info.summary.is_empty() {
+                info.summary = d.series.description.clone();
+            }
+            if info.number.is_empty() {
+                info.number = d.issue.number.clone();
+            }
+        }
+        match self.db.add_comic(series_id, &info, &path, &item.format, chapter) {
+            Ok(id) => {
+                if let Some(jpg) = &item.cover_jpg {
+                    let _ = std::fs::write(app_dir().join("covers").join(format!("{id}.jpg")), jpg);
+                }
+                self.comics_dirty = true;
+            }
+            Err(e) => self.status = format!("Cannot add {path}: {e}"),
+        }
+    }
+
+    fn handle_messages(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Imported(Ok(item), dl) => {
+                    if let Some(d) = &dl {
+                        self.set_dl(&dl_key(&d.series, &d.issue), DlState::Done);
+                        self.status = format!("Downloaded {}", d.issue.title);
+                    }
+                    self.add_imported(item, dl);
+                }
+                Msg::Imported(Err(e), dl) => {
+                    if let Some(d) = dl {
+                        self.set_dl(&dl_key(&d.series, &d.issue), DlState::Failed(e.clone()));
+                    }
+                    self.status = e;
+                }
+                Msg::ImportBatchDone => {
+                    self.importing = false;
+                    if self.status.starts_with("Importing") {
+                        self.status = "Import finished.".into();
+                    }
+                }
+                Msg::Listing(req, res) => self.browse.on_listing(req, res),
+                Msg::Series(req, res) => self.browse.on_series(req, res),
+                Msg::Thumb(url, img) => {
+                    let tex = img.map(|img| ctx.load_texture(&url, img, egui::TextureOptions::LINEAR));
+                    self.thumbs.insert(url, tex);
+                }
+                Msg::DlProgress(key, done, total) => {
+                    // A progress tick can arrive after the user cancelled; keep it cancelled.
+                    if self.dl_state(&key) != Some(&DlState::Cancelled) {
+                        self.set_dl(&key, DlState::Running(done, total));
+                    }
+                }
+                Msg::DlFailed(key, e) => {
+                    if e == sources::download::CANCELLED {
+                        self.set_dl(&key, DlState::Cancelled);
+                    } else {
+                        self.status = format!("Download failed: {e}");
+                        self.set_dl(&key, DlState::Failed(e));
+                    }
+                }
+            }
+        }
+        if self.comics_dirty {
+            self.reload();
+        }
+    }
+
+    fn queue_download(&mut self, series: &SeriesInfo, issue: &Issue) {
+        let Some(source) = sources::by_id(&series.source) else { return };
+        let key = dl_key(series, issue);
+        if self.dl_state(&key).is_some_and(DlState::active) {
+            return;
+        }
+        self.cancelled.lock().unwrap().remove(&key);
+        match self.downloads.iter_mut().find(|e| e.key == key) {
+            Some(e) => e.state = DlState::Queued,
+            None => self.downloads.push(DlEntry { key, series: series.clone(), issue: issue.clone(), state: DlState::Queued }),
+        }
+        let _ = self.dl_tx.send(DownloadJob { source, series: series.clone(), issue: issue.clone(), lib_dir: self.lib_dir.clone() });
+    }
+
+    fn apply_touch_style(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))) {
+            self.touch_seen = true;
+        }
+        let touch = match self.touch_mode {
+            TouchMode::On => true,
+            TouchMode::Off => false,
+            TouchMode::Auto => self.touch_seen,
+        };
+        if self.touch_applied == Some(touch) {
+            return;
+        }
+        self.touch_applied = Some(touch);
+        ctx.global_style_mut(|s| {
+            if touch {
+                s.spacing.interact_size = egui::vec2(44.0, 44.0);
+                s.spacing.item_spacing = egui::vec2(10.0, 10.0);
+                s.spacing.button_padding = egui::vec2(14.0, 10.0);
+                s.spacing.scroll.bar_width = 14.0;
+                for font in s.text_styles.values_mut() {
+                    font.size = font.size.max(17.0);
+                }
+            } else {
+                let d = egui::Style::default();
+                s.spacing = d.spacing.clone();
+                s.text_styles = d.text_styles.clone();
+            }
+        });
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.view, View::Library, "Library");
+                let browsing = matches!(self.view, View::Browse | View::Series);
+                if ui.selectable_label(browsing, "Browse").clicked() {
+                    self.view = if self.browse.series.is_some() && self.view == View::Browse { View::Series } else { View::Browse };
+                }
+                ui.selectable_value(&mut self.view, View::Settings, "Settings");
+                if self.reader.is_some() && ui.selectable_label(false, "Resume reading").clicked() {
+                    self.view = View::Reader;
+                }
+                let label = if self.fullscreen { "Exit full screen" } else { "Full screen" };
+                if ui.button(label).on_hover_text("F11").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!self.fullscreen));
+                }
+                ui.separator();
+                let active = self.downloads.iter().filter(|d| d.state.active()).count();
+                let label = if active > 0 { format!("Downloads ({active})") } else { "Downloads".into() };
+                ui.selectable_value(&mut self.view, View::Downloads, label);
+                if active > 0 {
+                    ui.spinner();
+                }
+                if self.importing {
+                    ui.spinner();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(&self.status).weak()).truncate());
+                });
+            });
+        });
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.heading("Settings");
+            ui.add_space(8.0);
+            egui::Grid::new("settings").num_columns(2).spacing([16.0, 12.0]).show(ui, |ui| {
+                ui.label("Library folder (downloads go here)");
+                ui.horizontal(|ui| {
+                    ui.monospace(self.lib_dir.display().to_string());
+                    if ui.button("Change…").clicked()
+                        && let Some(dir) = rfd::FileDialog::new().set_directory(&self.lib_dir).pick_folder()
+                    {
+                        self.lib_dir = dir;
+                        self.db.set_setting("library_dir", &self.lib_dir.to_string_lossy());
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Touch mode");
+                ui.horizontal(|ui| {
+                    let before = self.touch_mode;
+                    ui.selectable_value(&mut self.touch_mode, TouchMode::Auto, "Auto");
+                    ui.selectable_value(&mut self.touch_mode, TouchMode::On, "On");
+                    ui.selectable_value(&mut self.touch_mode, TouchMode::Off, "Off");
+                    if before != self.touch_mode {
+                        self.db.set_setting("touch_mode", &format!("{:?}", self.touch_mode));
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Reader defaults");
+                ui.horizontal_wrapped(|ui| {
+                    use reader::{Anim, Mode};
+                    let before = self.reader_settings.encode();
+                    let s = &mut self.reader_settings;
+                    ui.selectable_value(&mut s.mode, Mode::Single, "Single");
+                    ui.selectable_value(&mut s.mode, Mode::Dual, "Dual");
+                    ui.selectable_value(&mut s.mode, Mode::DualCover, "Dual + cover");
+                    ui.separator();
+                    ui.checkbox(&mut s.rtl, "Right-to-left");
+                    ui.separator();
+                    ui.selectable_value(&mut s.anim, Anim::Curl, "Curl");
+                    ui.selectable_value(&mut s.anim, Anim::Slide, "Slide");
+                    ui.selectable_value(&mut s.anim, Anim::None, "No animation");
+                    if before != s.encode() {
+                        self.db.set_setting("reader", &s.encode());
+                    }
+                });
+                ui.end_row();
+
+                ui.label("PDF support");
+                if formats::pdfium_available() {
+                    ui.label(format!("{} found", formats::PDFIUM_LIB));
+                } else {
+                    ui.label(format!("{0} not found. Put {0} (from github.com/bblanchon/pdfium-binaries) next to the ComicReader executable.", formats::PDFIUM_LIB));
+                }
+                ui.end_row();
+
+                ui.label("Data folder");
+                ui.monospace(app_dir().display().to_string());
+                ui.end_row();
+            });
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.handle_messages(&ctx);
+        self.apply_touch_style(&ctx);
+
+        // Full screen works in every view: F11 toggles, and the state is remembered across launches
+        // (whichever control changed it: F11, a button, Esc in the reader, or the OS).
+        let (f11, fullscreen) = ctx.input(|i| (i.key_pressed(egui::Key::F11), i.viewport().fullscreen));
+        if f11 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen.unwrap_or(false)));
+        }
+        if let Some(fs) = fullscreen
+            && fs != self.fullscreen
+        {
+            self.fullscreen = fs;
+            self.db.set_setting("fullscreen", if fs { "true" } else { "false" });
+        }
+
+        if self.view == View::Reader
+            && let Some(reader) = &mut self.reader
+        {
+            let events = egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| reader.ui(ui)).inner;
+            let id = reader.comic_id;
+            for ev in events {
+                match ev {
+                    ReaderEvent::Progress { page, finished } => {
+                        self.db.set_progress(id, page, finished);
+                        if let Some(c) = self.comics.iter_mut().find(|c| c.id == id) {
+                            c.last_page = page;
+                            c.read |= finished;
+                            c.read_at = Some(db::now());
+                        }
+                    }
+                    ReaderEvent::SettingsChanged(s) => {
+                        self.reader_settings = s;
+                        self.db.set_setting("reader", &s.encode());
+                    }
+                    ReaderEvent::Close => {
+                        self.reader = None;
+                        self.view = View::Library;
+                    }
+                }
+            }
+            return;
+        }
+        if self.view == View::Reader {
+            self.view = View::Library;
+        }
+
+        self.top_bar(ui);
+        match self.view {
+            View::Library => self.library_ui(ui),
+            View::Browse => self.browse_ui(ui),
+            View::Series => self.series_ui(ui),
+            View::Downloads => self.downloads_ui(ui),
+            View::Settings => self.settings_ui(ui),
+            View::Reader => {}
+        }
+    }
+}
+
+fn dl_key(series: &SeriesInfo, issue: &Issue) -> String {
+    format!("{}:{}", series.source, issue.id)
+}
+
+/// One issue at a time: sites throttle bulk downloads, and sequential keeps progress readable.
+fn spawn_downloader(tx: Sender<Msg>, ctx: egui::Context, cancelled: Arc<Mutex<HashSet<String>>>) -> Sender<DownloadJob> {
+    let (job_tx, job_rx) = channel::<DownloadJob>();
+    std::thread::spawn(move || {
+        for job in job_rx {
+            let key = dl_key(&job.series, &job.issue);
+            if cancelled.lock().unwrap().remove(&key) {
+                continue; // cancelled while queued
+            }
+            let progress = |done: usize, total: usize| {
+                let _ = tx.send(Msg::DlProgress(key.clone(), done, total));
+                ctx.request_repaint();
+                !cancelled.lock().unwrap().contains(&key)
+            };
+            let result = sources::download::download_issue(job.source, &job.series, &job.issue, &job.lib_dir, &progress);
+            match result {
+                Ok(paths) => {
+                    for path in paths {
+                        let ctx_box = Box::new(DownloadContext { series: job.series.clone(), issue: job.issue.clone() });
+                        let _ = tx.send(Msg::Imported(import::scan(&path), Some(ctx_box)));
+                    }
+                }
+                Err(e) => {
+                    cancelled.lock().unwrap().remove(&key);
+                    let _ = tx.send(Msg::DlFailed(key, e));
+                }
+            }
+            ctx.request_repaint();
+        }
+    });
+    job_tx
+}

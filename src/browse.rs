@@ -1,0 +1,454 @@
+//! Browse (online listings/search) and Series (issue list + downloads) views.
+
+use crate::sources::{self, ListPage, SeriesInfo};
+use crate::{app_dir, App, DlState, Msg, View};
+use egui::{Color32, Rect, Sense, vec2};
+use std::hash::{Hash, Hasher};
+use std::sync::mpsc::{channel, Sender};
+
+#[derive(Default)]
+pub struct BrowseState {
+    source: usize,
+    query: String,
+    /// `None` = latest updates, `Some(q)` = search results.
+    active_query: Option<String>,
+    page: u32,
+    /// Items per page, sized to the window; `pending_per_page` waits for a resize to settle.
+    per_page: u32,
+    pending_per_page: Option<(u32, f64)>,
+    listing: Option<Result<ListPage, String>>,
+    loading: bool,
+    req: u64,
+    started: bool,
+    pub series: Option<SeriesInfo>,
+    series_loading: bool,
+    series_err: Option<String>,
+    series_req: u64,
+}
+
+impl BrowseState {
+    pub fn on_listing(&mut self, req: u64, res: Result<ListPage, String>) {
+        if req == self.req {
+            self.loading = false;
+            self.listing = Some(res);
+        }
+    }
+
+    pub fn on_series(&mut self, req: u64, res: Result<SeriesInfo, String>) {
+        if req == self.series_req {
+            self.series_loading = false;
+            match res {
+                Ok(s) => self.series = Some(s),
+                Err(e) => self.series_err = Some(e),
+            }
+        }
+    }
+
+    fn source(&self) -> &'static dyn sources::Source {
+        let all = sources::all();
+        all[self.source.min(all.len() - 1)]
+    }
+
+    fn load(&mut self, tx: &Sender<Msg>, ctx: &egui::Context) {
+        self.req += 1;
+        self.loading = true;
+        self.started = true;
+        let (req, src, q, page, per, tx, ctx) =
+            (self.req, self.source(), self.active_query.clone(), self.page.max(1), self.per_page.max(1), tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let res = match &q {
+                Some(q) => src.search(q, page, per),
+                None => src.latest(page, per),
+            };
+            let _ = tx.send(Msg::Listing(req, res.map_err(net_hint)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_series(&mut self, url: String, tx: &Sender<Msg>, ctx: &egui::Context) {
+        self.series_req += 1;
+        self.series_loading = true;
+        self.series_err = None;
+        self.series = None;
+        let (req, src, tx, ctx) = (self.series_req, self.source(), tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Series(req, src.series(&url).map_err(net_hint)));
+            ctx.request_repaint();
+        });
+    }
+}
+
+fn net_hint(e: String) -> String {
+    if e.contains("error sending request") || e.contains("dns") || e.contains("connect") {
+        format!("Can't reach the site (offline or blocked on this network). Your library still works offline.\n\n{e}")
+    } else {
+        e
+    }
+}
+
+fn cache_path(url: &str) -> std::path::PathBuf {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut h);
+    app_dir().join("webcache").join(format!("{:016x}", h.finish()))
+}
+
+/// Fetches cover thumbnails for the browser, newest request first, cached on disk.
+pub fn spawn_thumb_loader(tx: Sender<Msg>, ctx: egui::Context) -> Sender<String> {
+    let (req_tx, req_rx) = channel::<String>();
+    std::thread::spawn(move || {
+        while let Ok(first) = req_rx.recv() {
+            let mut queue = vec![first];
+            while let Some(url) = {
+                queue.extend(req_rx.try_iter());
+                queue.pop()
+            } {
+                let cached = cache_path(&url);
+                let bytes = std::fs::read(&cached).ok().or_else(|| {
+                    let b = sources::get_bytes(&url, &url).ok()?;
+                    let _ = std::fs::write(&cached, &b);
+                    Some(b)
+                });
+                let img = bytes.and_then(|b| image::load_from_memory(&b).ok()).map(|img| {
+                    let rgba = img.thumbnail(300, 450).to_rgba8();
+                    egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
+                });
+                let _ = tx.send(Msg::Thumb(url, img));
+                ctx.request_repaint();
+            }
+        }
+    });
+    req_tx
+}
+
+const CARD: egui::Vec2 = vec2(150.0, 285.0);
+
+/// Cards that fill the browse area (full rows only, at least one row), below the tool bar.
+fn per_page_for(area: egui::Vec2) -> u32 {
+    let cols = ((area.x + 8.0) / (CARD.x + 8.0)).floor().max(1.0);
+    let rows = ((area.y - 40.0) / (CARD.y + 8.0)).ceil().max(1.0);
+    (cols * rows) as u32
+}
+const COVER_H: f32 = 220.0;
+
+impl App {
+    fn thumb(&mut self, url: &str) -> Option<egui::TextureHandle> {
+        if url.is_empty() {
+            return None;
+        }
+        match self.thumbs.get(url) {
+            Some(t) => t.clone(),
+            None => {
+                self.thumbs.insert(url.to_string(), None);
+                let _ = self.thumb_tx.send(url.to_string());
+                None
+            }
+        }
+    }
+
+    fn paint_cover(&mut self, ui: &egui::Ui, url: &str, rect: Rect) {
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4.0, Color32::from_gray(40));
+        if let Some(tex) = self.thumb(url) {
+            let s = tex.size_vec2();
+            let scale = (rect.width() / s.x).min(rect.height() / s.y);
+            painter.image(tex.id(), Rect::from_center_size(rect.center(), s * scale), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        }
+    }
+
+    pub fn browse_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let fits = per_page_for(ui.available_size());
+        if !self.browse.started {
+            self.browse.page = 1;
+            self.browse.per_page = fits;
+            self.browse.load(&self.tx, &ctx);
+        } else if fits != self.browse.per_page {
+            // Reload once the resize has settled, keeping the first visible item on screen.
+            let now = ctx.input(|i| i.time);
+            match self.browse.pending_per_page {
+                Some((n, since)) if n == fits && now - since > 0.3 => {
+                    let first = (self.browse.page.max(1) - 1) * self.browse.per_page;
+                    self.browse.per_page = fits;
+                    self.browse.page = first / fits + 1;
+                    self.browse.pending_per_page = None;
+                    self.browse.load(&self.tx, &ctx);
+                }
+                Some((n, _)) if n == fits => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+                _ => {
+                    self.browse.pending_per_page = Some((fits, now));
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
+        } else {
+            self.browse.pending_per_page = None;
+        }
+        egui::Panel::top("browse_tools").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let all = sources::all();
+                let before = self.browse.source;
+                egui::ComboBox::from_id_salt("source").selected_text(self.browse.source().name()).show_ui(ui, |ui| {
+                    for (i, s) in all.iter().enumerate() {
+                        ui.selectable_value(&mut self.browse.source, i, s.name());
+                    }
+                });
+                if before != self.browse.source {
+                    self.browse.active_query = None;
+                    self.browse.page = 1;
+                    self.browse.load(&self.tx, &ctx);
+                }
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.browse.query).hint_text("Search comics…").desired_width(240.0));
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let escape = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                let searching = self.browse.active_query.is_some();
+                let mut go_home = escape && searching;
+                if ui.button("Search").clicked() || enter {
+                    if self.browse.query.trim().is_empty() {
+                        go_home = searching; // searching for nothing = back to the latest comics
+                    } else {
+                        self.browse.active_query = Some(self.browse.query.trim().to_string());
+                        self.browse.page = 1;
+                        self.browse.load(&self.tx, &ctx);
+                    }
+                }
+                if searching && ui.button("Clear search").clicked() {
+                    go_home = true;
+                }
+                if ui.selectable_label(!searching, "Home").on_hover_text("Latest comics, no search").clicked() {
+                    go_home = true;
+                }
+                if go_home {
+                    self.browse.query.clear();
+                    self.browse.active_query = None;
+                    self.browse.page = 1;
+                    self.browse.load(&self.tx, &ctx);
+                }
+                if ui.button("Refresh").clicked() {
+                    self.browse.load(&self.tx, &ctx);
+                }
+                if ui.button("Open site in browser").clicked() {
+                    ctx.open_url(egui::OpenUrl::new_tab(self.browse.source().home()));
+                }
+                ui.separator();
+                let total = match &self.browse.listing {
+                    Some(Ok(l)) => l.total_pages.max(1),
+                    _ => 1,
+                };
+                if ui.add_enabled(self.browse.page > 1, egui::Button::new("‹ Prev")).clicked() {
+                    self.browse.page -= 1;
+                    self.browse.load(&self.tx, &ctx);
+                }
+                ui.label(format!("Page {} / {}", self.browse.page, total));
+                if ui.add_enabled(self.browse.page < total, egui::Button::new("Next ›")).clicked() {
+                    self.browse.page += 1;
+                    self.browse.load(&self.tx, &ctx);
+                }
+                if self.browse.loading {
+                    ui.spinner();
+                }
+            });
+        });
+
+        let mut open = None;
+        egui::CentralPanel::default().show(ui, |ui| {
+            let items = match &self.browse.listing {
+                Some(Ok(l)) => l.items.clone(),
+                Some(Err(e)) => {
+                    ui.colored_label(Color32::from_rgb(230, 120, 100), e);
+                    return;
+                }
+                None => return,
+            };
+            if items.is_empty() {
+                ui.label("No results.");
+                return;
+            }
+            let cols = ((ui.available_width() + 8.0) / (CARD.x + 8.0)).floor().max(1.0) as usize;
+            let rows = items.len().div_ceil(cols);
+            egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, CARD.y + 8.0, rows, |ui, range| {
+                for row in range {
+                    ui.horizontal(|ui| {
+                        for item in items.iter().skip(row * cols).take(cols) {
+                            let (rect, resp) = ui.allocate_exact_size(CARD, Sense::click());
+                            let cover = Rect::from_min_size(rect.min, vec2(CARD.x, COVER_H));
+                            self.paint_cover(ui, &item.cover, cover);
+                            if resp.hovered() {
+                                ui.painter().rect_stroke(cover, 4.0, egui::Stroke::new(2.0, ui.visuals().selection.bg_fill), egui::StrokeKind::Inside);
+                            }
+                            let text = Rect::from_min_max(egui::pos2(rect.left(), cover.bottom() + 4.0), rect.max);
+                            let p = ui.painter_at(text);
+                            let g = p.layout(item.title.clone(), egui::FontId::proportional(13.0), ui.visuals().strong_text_color(), CARD.x);
+                            let h = g.size().y;
+                            p.galley(text.min, g, Color32::WHITE);
+                            let g2 = p.layout(item.subtitle.clone(), egui::FontId::proportional(11.0), ui.visuals().weak_text_color(), CARD.x);
+                            p.galley(text.min + vec2(0.0, h + 2.0), g2, Color32::WHITE);
+                            if resp.on_hover_text(&item.title).clicked() {
+                                open = Some(item.url.clone());
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        if let Some(url) = open {
+            self.browse.open_series(url, &self.tx, &ctx);
+            self.view = View::Series;
+        }
+    }
+
+    pub fn series_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("series_tools").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("‹ Back to results").clicked() {
+                    self.view = View::Browse;
+                }
+                if let Some(s) = &self.browse.series
+                    && ui.button("Open page in browser").clicked()
+                {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(&s.url));
+                }
+                if self.browse.series_loading {
+                    ui.spinner();
+                }
+            });
+        });
+        let Some(series) = self.browse.series.clone() else {
+            egui::CentralPanel::default().show(ui, |ui| {
+                if let Some(e) = &self.browse.series_err {
+                    ui.colored_label(Color32::from_rgb(230, 120, 100), e);
+                } else {
+                    ui.spinner();
+                }
+            });
+            return;
+        };
+        let downloaded: std::collections::HashMap<String, i64> = series
+            .issues
+            .iter()
+            .filter_map(|i| Some((i.id.clone(), self.db.comic_by_source_key(&format!("{}:{}", series.source, i.id))?)))
+            .collect();
+        let mut open = None;
+        let mut queue = Vec::new();
+        let mut cancels = Vec::new();
+
+        egui::Panel::left("series_info").default_size(320.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(260.0, 390.0), Sense::hover());
+                self.paint_cover(ui, &series.cover, rect);
+                ui.heading(&series.title);
+                let line: Vec<&str> = [series.publisher.as_str(), series.year.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
+                if !line.is_empty() {
+                    ui.label(line.join(" · "));
+                }
+                if !series.writers.is_empty() {
+                    ui.label(format!("Writer: {}", series.writers.join(", ")));
+                }
+                if !series.genres.is_empty() {
+                    ui.weak(series.genres.join(", "));
+                }
+                ui.add_space(6.0);
+                ui.label(&series.description);
+            });
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            let missing: Vec<_> = series.issues.iter().filter(|i| !downloaded.contains_key(&i.id)).cloned().collect();
+            ui.horizontal(|ui| {
+                ui.strong(format!("{} issues · {} in library", series.issues.len(), downloaded.len()));
+                if ui.add_enabled(!missing.is_empty(), egui::Button::new("Download all")).clicked() {
+                    // Oldest first, so they land in reading order.
+                    queue.extend(series.issues.iter().rev().filter(|i| !downloaded.contains_key(&i.id)).cloned());
+                }
+                // "New" = newer than the newest issue already in the library.
+                let newest_have = series.issues.iter().position(|i| downloaded.contains_key(&i.id));
+                let new: Vec<_> = match newest_have {
+                    Some(pos) => series.issues[..pos].to_vec(),
+                    None => vec![],
+                };
+                if ui.add_enabled(!new.is_empty(), egui::Button::new(format!("Download new ({})", new.len()))).clicked() {
+                    queue.extend(new.into_iter().rev());
+                }
+            });
+            ui.separator();
+            let row_h = ui.spacing().interact_size.y.max(28.0);
+            egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, series.issues.len(), |ui, range| {
+                for issue in &series.issues[range] {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(row_h);
+                        let key = format!("{}:{}", series.source, issue.id);
+                        if let Some(&comic_id) = downloaded.get(&issue.id) {
+                            if ui.button("Read").clicked() {
+                                open = Some(comic_id);
+                            }
+                            ui.label(egui::RichText::new("In library").color(Color32::from_rgb(90, 180, 110)));
+                        } else {
+                            let mut cancel = false;
+                            match self.dl_state(&key) {
+                                Some(DlState::Queued) => {
+                                    ui.spinner();
+                                    ui.label("Queued");
+                                    cancel = ui.small_button("Cancel").clicked();
+                                }
+                                Some(DlState::Running(d, t)) => {
+                                    let mb = |b: usize| b as f32 / 1_048_576.0;
+                                    let (frac, text) = if *t > 0 {
+                                        (*d as f32 / *t as f32, format!("{:.0} / {:.0} MB", mb(*d), mb(*t)))
+                                    } else {
+                                        (0.0, format!("{:.0} MB", mb(*d)))
+                                    };
+                                    ui.add(egui::ProgressBar::new(frac).desired_width(140.0).text(text));
+                                    cancel = ui.small_button("Cancel").clicked();
+                                }
+                                Some(DlState::Failed(e)) => {
+                                    if ui.button("Retry").on_hover_text(e).clicked() {
+                                        queue.push(issue.clone());
+                                    }
+                                    ui.colored_label(Color32::from_rgb(230, 120, 100), "Failed");
+                                }
+                                // Done but no longer in the library (removed), cancelled, or never tried.
+                                _ => {
+                                    if ui.button("Download").clicked() {
+                                        queue.push(issue.clone());
+                                    }
+                                }
+                            }
+                            if cancel {
+                                cancels.push(key.clone());
+                            }
+                        }
+                        ui.label(&issue.title);
+                        ui.weak([issue.size.as_str(), issue.date.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
+                        // Other hosts need a browser (captchas, wait pages): hand them to it.
+                        for (label, url) in &issue.links {
+                            if ui.small_button(label).on_hover_text(url).clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                            }
+                        }
+                    });
+                }
+            });
+        });
+
+        for issue in queue {
+            self.queue_download(&series, &issue);
+        }
+        for key in cancels {
+            self.cancel_download(&key);
+        }
+        if let Some(id) = open {
+            self.open_comic(&ctx, id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_size_follows_window() {
+        assert_eq!(per_page_for(vec2(1280.0, 800.0)), 8 * 3);
+        assert_eq!(per_page_for(vec2(1920.0, 1100.0)), 12 * 4);
+        assert_eq!(per_page_for(vec2(100.0, 50.0)), 1);
+    }
+}
