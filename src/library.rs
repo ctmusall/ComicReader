@@ -270,6 +270,7 @@ impl App {
                     );
                 }
                 ui.separator();
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if ui.button("Import files…").clicked()
                     && let Some(files) = rfd::FileDialog::new()
                         .add_filter("Comics", crate::formats::BOOK_EXTS)
@@ -277,6 +278,7 @@ impl App {
                 {
                     self.import_paths(files, &ctx);
                 }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if ui.button("Import folder…").clicked()
                     && let Some(dir) = rfd::FileDialog::new().pick_folder()
                 {
@@ -655,7 +657,7 @@ impl App {
         let mut open = true;
         let mut save = false;
         let is_cbz = matches!(edit.format.as_str(), "cbz" | "zip");
-        egui::Window::new("Edit metadata").open(&mut open).collapsible(false).resizable(true).default_width(460.0).show(ctx, |ui| {
+        egui::Window::new("Edit metadata").open(&mut open).collapsible(false).resizable(true).default_width(460f32.min(ctx.content_rect().width() - 16.0)).show(ctx, |ui| {
             egui::Grid::new("edit").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 for (k, v) in [
                     ("Series", &mut edit.series),
@@ -719,7 +721,7 @@ impl App {
         let Some(edit) = &mut self.lib.series_edit else { return };
         let mut open = true;
         let mut save = false;
-        egui::Window::new("Edit series").open(&mut open).collapsible(false).resizable(true).default_width(460.0).show(ctx, |ui| {
+        egui::Window::new("Edit series").open(&mut open).collapsible(false).resizable(true).default_width(460f32.min(ctx.content_rect().width() - 16.0)).show(ctx, |ui| {
             egui::Grid::new("series_edit").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 for (k, v) in [
                     ("Series", &mut edit.meta.title),
@@ -815,7 +817,9 @@ fn action_buttons(ui: &mut egui::Ui, c: &Comic, lists: &[(i64, String, i64)], ac
         (None, Some(local)) => clicked(ui, "Link series to Metron…", Action::Link(local, c.series.clone())),
         _ => {}
     }
-    clicked(ui, "Show in folder", Action::ShowInFolder(c.id));
+    if !crate::MOBILE {
+        clicked(ui, "Show in folder", Action::ShowInFolder(c.id));
+    }
     clicked(ui, "Remove…", Action::Remove(c.id));
     if let Some(pick) = add_to_list_menu(ui, lists) {
         actions.push(Action::AddToList(pick, c.id));

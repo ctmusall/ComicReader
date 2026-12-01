@@ -1,0 +1,77 @@
+//! Android glue: the app's data folder, "All files access" for the shared Comics folder, and TLS root certificates.
+
+use jni::objects::JObject;
+use jni::{JNIEnv, JavaVM};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use winit::platform::android::activity::AndroidApp;
+
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+static APP: OnceLock<AndroidApp> = OnceLock::new();
+
+pub fn init(app: &AndroidApp) {
+    if let Some(p) = app.internal_data_path() {
+        let _ = DATA_DIR.set(p);
+    }
+    let _ = APP.set(app.clone());
+}
+
+/// winit does not raise the soft keyboard on Android: show it while a text field has focus, hide it after.
+pub fn sync_keyboard(ctx: &egui::Context) {
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    let want = ctx.egui_wants_keyboard_input();
+    if want != SHOWN.swap(want, Ordering::Relaxed)
+        && let Some(app) = APP.get()
+    {
+        if want { app.show_soft_input(true) } else { app.hide_soft_input(true) }
+    }
+}
+
+pub fn data_dir() -> Option<PathBuf> {
+    DATA_DIR.get().cloned()
+}
+
+/// Runs `f` with a JNI env and the activity. A Java exception is cleared and returned as an error.
+fn with_activity<T>(f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<T>) -> Result<T, String> {
+    let ctx = ndk_context::android_context();
+    // SAFETY: android-activity fills ndk_context with the process JavaVM and the live activity before android_main.
+    let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| e.to_string())?;
+    let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let r = f(&mut env, &activity);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    r.map_err(|e| e.to_string())
+}
+
+/// Whether the user has granted "All files access" (MANAGE_EXTERNAL_STORAGE, Android 11+).
+pub fn has_storage_access() -> bool {
+    with_activity(|env, _| env.call_static_method("android/os/Environment", "isExternalStorageManager", "()Z", &[])?.z()).unwrap_or(false)
+}
+
+/// Opens the system page where the user grants "All files access" to this app.
+pub fn request_storage_access() -> Result<(), String> {
+    with_activity(|env, activity| {
+        let pkg = env.call_method(activity, "getPackageName", "()Ljava/lang/String;", &[])?.l()?;
+        let prefix = env.new_string("package:")?;
+        let uri = env.call_method(&prefix, "concat", "(Ljava/lang/String;)Ljava/lang/String;", &[(&pkg).into()])?.l()?;
+        let uri = env.call_static_method("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[(&uri).into()])?.l()?;
+        let action = env.new_string("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION")?;
+        let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;Landroid/net/Uri;)V", &[(&action).into(), (&uri).into()])?;
+        env.call_method(activity, "startActivity", "(Landroid/content/Intent;)V", &[(&intent).into()])?;
+        Ok(())
+    })
+}
+
+/// The system CA store. reqwest's default verifier on Android needs a Kotlin helper library; reading the
+/// store directly avoids that. Android 14+ keeps it in the Conscrypt APEX.
+pub fn root_certs() -> Vec<reqwest::Certificate> {
+    ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"]
+        .iter()
+        .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+        .filter_map(|e| std::fs::read(e.path()).ok())
+        .filter_map(|pem| reqwest::Certificate::from_pem(&pem).ok())
+        .collect()
+}

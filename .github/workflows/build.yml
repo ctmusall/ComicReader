@@ -1,5 +1,5 @@
-# Build and test on Windows and Linux for every push/PR.
-# Pushing a tag like v0.2.0 also publishes a GitHub Release with both binaries.
+# Build and test on Windows and Linux, and build the Android APK and iOS IPA, for every push/PR.
+# Pushing a tag like v0.2.0 also publishes a GitHub Release with all of them.
 name: build
 
 on:
@@ -55,9 +55,75 @@ jobs:
           name: ComicReader-${{ matrix.name }}
           path: ComicReader-${{ matrix.name }}.*
 
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - run: cargo install cargo-ndk --locked
+
+      # Optional fixed signing key (base64 .jks in ANDROID_KEYSTORE_B64) so new APKs install over old ones.
+      - name: Keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          [ -n "$KEYSTORE_B64" ] || exit 0
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "ANDROID_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        shell: pwsh
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          $env:VERSION_NAME = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          ./build-android.ps1
+          Copy-Item dist/android/ComicReader.apk ComicReader-android-arm64.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ComicReader-android-arm64
+          path: ComicReader-android-arm64.apk
+
+  # Unsigned IPA for sideloading: AltStore or Sideloadly sign it with your Apple ID on install.
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --target aarch64-apple-ios --bin ComicReader
+      - name: Package IPA
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          app=Payload/ComicReader.app
+          mkdir -p "$app"
+          cp target/aarch64-apple-ios/release/ComicReader "$app/"
+          sed "s/VERSION/$version/g" ios/Info.plist > "$app/Info.plist"
+          zip -qr ComicReader-ios-arm64.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ComicReader-ios-arm64
+          path: ComicReader-ios-arm64.ipa
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, android, ios]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

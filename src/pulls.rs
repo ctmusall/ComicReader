@@ -1535,7 +1535,7 @@ impl App {
         let Some((local, name)) = self.pulls.linking.clone() else { return };
         let mut open = true;
         let mut acts = Vec::new();
-        egui::Window::new(format!("Link “{name}” to Metron")).open(&mut open).collapsible(false).default_width(460.0).show(ctx, |ui| {
+        egui::Window::new(format!("Link “{name}” to Metron")).open(&mut open).collapsible(false).default_width(460f32.min(ctx.content_rect().width() - 16.0)).show(ctx, |ui| {
             if self.no_token_ui(ui) {
                 return;
             }

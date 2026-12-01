@@ -1,6 +1,6 @@
 # ComicReader
 
-A desktop comic book reader and library manager for Windows and Linux, written in Rust with [egui](https://github.com/emilk/egui).
+A comic book reader and library manager for Windows, Linux, Android and iOS, written in Rust with [egui](https://github.com/emilk/egui).
 
 ## Features
 
@@ -81,6 +81,20 @@ On Windows you can build the Linux binary through WSL:
 
 The output goes to `dist/linux/ComicReader`.
 
+### Android
+
+```powershell
+rustup target add aarch64-linux-android
+cargo install cargo-ndk
+.\build-android.ps1
+```
+
+Needs the Android NDK (`ANDROID_NDK_HOME`), the Android SDK with platform 35 (`ANDROID_HOME`), JDK 17+ and Gradle 8.9+ on `PATH`. The output is `dist/android/ComicReader.apk` (arm64, Android 11+). The script also downloads `libpdfium.so` for PDF support. Without `ANDROID_KEYSTORE` (plus `ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS`) the APK is signed with the debug key.
+
+### iOS
+
+iOS builds need macOS. CI builds an unsigned `ComicReader-ios-arm64.ipa` (iOS 15+); install it with [AltStore](https://altstore.io/) or [Sideloadly](https://sideloadly.io/), which sign it with your Apple ID. PDFs are not supported on iOS yet.
+
 ### PDF support
 
 PDF rendering uses [pdfium](https://pdfium.googlesource.com/pdfium/). Download a prebuilt library from [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) and put `pdfium.dll` (Windows) or `libpdfium.so` (Linux) next to the executable. Without it, PDFs show an error and everything else works. Settings shows whether the library was found.
@@ -90,6 +104,9 @@ PDF rendering uses [pdfium](https://pdfium.googlesource.com/pdfium/). Download a
 - `ComicReader path/to/comic.cbz` adds the file to the library and opens it. This also works as the target of "Open with".
 - Data (library database and cover cache): `%APPDATA%\ComicReader` on Windows, `$XDG_DATA_HOME/ComicReader` or `~/.local/share/ComicReader` on Linux.
 - Downloads go to `~/Comics` (`%USERPROFILE%\Comics` on Windows). You can change this in Settings.
+- Android: the library is `/storage/emulated/0/Comics`. Grant "All files access" from Settings, copy comics into that folder, then tap "Rescan library folder".
+- iOS: the library is the app's Documents folder (Files app > On My iPhone > ComicReader). Copy comics there, then tap "Rescan library folder".
+- Mobile builds have no file pickers or "Show in folder", and downloads and the 6-hour pull checks run only while the app is open.
 
 ## Development
 
@@ -100,7 +117,9 @@ cargo clippy --all-targets
 
 | Path | Contents |
 |---|---|
-| `src/main.rs` | App shell, views, settings, background message handling, download worker |
+| `src/main.rs` | Desktop and iOS entry point |
+| `src/lib.rs` | App shell, views, settings, background message handling, download worker, Android entry point (`android_main`) |
+| `src/android.rs`, `android/`, `ios/` | Android glue (data folder, storage permission, soft keyboard, TLS roots), Gradle project, iOS `Info.plist` |
 | `src/reader/` | Reader view; `curl.rs` holds the page-curl geometry |
 | `src/formats/` | Archive formats (CBZ, CBR, PDF, EPUB, folders) |
 | `src/library.rs` | Library grid, grouping, details panel, metadata editor |

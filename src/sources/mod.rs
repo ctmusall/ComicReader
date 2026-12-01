@@ -102,10 +102,13 @@ pub fn by_id(id: &str) -> Option<&'static dyn Source> {
 pub(crate) fn client() -> &'static reqwest::blocking::Client {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
+        let builder = reqwest::blocking::Client::builder()
             .user_agent(concat!("ComicReader/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15))
-            .timeout(None)
+            .timeout(None);
+        #[cfg(target_os = "android")]
+        let builder = builder.tls_certs_only(crate::android::root_certs());
+        builder
             .build()
             .expect("HTTP client")
     })
