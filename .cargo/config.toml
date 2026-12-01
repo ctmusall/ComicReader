@@ -2,6 +2,10 @@
 # Same minimum as ios/Info.plist; cc otherwise builds the C/C++ deps for the SDK's newest iOS.
 IPHONEOS_DEPLOYMENT_TARGET = "15.0"
 
+# android/link holds an empty libpthread for unrar_sys's -lpthread (bionic has pthread in libc).
+[target.aarch64-linux-android]
+rustflags = ["-L", "native=android/link"]
+
 # unrar_sys links libc++ only on macOS.
 [target.aarch64-apple-ios]
 rustflags = ["-C", "link-arg=-lc++"]

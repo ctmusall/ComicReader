@@ -1,0 +1,1 @@
+/* Empty linker script. unrar_sys asks for -lpthread, which bionic folds into libc. */
