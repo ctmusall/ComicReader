@@ -67,7 +67,8 @@ impl ComicInfo {
 
     /// Guess from names like `Batman (2016) #012.cbz`, `Saga 054`, `X-Men v2 001 (1991)`.
     pub fn from_filename(path: &Path) -> ComicInfo {
-        let stem = path.file_stem().map(|s| s.to_string_lossy().replace('_', " ")).unwrap_or_default();
+        // Downloads may carry URL escapes in the name ("Pixar%27s"); decode before parsing.
+        let stem = path.file_stem().map(|s| crate::sources::percent_decode(&s.to_string_lossy()).replace('_', " ")).unwrap_or_default();
         let mut info = ComicInfo { title: stem.clone(), ..Default::default() };
         let mut rest = stem.trim().to_string();
         if let Some(start) = rest.find('(')
@@ -173,6 +174,7 @@ mod tests {
         assert_eq!(g("Saga 054 (2018) (Digital) [Zone].cbr"), ("Saga".into(), "54".into(), "2018".into()));
         assert_eq!(g("Watchmen.cbz"), ("Watchmen".into(), "".into(), "".into()));
         assert_eq!(g("Annual 000.cbz"), ("Annual".into(), "0".into(), "".into()));
+        assert_eq!(g("Disney_and_Pixar%27s_Cars_001_(2026).cbz"), ("Disney and Pixar's Cars".into(), "1".into(), "2026".into()));
     }
 
     #[test]

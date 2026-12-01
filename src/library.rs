@@ -1,6 +1,8 @@
 //! Library view: offline grid of local comics, filters, import, metadata editing.
 
 use crate::db::Comic;
+use crate::lists::{add_to_list_menu, ListPick};
+use crate::sortbar::{dir, sort_bar};
 use crate::{app_dir, App};
 use egui::{Color32, Rect, Sense, Vec2, pos2, vec2};
 
@@ -61,10 +63,82 @@ fn build_groups(comics: &[Comic], shown: &[usize], g: GroupBy) -> Vec<(String, V
     groups
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ComicSort {
+    #[default]
+    Series,
+    Title,
+    Added,
+    LastRead,
+    Progress,
+    Year,
+    Publisher,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum GroupSort {
+    #[default]
+    Name,
+    Count,
+    Unread,
+}
+
+fn progress(c: &Comic) -> f32 {
+    if c.read { 1.0 } else if c.page_count == 0 { 0.0 } else { (c.last_page + 1) as f32 / c.page_count as f32 }
+}
+
+/// Order library indices for display.
+fn sort_comics(comics: &[Comic], idx: &mut [usize], sort: ComicSort, desc: bool) {
+    let nat = crate::formats::natural_cmp;
+    idx.sort_by(|&a, &b| {
+        let (x, y) = (&comics[a], &comics[b]);
+        let by_series = || nat(&x.series, &y.series).then_with(|| nat(&x.number, &y.number));
+        let o = match sort {
+            ComicSort::Series => by_series(),
+            ComicSort::Title => nat(&x.display_title(), &y.display_title()),
+            ComicSort::Added => x.added.cmp(&y.added),
+            ComicSort::LastRead => x.read_at.cmp(&y.read_at),
+            ComicSort::Progress => progress(x).total_cmp(&progress(y)),
+            ComicSort::Year => nat(&x.year, &y.year).then_with(by_series),
+            ComicSort::Publisher => nat(&x.publisher, &y.publisher).then_with(by_series),
+        };
+        dir(o, desc)
+    });
+}
+
+/// For each series you've started: the first unread, unstarted issue after the last one you read.
+/// Most recently read series first.
+fn next_up(comics: &[Comic]) -> Vec<usize> {
+    let mut by_series: std::collections::HashMap<i64, Vec<usize>> = Default::default();
+    for (i, c) in comics.iter().enumerate() {
+        if let Some(s) = c.series_id {
+            by_series.entry(s).or_default().push(i);
+        }
+    }
+    let mut out: Vec<(Option<i64>, usize)> = Vec::new();
+    for mut idx in by_series.into_values() {
+        idx.sort_by(|&a, &b| crate::formats::natural_cmp(&comics[a].number, &comics[b].number));
+        let Some(last_read) = idx.iter().rposition(|&i| comics[i].read) else { continue };
+        if idx.iter().any(|&i| !comics[i].read && comics[i].last_page > 0) {
+            continue; // already in "Continue reading"
+        }
+        if let Some(&next) = idx[last_read + 1..].iter().find(|&&i| !comics[i].read) {
+            let recent = idx.iter().filter_map(|&i| comics[i].read_at).max();
+            out.push((recent, next));
+        }
+    }
+    out.sort_by_key(|&(recent, _)| std::cmp::Reverse(recent));
+    out.into_iter().map(|(_, i)| i).collect()
+}
+
 #[derive(Default)]
 pub struct LibraryState {
     search: String,
     filter: Filter,
+    sort: ComicSort,
+    desc: bool,
+    group_sort: GroupSort,
+    group_desc: bool,
     group_by: GroupBy,
     /// Group currently opened (e.g. one series); `None` shows the list of groups.
     group: Option<String>,
@@ -81,6 +155,14 @@ enum Action {
     Edit(i64),
     ShowInFolder(i64),
     Remove(i64),
+    AddToList(ListPick, i64),
+    /// Open the Metron series page.
+    SeriesInfo(i64),
+    /// Link a library series (id, name) to Metron.
+    Link(i64, String),
+    Rate(i64, u8),
+    /// Pull / unpull a Metron series.
+    Pull(i64, bool),
 }
 
 const CARD: Vec2 = vec2(150.0, 268.0);
@@ -131,6 +213,31 @@ impl App {
                 if before != self.lib.group_by {
                     self.lib.group = None;
                 }
+                if self.lib.group_by != GroupBy::Comics && self.lib.group.is_none() {
+                    sort_bar(
+                        ui,
+                        "group_sort",
+                        &[(GroupSort::Name, "Name"), (GroupSort::Count, "Comics"), (GroupSort::Unread, "Unread")],
+                        &mut self.lib.group_sort,
+                        &mut self.lib.group_desc,
+                    );
+                } else {
+                    sort_bar(
+                        ui,
+                        "comic_sort",
+                        &[
+                            (ComicSort::Series, "Series & number"),
+                            (ComicSort::Title, "Title"),
+                            (ComicSort::Added, "Date added"),
+                            (ComicSort::LastRead, "Last read"),
+                            (ComicSort::Progress, "Progress"),
+                            (ComicSort::Year, "Year"),
+                            (ComicSort::Publisher, "Publisher"),
+                        ],
+                        &mut self.lib.sort,
+                        &mut self.lib.desc,
+                    );
+                }
                 ui.separator();
                 if ui.button("Import files…").clicked()
                     && let Some(files) = rfd::FileDialog::new()
@@ -165,7 +272,12 @@ impl App {
                         let size = tex.size_vec2() * (260.0 / tex.size_vec2().x).min(1.0);
                         ui.image((tex.id(), size));
                     }
-                    action_buttons(ui, &sel, &mut actions);
+                    action_buttons(ui, &sel, &self.lists.cache, &mut actions);
+                    ui.separator();
+                    if let Some(r) = crate::pulls::stars(ui, self.db.mark("comic", sel.id).rating) {
+                        actions.push(Action::Rate(sel.id, r));
+                    }
+                    self.note_editor(ui, "comic", sel.id);
                     ui.separator();
                     egui::Grid::new("meta").num_columns(2).show(ui, |ui| {
                         for (k, v) in [
@@ -188,6 +300,11 @@ impl App {
                         ui.label(if sel.read { "Read".to_string() } else { format!("Page {} / {}", sel.last_page + 1, sel.page_count) });
                         ui.end_row();
                     });
+                    if let Some(issue) = sel.metron_issue_id {
+                        ui.separator();
+                        ui.strong("Creators");
+                        self.credits_ui(ui, issue, sel.summary.is_empty());
+                    }
                     if !sel.summary.is_empty() {
                         ui.separator();
                         ui.label(&sel.summary);
@@ -218,7 +335,15 @@ impl App {
             if self.lib.group_by != GroupBy::Comics {
                 match self.lib.group.clone() {
                     None => {
-                        let groups = build_groups(&self.comics, &shown, self.lib.group_by);
+                        let mut groups = build_groups(&self.comics, &shown, self.lib.group_by);
+                        let unread = |g: &(String, Vec<usize>)| g.1.iter().filter(|&&i| !self.comics[i].read).count();
+                        match self.lib.group_sort {
+                            // Name order (with "Unknown" last) comes from build_groups.
+                            GroupSort::Name if self.lib.group_desc => groups.reverse(),
+                            GroupSort::Name => {}
+                            GroupSort::Count => groups.sort_by(|a, b| dir(a.1.len().cmp(&b.1.len()), self.lib.group_desc)),
+                            GroupSort::Unread => groups.sort_by(|a, b| dir(unread(a).cmp(&unread(b)), self.lib.group_desc)),
+                        }
                         if let Some(name) = self.group_grid(ui, &groups, &mut loads) {
                             self.lib.group = Some(name);
                         }
@@ -233,30 +358,75 @@ impl App {
                             ui.heading(&name);
                             let unread = shown.iter().filter(|&&i| !self.comics[i].read).count();
                             ui.weak(format!("{} comics · {unread} unread", shown.len()));
+                            // A series group links straight into the tracker (series page, pull list).
+                            if self.lib.group_by == GroupBy::Series
+                                && let Some(c) = shown.first().map(|&i| &self.comics[i])
+                            {
+                                ui.separator();
+                                match (c.series_metron_id, c.series_id) {
+                                    (Some(m), _) => {
+                                        if ui.button("Series info").clicked() {
+                                            actions.push(Action::SeriesInfo(m));
+                                        }
+                                        let pulled = self.db.pulls().iter().any(|p| p.0 == m);
+                                        if ui.selectable_label(pulled, if pulled { "Pulled" } else { "Pull this series" }).clicked() {
+                                            actions.push(Action::Pull(m, !pulled));
+                                        }
+                                    }
+                                    (None, Some(local))
+                                        if ui.button("Link to Metron…").on_hover_text("Find this series on Metron to track missing issues and pull it").clicked() =>
+                                    {
+                                        actions.push(Action::Link(local, c.series.clone()));
+                                    }
+                                    _ => {}
+                                }
+                            }
                         });
                         ui.separator();
                     }
                 }
             }
 
-            if !reading.is_empty() && self.lib.filter == Filter::All && q.is_empty() && self.lib.group_by == GroupBy::Comics {
-                ui.strong("Continue reading");
-                egui::ScrollArea::horizontal().id_salt("continue").show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for c in &reading {
-                            self.card(ui, c, &mut loads, &mut actions);
-                        }
-                    });
-                });
-                ui.separator();
-            }
+            sort_comics(&self.comics, &mut shown, self.lib.sort, self.lib.desc);
+            let home = self.lib.filter == Filter::All && q.is_empty() && self.lib.group_by == GroupBy::Comics;
+            let (next, new) = if home {
+                let next: Vec<Comic> = next_up(&self.comics).into_iter().take(12).map(|i| self.comics[i].clone()).collect();
+                let week_ago = crate::db::now() - 7 * 24 * 3600;
+                let mut new: Vec<Comic> = self.comics.iter().filter(|c| c.added >= week_ago).cloned().collect();
+                new.sort_by_key(|c| std::cmp::Reverse(c.added));
+                new.truncate(24);
+                (next, new)
+            } else {
+                (vec![], vec![])
+            };
+            let reading = if home { reading } else { vec![] };
 
-            let cols = ((ui.available_width() + 8.0) / (CARD.x + 8.0)).floor().max(1.0) as usize;
-            let rows = shown.len().div_ceil(cols);
-            egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, CARD.y + 8.0, rows, |ui, range| {
-                for row in range {
+            // One scroll area for the home rows and the grid, so small windows can reach everything.
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                for (title, id, items) in [("Continue reading", "continue", &reading), ("Next up", "next_up", &next), ("New this week", "new_week", &new)] {
+                    if items.is_empty() {
+                        continue;
+                    }
+                    ui.strong(title);
+                    egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for c in items {
+                                self.card(ui, c, &mut loads, &mut actions);
+                            }
+                        });
+                    });
+                    ui.separator();
+                }
+                let cols = ((ui.available_width() + 8.0) / (CARD.x + 8.0)).floor().max(1.0) as usize;
+                for row in shown.chunks(cols) {
+                    // Off-screen rows only reserve space: big libraries stay fast.
+                    let row_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), CARD.y));
+                    if !ui.is_rect_visible(row_rect) {
+                        ui.allocate_space(vec2(ui.available_width(), CARD.y));
+                        continue;
+                    }
                     ui.horizontal(|ui| {
-                        for &i in shown.iter().skip(row * cols).take(cols) {
+                        for &i in row {
                             let c = self.comics[i].clone();
                             self.card(ui, &c, &mut loads, &mut actions);
                         }
@@ -292,6 +462,18 @@ impl App {
                     }
                 }
                 Action::Remove(id) => self.lib.confirm_remove = Some(id),
+                Action::AddToList(pick, id) => self.add_to_list(pick, "comic", id),
+                Action::SeriesInfo(id) => self.open_metron_series(&ctx, id),
+                Action::Link(local, name) => self.start_link(&ctx, local, &name),
+                Action::Pull(m, on) => {
+                    self.db.set_pull(m, on);
+                    self.status = if on { "Added to your pull list.".into() } else { "Removed from your pull list.".into() };
+                }
+                Action::Rate(id, stars) => {
+                    let mut m = self.db.mark("comic", id);
+                    m.rating = stars;
+                    self.db.set_mark("comic", id, &m);
+                }
             }
         }
     }
@@ -343,6 +525,17 @@ impl App {
             }
         });
         clicked
+    }
+
+    /// A library comic's cover scaled into `rect` (dark placeholder until it loads).
+    pub(crate) fn paint_comic_cover(&mut self, ui: &egui::Ui, id: i64, rect: Rect, loads: &mut usize) {
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 3.0, Color32::from_gray(40));
+        if let Some(tex) = self.cover(ui.ctx(), id, loads) {
+            let s = tex.size_vec2();
+            let scale = (rect.width() / s.x).min(rect.height() / s.y);
+            painter.image(tex.id(), Rect::from_center_size(rect.center(), s * scale), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
     }
 
     fn cover(&mut self, ctx: &egui::Context, id: i64, loads: &mut usize) -> Option<egui::TextureHandle> {
@@ -409,7 +602,8 @@ impl App {
                 actions.push(Action::Select(c.id));
                 ui.close();
             }
-            action_buttons(ui, c, actions);
+            let lists = self.lists.cache.clone();
+            action_buttons(ui, c, &lists, actions);
         });
     }
 
@@ -504,7 +698,7 @@ impl App {
     }
 }
 
-fn action_buttons(ui: &mut egui::Ui, c: &Comic, actions: &mut Vec<Action>) {
+fn action_buttons(ui: &mut egui::Ui, c: &Comic, lists: &[(i64, String, i64)], actions: &mut Vec<Action>) {
     let mut clicked = |ui: &mut egui::Ui, label: &str, a: Action| {
         if ui.button(label).clicked() {
             actions.push(a);
@@ -518,8 +712,16 @@ fn action_buttons(ui: &mut egui::Ui, c: &Comic, actions: &mut Vec<Action>) {
         clicked(ui, "Mark as read", Action::SetRead(c.id, true));
     }
     clicked(ui, "Edit metadata…", Action::Edit(c.id));
+    match (c.series_metron_id, c.series_id) {
+        (Some(m), _) => clicked(ui, "Series info", Action::SeriesInfo(m)),
+        (None, Some(local)) => clicked(ui, "Link series to Metron…", Action::Link(local, c.series.clone())),
+        _ => {}
+    }
     clicked(ui, "Show in folder", Action::ShowInFolder(c.id));
     clicked(ui, "Remove…", Action::Remove(c.id));
+    if let Some(pick) = add_to_list_menu(ui, lists) {
+        actions.push(Action::AddToList(pick, c.id));
+    }
 }
 
 #[cfg(test)]
@@ -528,6 +730,42 @@ mod tests {
 
     fn comic(series: &str, writer: &str, year: &str) -> Comic {
         Comic { series: series.into(), writer: writer.into(), year: year.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn next_up_picks_issue_after_last_read() {
+        let c = |id, series, number: &str, read, read_at| Comic {
+            id,
+            series_id: Some(series),
+            number: number.into(),
+            read,
+            read_at,
+            ..Default::default()
+        };
+        let comics = vec![
+            c(1, 1, "1", true, Some(10)),
+            c(2, 1, "10", false, None),
+            c(3, 1, "2", true, Some(20)),
+            c(4, 1, "3", false, None),
+            c(5, 2, "1", false, None), // never started: no next up
+            c(6, 3, "1", true, Some(30)),
+            c(7, 3, "2", false, None),
+        ];
+        let ids: Vec<i64> = next_up(&comics).into_iter().map(|i| comics[i].id).collect();
+        assert_eq!(ids, [7, 4], "series 3 read most recently; series 1 continues at #3, not #10");
+    }
+
+    #[test]
+    fn comic_sorting() {
+        let c = |id, series: &str, number: &str, added| Comic { id, series: series.into(), number: number.into(), added, ..Default::default() };
+        let comics = vec![c(1, "Saga", "10", 5), c(2, "Saga", "2", 9), c(3, "Aliens", "1", 1)];
+        let order = |s, d| {
+            let mut idx = vec![0, 1, 2];
+            sort_comics(&comics, &mut idx, s, d);
+            idx.iter().map(|&i| comics[i].id).collect::<Vec<_>>()
+        };
+        assert_eq!(order(ComicSort::Series, false), [3, 2, 1]);
+        assert_eq!(order(ComicSort::Added, true), [2, 1, 3]);
     }
 
     #[test]

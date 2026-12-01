@@ -6,8 +6,12 @@ mod downloads;
 mod formats;
 mod import;
 mod library;
+mod lists;
 mod meta;
+mod metron;
+mod pulls;
 mod reader;
+mod sortbar;
 mod sources;
 
 use db::{Comic, Db, SeriesMeta};
@@ -49,11 +53,14 @@ fn default_library_dir() -> PathBuf {
     home.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("Comics")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
     Library,
     Browse,
     Series,
+    Pulls,
+    MetronSeries(i64),
+    Lists,
     Downloads,
     Reader,
     Settings,
@@ -70,6 +77,8 @@ enum TouchMode {
 pub struct DownloadContext {
     series: SeriesInfo,
     issue: Issue,
+    /// (Metron series id, Metron issue id) when started from a tracker page.
+    metron: Option<(i64, i64)>,
 }
 
 enum Msg {
@@ -80,6 +89,12 @@ enum Msg {
     Thumb(String, Option<ColorImage>),
     DlProgress(String, usize, usize),
     DlFailed(String, String),
+    MWeek(metron::Date, Result<Vec<metron::MIssue>, String>),
+    MSeries(i64, Result<(metron::MSeries, Vec<metron::MIssue>), String>),
+    MSearch(u64, Result<Vec<(metron::MSeries, String)>, String>),
+    MIssueDetail(i64, Result<metron::IssueDetail, String>),
+    /// GetComics lookup for a Metron issue: (issue, automatic?, post found).
+    Found(Box<metron::MIssue>, bool, Result<Option<SeriesInfo>, String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -98,10 +113,12 @@ impl DlState {
 }
 
 /// One row of the download manager.
+#[derive(Clone)]
 struct DlEntry {
     key: String,
     series: SeriesInfo,
     issue: Issue,
+    metron: Option<(i64, i64)>,
     state: DlState,
 }
 
@@ -109,6 +126,7 @@ struct DownloadJob {
     source: &'static dyn sources::Source,
     series: SeriesInfo,
     issue: Issue,
+    metron: Option<(i64, i64)>,
     lib_dir: PathBuf,
 }
 
@@ -143,6 +161,18 @@ pub struct App {
     downloads: Vec<DlEntry>,
     /// Keys the downloader thread should skip or abort.
     cancelled: Arc<Mutex<HashSet<String>>>,
+
+    // tracker (Metron)
+    metron_token: String,
+    auto_download: bool,
+    /// Auto-download also tries issues on the want list.
+    auto_wanted: bool,
+    /// `ctx.input().time` of the next automatic pull check.
+    auto_next: f64,
+    owned: pulls::Owned,
+    pulls: pulls::PullsState,
+    lists: lists::ListsState,
+    dl_view: downloads::DownloadsView,
 }
 
 impl App {
@@ -188,7 +218,20 @@ impl App {
             thumbs: HashMap::new(),
             downloads: Vec::new(),
             cancelled,
+            metron_token: String::new(),
+            auto_download: true,
+            auto_wanted: true,
+            auto_next: 5.0, // first check shortly after start-up
+            owned: Default::default(),
+            pulls: Default::default(),
+            lists: Default::default(),
+            dl_view: Default::default(),
         };
+        app.metron_token = app.db.setting("metron_token").unwrap_or_default();
+        app.auto_download = app.db.setting("auto_download").as_deref() != Some("false");
+        app.auto_wanted = app.db.setting("auto_wanted").as_deref() != Some("false");
+        app.refresh_lists();
+        app.db.repair_escaped_titles();
         app.reload();
         if let Some(path) = open.and_then(|p| std::path::absolute(&p).ok()) {
             app.open_path(ctx, &path);
@@ -218,6 +261,7 @@ impl App {
             Ok(c) => self.comics = c,
             Err(e) => self.status = format!("Database error: {e}"),
         }
+        self.owned = pulls::Owned::build(&self.comics);
         self.comics_dirty = false;
     }
 
@@ -312,6 +356,12 @@ impl App {
         }
         match self.db.add_comic(series_id, &info, &path, &item.format, chapter) {
             Ok(id) => {
+                if let Some((metron_series, metron_issue)) = dl.as_ref().and_then(|d| d.metron) {
+                    self.db.link_comic(id, metron_issue);
+                    if let Some(sid) = series_id {
+                        self.db.link_series(sid, metron_series);
+                    }
+                }
                 if let Some(jpg) = &item.cover_jpg {
                     let _ = std::fs::write(app_dir().join("covers").join(format!("{id}.jpg")), jpg);
                 }
@@ -363,6 +413,9 @@ impl App {
                         self.set_dl(&key, DlState::Failed(e));
                     }
                 }
+                m @ (Msg::MWeek(..) | Msg::MSeries(..) | Msg::MSearch(..) | Msg::MIssueDetail(..) | Msg::Found(..)) => {
+                    self.on_metron_msg(ctx, m)
+                }
             }
         }
         if self.comics_dirty {
@@ -371,6 +424,12 @@ impl App {
     }
 
     fn queue_download(&mut self, series: &SeriesInfo, issue: &Issue) {
+        let metron = self.downloads.iter().find(|e| e.key == dl_key(series, issue)).and_then(|e| e.metron);
+        self.queue_download_linked(series, issue, metron);
+    }
+
+    /// Queue a download; `metron` links the resulting comic to a Metron series/issue.
+    fn queue_download_linked(&mut self, series: &SeriesInfo, issue: &Issue, metron: Option<(i64, i64)>) {
         let Some(source) = sources::by_id(&series.source) else { return };
         let key = dl_key(series, issue);
         if self.dl_state(&key).is_some_and(DlState::active) {
@@ -378,10 +437,14 @@ impl App {
         }
         self.cancelled.lock().unwrap().remove(&key);
         match self.downloads.iter_mut().find(|e| e.key == key) {
-            Some(e) => e.state = DlState::Queued,
-            None => self.downloads.push(DlEntry { key, series: series.clone(), issue: issue.clone(), state: DlState::Queued }),
+            Some(e) => {
+                e.state = DlState::Queued;
+                e.metron = e.metron.or(metron);
+            }
+            None => self.downloads.push(DlEntry { key, series: series.clone(), issue: issue.clone(), metron, state: DlState::Queued }),
         }
-        let _ = self.dl_tx.send(DownloadJob { source, series: series.clone(), issue: issue.clone(), lib_dir: self.lib_dir.clone() });
+        let job = DownloadJob { source, series: series.clone(), issue: issue.clone(), metron, lib_dir: self.lib_dir.clone() };
+        let _ = self.dl_tx.send(job);
     }
 
     fn apply_touch_style(&mut self, ctx: &egui::Context) {
@@ -422,6 +485,11 @@ impl App {
                 if ui.selectable_label(browsing, "Browse").clicked() {
                     self.view = if self.browse.series.is_some() && self.view == View::Browse { View::Series } else { View::Browse };
                 }
+                let tracking = matches!(self.view, View::Pulls | View::MetronSeries(_));
+                if ui.selectable_label(tracking, "Pulls").clicked() {
+                    self.view = View::Pulls;
+                }
+                ui.selectable_value(&mut self.view, View::Lists, "Lists");
                 ui.selectable_value(&mut self.view, View::Settings, "Settings");
                 if self.reader.is_some() && ui.selectable_label(false, "Resume reading").clicked() {
                     self.view = View::Reader;
@@ -449,6 +517,12 @@ impl App {
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_contents(ui));
+        });
+    }
+
+    fn settings_contents(&mut self, ui: &mut egui::Ui) {
+        {
             ui.heading("Settings");
             ui.add_space(8.0);
             egui::Grid::new("settings").num_columns(2).spacing([16.0, 12.0]).show(ui, |ui| {
@@ -504,11 +578,49 @@ impl App {
                 }
                 ui.end_row();
 
+                ui.label("Metron API token");
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let r = ui.add(egui::TextEdit::singleline(&mut self.metron_token).password(true).desired_width(320.0));
+                        if r.changed() {
+                            self.db.set_setting("metron_token", self.metron_token.trim());
+                        }
+                        // For touch (no Ctrl+V): replace the field with the clipboard contents.
+                        if ui.button("Paste").clicked() {
+                            self.metron_token.clear();
+                            r.request_focus();
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                        }
+                        if !self.metron_token.is_empty() && ui.button("Clear").clicked() {
+                            self.metron_token.clear();
+                            self.db.set_setting("metron_token", "");
+                        }
+                        if ui.button("Get a token").clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab("https://metron.cloud/"));
+                        }
+                    });
+                    ui.weak("Free account at metron.cloud; the token is on your account page. Used for Pulls and series pages.");
+                });
+                ui.end_row();
+
+                ui.label("Pull list");
+                ui.vertical(|ui| {
+                    if ui.checkbox(&mut self.auto_download, "Automatically download new issues of pulled series (checked every 6 hours)").changed() {
+                        self.db.set_setting("auto_download", if self.auto_download { "true" } else { "false" });
+                    }
+                    ui.add_enabled_ui(self.auto_download, |ui| {
+                        if ui.checkbox(&mut self.auto_wanted, "Also auto-download issues on your want list").changed() {
+                            self.db.set_setting("auto_wanted", if self.auto_wanted { "true" } else { "false" });
+                        }
+                    });
+                });
+                ui.end_row();
+
                 ui.label("Data folder");
                 ui.monospace(app_dir().display().to_string());
                 ui.end_row();
             });
-        });
+        }
     }
 }
 
@@ -562,11 +674,16 @@ impl eframe::App for App {
             self.view = View::Library;
         }
 
+        self.auto_tick(&ctx);
         self.top_bar(ui);
+        self.link_dialog(&ctx);
         match self.view {
             View::Library => self.library_ui(ui),
             View::Browse => self.browse_ui(ui),
             View::Series => self.series_ui(ui),
+            View::Pulls => self.pulls_ui(ui),
+            View::MetronSeries(id) => self.metron_series_ui(ui, id),
+            View::Lists => self.lists_ui(ui),
             View::Downloads => self.downloads_ui(ui),
             View::Settings => self.settings_ui(ui),
             View::Reader => {}
@@ -596,7 +713,7 @@ fn spawn_downloader(tx: Sender<Msg>, ctx: egui::Context, cancelled: Arc<Mutex<Ha
             match result {
                 Ok(paths) => {
                     for path in paths {
-                        let ctx_box = Box::new(DownloadContext { series: job.series.clone(), issue: job.issue.clone() });
+                        let ctx_box = Box::new(DownloadContext { series: job.series.clone(), issue: job.issue.clone(), metron: job.metron });
                         let _ = tx.send(Msg::Imported(import::scan(&path), Some(ctx_box)));
                     }
                 }

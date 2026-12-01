@@ -1,6 +1,7 @@
 //! Browse (online listings/search) and Series (issue list + downloads) views.
 
-use crate::sources::{self, ListPage, SeriesInfo};
+use crate::sources::{self, ListPage, ListSort, SeriesInfo};
+use crate::sortbar::{filter_box, has};
 use crate::{app_dir, App, DlState, Msg, View};
 use egui::{Color32, Rect, Sense, vec2};
 use std::hash::{Hash, Hasher};
@@ -13,6 +14,9 @@ pub struct BrowseState {
     /// `None` = latest updates, `Some(q)` = search results.
     active_query: Option<String>,
     page: u32,
+    sort: ListSort,
+    /// Narrows the loaded page locally (the site's own search is the Search box).
+    filter: String,
     /// Items per page, sized to the window; `pending_per_page` waits for a resize to settle.
     per_page: u32,
     pending_per_page: Option<(u32, f64)>,
@@ -53,12 +57,12 @@ impl BrowseState {
         self.req += 1;
         self.loading = true;
         self.started = true;
-        let (req, src, q, page, per, tx, ctx) =
-            (self.req, self.source(), self.active_query.clone(), self.page.max(1), self.per_page.max(1), tx.clone(), ctx.clone());
+        let (req, src, q, page, per, sort, tx, ctx) =
+            (self.req, self.source(), self.active_query.clone(), self.page.max(1), self.per_page.max(1), self.sort, tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let res = match &q {
-                Some(q) => src.search(q, page, per),
-                None => src.latest(page, per),
+                Some(q) => src.search(q, page, per, sort),
+                None => src.latest(page, per, sort),
             };
             let _ = tx.send(Msg::Listing(req, res.map_err(net_hint)));
             ctx.request_repaint();
@@ -131,7 +135,7 @@ fn per_page_for(area: egui::Vec2) -> u32 {
 const COVER_H: f32 = 220.0;
 
 impl App {
-    fn thumb(&mut self, url: &str) -> Option<egui::TextureHandle> {
+    pub(crate) fn thumb(&mut self, url: &str) -> Option<egui::TextureHandle> {
         if url.is_empty() {
             return None;
         }
@@ -145,7 +149,7 @@ impl App {
         }
     }
 
-    fn paint_cover(&mut self, ui: &egui::Ui, url: &str, rect: Rect) {
+    pub(crate) fn paint_cover(&mut self, ui: &egui::Ui, url: &str, rect: Rect) {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, Color32::from_gray(40));
         if let Some(tex) = self.thumb(url) {
@@ -225,6 +229,27 @@ impl App {
                 if ui.button("Refresh").clicked() {
                     self.browse.load(&self.tx, &ctx);
                 }
+                let mut options = vec![
+                    (ListSort::Newest, "Newest"),
+                    (ListSort::Oldest, "Oldest"),
+                    (ListSort::TitleAz, "Title A–Z"),
+                    (ListSort::TitleZa, "Title Z–A"),
+                ];
+                if self.browse.active_query.is_some() {
+                    options.insert(0, (ListSort::Relevance, "Best match"));
+                }
+                let before = self.browse.sort;
+                let label = options.iter().find(|o| o.0 == self.browse.sort).map(|o| o.1).unwrap_or("Newest");
+                egui::ComboBox::from_id_salt("browse_sort").selected_text(format!("Sort: {label}")).show_ui(ui, |ui| {
+                    for (v, l) in &options {
+                        ui.selectable_value(&mut self.browse.sort, *v, *l);
+                    }
+                });
+                if before != self.browse.sort {
+                    self.browse.page = 1;
+                    self.browse.load(&self.tx, &ctx);
+                }
+                filter_box(ui, &mut self.browse.filter, "Filter this page…");
                 if ui.button("Open site in browser").clicked() {
                     ctx.open_url(egui::OpenUrl::new_tab(self.browse.source().home()));
                 }
@@ -250,8 +275,9 @@ impl App {
 
         let mut open = None;
         egui::CentralPanel::default().show(ui, |ui| {
+            let f = self.browse.filter.to_lowercase();
             let items = match &self.browse.listing {
-                Some(Ok(l)) => l.items.clone(),
+                Some(Ok(l)) => l.items.iter().filter(|i| has(&i.title, &f) || has(&i.subtitle, &f)).cloned().collect::<Vec<_>>(),
                 Some(Err(e)) => {
                     ui.colored_label(Color32::from_rgb(230, 120, 100), e);
                     return;

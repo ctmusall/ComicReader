@@ -91,7 +91,7 @@ fn dir_of(path: &str) -> String {
 
 /// Join a relative href onto a zip directory, resolving `..` and dropping `#fragment`.
 fn resolve(base: &str, href: &str) -> String {
-    let href = href.split('#').next().unwrap_or("").replace("%20", " ");
+    let href = crate::sources::percent_decode(href.split('#').next().unwrap_or(""));
     let mut parts: Vec<&str> = base.split('/').filter(|p| !p.is_empty()).collect();
     for seg in href.split('/') {
         match seg {

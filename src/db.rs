@@ -34,6 +34,54 @@ const MIGRATIONS: &[&str] = &[
         summary TEXT NOT NULL DEFAULT '');
      CREATE INDEX comics_series ON comics(series_id);
      CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    // v2: tracker (Metron cache, pulls, marks, lists) and links from the library to Metron.
+    "CREATE TABLE metron_series(
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        volume INTEGER NOT NULL DEFAULT 0,
+        year_began INTEGER NOT NULL DEFAULT 0,
+        year_end INTEGER NOT NULL DEFAULT 0,
+        publisher TEXT NOT NULL DEFAULT '',
+        issue_count INTEGER NOT NULL DEFAULT 0,
+        description TEXT NOT NULL DEFAULT '',
+        genres TEXT NOT NULL DEFAULT '',
+        fetched_at INTEGER NOT NULL DEFAULT 0,
+        issues_fetched_at INTEGER NOT NULL DEFAULT 0);
+     CREATE TABLE metron_issues(
+        id INTEGER PRIMARY KEY,
+        series_id INTEGER NOT NULL,
+        number TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '',
+        store_date TEXT NOT NULL DEFAULT '',
+        cover_date TEXT NOT NULL DEFAULT '',
+        image TEXT NOT NULL DEFAULT '');
+     CREATE INDEX metron_issues_series ON metron_issues(series_id);
+     CREATE INDEX metron_issues_store ON metron_issues(store_date);
+     CREATE TABLE metron_weeks(week_start TEXT PRIMARY KEY, fetched_at INTEGER NOT NULL);
+     CREATE TABLE pulls(series_id INTEGER PRIMARY KEY, added INTEGER NOT NULL, auto_download INTEGER NOT NULL DEFAULT 1);
+     CREATE TABLE marks(
+        kind TEXT NOT NULL,
+        ref INTEGER NOT NULL,
+        rating INTEGER NOT NULL DEFAULT 0,
+        note TEXT NOT NULL DEFAULT '',
+        want INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(kind, ref));
+     CREATE TABLE lists(id INTEGER PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL);
+     CREATE TABLE list_items(
+        list_id INTEGER NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        ref INTEGER NOT NULL);
+     CREATE TABLE pull_attempts(issue_id INTEGER PRIMARY KEY, last_try INTEGER NOT NULL);
+     ALTER TABLE series ADD COLUMN metron_id INTEGER;
+     ALTER TABLE comics ADD COLUMN metron_issue_id INTEGER;",
+    // v3: per-issue credits and synopsis (Metron issue detail endpoint).
+    "CREATE TABLE metron_issue_details(
+        id INTEGER PRIMARY KEY,
+        description TEXT NOT NULL DEFAULT '',
+        credits TEXT NOT NULL DEFAULT '',
+        pages INTEGER NOT NULL DEFAULT 0,
+        fetched_at INTEGER NOT NULL);",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -48,6 +96,8 @@ pub struct Comic {
     pub page_count: usize,
     pub last_page: usize,
     pub read: bool,
+    /// When it was added to the library (unix seconds).
+    pub added: i64,
     pub read_at: Option<i64>,
     /// Came from an online source (vs. imported from disk).
     pub downloaded: bool,
@@ -58,6 +108,10 @@ pub struct Comic {
     pub year: String,
     pub genres: String,
     pub web: String,
+    /// Metron issue this comic was downloaded as (or linked to).
+    pub metron_issue_id: Option<i64>,
+    /// Metron series the comic's series is linked to.
+    pub series_metron_id: Option<i64>,
 }
 
 impl Comic {
@@ -101,6 +155,8 @@ pub struct SeriesMeta {
 
 pub struct Db(Connection);
 
+mod tracker;
+
 pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
@@ -138,8 +194,9 @@ impl Db {
     pub fn comics(&self) -> rusqlite::Result<Vec<Comic>> {
         let mut st = self.0.prepare(
             "SELECT c.id, c.series_id, COALESCE(s.title, ''), c.number, c.title, c.path, c.format, c.page_count,
-                    c.last_page, c.read, 0, c.read_at, c.source_chapter_id IS NOT NULL, c.writer, c.penciller, c.summary,
-                    COALESCE(s.publisher, ''), COALESCE(s.year, ''), COALESCE(s.genres, ''), COALESCE(s.source_url, '')
+                    c.last_page, c.read, c.added, c.read_at, c.source_chapter_id IS NOT NULL, c.writer, c.penciller, c.summary,
+                    COALESCE(s.publisher, ''), COALESCE(s.year, ''), COALESCE(s.genres, ''), COALESCE(s.source_url, ''),
+                    c.metron_issue_id, s.metron_id
              FROM comics c LEFT JOIN series s ON s.id = c.series_id",
         )?;
         let rows = st.query_map([], |r| {
@@ -154,6 +211,7 @@ impl Db {
                 page_count: r.get::<_, i64>(7)? as usize,
                 last_page: r.get::<_, i64>(8)? as usize,
                 read: r.get(9)?,
+                added: r.get(10)?,
                 read_at: r.get(11)?,
                 downloaded: r.get(12)?,
                 writer: r.get(13)?,
@@ -163,6 +221,8 @@ impl Db {
                 year: r.get(17)?,
                 genres: r.get(18)?,
                 web: r.get(19)?,
+                metron_issue_id: r.get(20)?,
+                series_metron_id: r.get(21)?,
             })
         })?;
         let mut v = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -172,6 +232,25 @@ impl Db {
                 .then_with(|| crate::formats::natural_cmp(&a.title, &b.title))
         });
         Ok(v)
+    }
+
+    /// Decode leftover URL escapes ("Pixar%27s") in comic and series titles. Cheap when nothing matches.
+    pub fn repair_escaped_titles(&self) {
+        let fix = |table: &str, col: &str| {
+            let sql = format!("SELECT id, {col} FROM {table} WHERE {col} LIKE '%\\%__%' ESCAPE '\\'");
+            let rows: Vec<(i64, String)> = match self.0.prepare(&sql) {
+                Ok(mut st) => st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default(),
+                Err(_) => vec![],
+            };
+            for (id, text) in rows {
+                let decoded = crate::sources::percent_decode(&text);
+                if decoded != text {
+                    let _ = self.0.execute(&format!("UPDATE {table} SET {col}=? WHERE id=?"), params![decoded, id]);
+                }
+            }
+        };
+        fix("comics", "title");
+        fix("series", "title");
     }
 
     pub fn has_path(&self, path: &str) -> bool {
@@ -280,6 +359,34 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrating_v1_to_v2_keeps_comics() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;
+             INSERT INTO series(title) VALUES ('Saga');
+             INSERT INTO comics(series_id, number, title, path, added) VALUES (1, '1', 'Saga #1', 'C:/saga1.cbz', 0);").unwrap();
+        let db = Db::init(conn).unwrap();
+        let c = &db.comics().unwrap()[0];
+        assert_eq!((c.series.as_str(), c.metron_issue_id, c.series_metron_id), ("Saga", None, None));
+        let v: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn escaped_titles_are_repaired() {
+        let db = Db::memory().unwrap();
+        let info = ComicInfo { title: "Disney and Pixar%27s Cars".into(), ..Default::default() };
+        let sid = db.upsert_series(&SeriesMeta { title: "Pixar%27s".into(), ..Default::default() }).unwrap();
+        db.add_comic(Some(sid), &info, "C:/x.cbz", "cbz", None).unwrap();
+        db.add_comic(None, &ComicInfo { title: "100% Pure".into(), ..Default::default() }, "C:/y.cbz", "cbz", None).unwrap();
+        db.repair_escaped_titles();
+        let titles: Vec<String> = db.comics().unwrap().into_iter().map(|c| c.title).collect();
+        assert!(titles.contains(&"Disney and Pixar's Cars".to_string()));
+        assert!(titles.contains(&"100% Pure".to_string()), "a lone % is left alone");
+        assert_eq!(db.comics().unwrap().iter().find(|c| c.series_id == Some(sid)).unwrap().series, "Pixar's");
+    }
 
     #[test]
     fn migrate_is_idempotent_and_versioned() {

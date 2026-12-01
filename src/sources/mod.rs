@@ -2,6 +2,7 @@
 
 pub mod download;
 mod getcomics;
+pub use getcomics::find_issue;
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -48,14 +49,26 @@ pub struct SeriesInfo {
     pub issues: Vec<Issue>,
 }
 
+/// Server-side order for listings and searches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ListSort {
+    #[default]
+    Newest,
+    Oldest,
+    TitleAz,
+    TitleZa,
+    /// Best match first (searches only; listings fall back to newest).
+    Relevance,
+}
+
 pub trait Source: Send + Sync {
     fn id(&self) -> &'static str;
     fn name(&self) -> &'static str;
     /// Site home page, for "Open in browser".
     fn home(&self) -> &'static str;
     /// `per_page` is sized to what fits on screen; sources clamp it to their own limits.
-    fn latest(&self, page: u32, per_page: u32) -> Result<ListPage, String>;
-    fn search(&self, query: &str, page: u32, per_page: u32) -> Result<ListPage, String>;
+    fn latest(&self, page: u32, per_page: u32, sort: ListSort) -> Result<ListPage, String>;
+    fn search(&self, query: &str, page: u32, per_page: u32, sort: ListSort) -> Result<ListPage, String>;
     fn series(&self, url: &str) -> Result<SeriesInfo, String>;
     /// Referer sent with every request to this site.
     fn referer(&self) -> &'static str;
@@ -70,7 +83,7 @@ pub fn by_id(id: &str) -> Option<&'static dyn Source> {
 }
 
 /// Shared client. No overall timeout (comic files can be hundreds of MB); page requests set their own.
-fn client() -> &'static reqwest::blocking::Client {
+pub(crate) fn client() -> &'static reqwest::blocking::Client {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
@@ -111,6 +124,27 @@ pub fn encode(s: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
+}
+
+/// Decode `%XX` escapes (as UTF-8). Malformed escapes are kept as-is.
+pub fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Plain text of an HTML fragment: tags stripped, entities decoded, whitespace collapsed.

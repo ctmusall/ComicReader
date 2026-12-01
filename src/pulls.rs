@@ -1,0 +1,1424 @@
+//! Tracker views backed by Metron: weekly releases, pull list, want list, series pages,
+//! linking library series to Metron, and auto-downloading pulled issues from GetComics.
+
+use crate::db::{now, Comic};
+use crate::lists::{add_to_list_menu, ListPick};
+use crate::metron::{self, norm_number, Date, MIssue, MSeries};
+use crate::sortbar::{dir, filter_box, has, sort_bar};
+use crate::{App, Msg, View};
+use egui::{Color32, Rect, Sense, vec2};
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+/// Which local comic (id, read) holds a Metron issue: linked directly, or same number in a linked series.
+#[derive(Default)]
+pub struct Owned {
+    by_issue: HashMap<i64, (i64, bool)>,
+    by_series_num: HashMap<(i64, String), (i64, bool)>,
+}
+
+impl Owned {
+    pub fn build(comics: &[Comic]) -> Owned {
+        let mut o = Owned::default();
+        for c in comics {
+            if let Some(id) = c.metron_issue_id {
+                o.by_issue.insert(id, (c.id, c.read));
+            }
+            if let Some(sid) = c.series_metron_id
+                && !c.number.is_empty()
+            {
+                o.by_series_num.insert((sid, norm_number(&c.number)), (c.id, c.read));
+            }
+        }
+        o
+    }
+
+    pub fn get(&self, is: &MIssue) -> Option<(i64, bool)> {
+        self.by_issue.get(&is.id).or_else(|| self.by_series_num.get(&(is.series_id, norm_number(&is.number)))).copied()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Tab {
+    #[default]
+    Home,
+    Week,
+    Pulls,
+    Want,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeriesSort {
+    #[default]
+    Relevance,
+    Name,
+    Year,
+    Issues,
+}
+
+/// Filters and order for Metron series search results.
+#[derive(Clone, Default)]
+pub struct SeriesFilter {
+    pub text: String,
+    pub publisher: String,
+    pub year_min: i64,
+    pub year_max: i64,
+    pub min_issues: i64,
+    pub sort: SeriesSort,
+    pub desc: bool,
+}
+
+/// Series results that pass the filter, in the chosen order.
+pub fn filter_series(all: &[(MSeries, String)], f: &SeriesFilter) -> Vec<(MSeries, String)> {
+    let t = f.text.to_lowercase();
+    let mut v: Vec<(MSeries, String)> = all
+        .iter()
+        .filter(|(s, _)| {
+            (has(&s.label(), &t) || has(&s.publisher, &t))
+                && (f.publisher.is_empty() || s.publisher == f.publisher)
+                && (f.year_min == 0 || s.year_began >= f.year_min)
+                && (f.year_max == 0 || (s.year_began > 0 && s.year_began <= f.year_max))
+                && s.issue_count >= f.min_issues
+        })
+        .cloned()
+        .collect();
+    let nat = crate::formats::natural_cmp;
+    match f.sort {
+        SeriesSort::Relevance => {
+            if f.desc {
+                v.reverse();
+            }
+        }
+        SeriesSort::Name => v.sort_by(|a, b| dir(nat(&a.0.name, &b.0.name).then(a.0.year_began.cmp(&b.0.year_began)), f.desc)),
+        SeriesSort::Year => v.sort_by(|a, b| dir(a.0.year_began.cmp(&b.0.year_began).then_with(|| nat(&a.0.name, &b.0.name)), f.desc)),
+        SeriesSort::Issues => v.sort_by(|a, b| dir(a.0.issue_count.cmp(&b.0.issue_count), f.desc)),
+    }
+    v
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum IssueSort {
+    #[default]
+    Series,
+    Released,
+}
+
+fn sort_issues(v: &mut [MIssue], sort: IssueSort, desc: bool) {
+    let nat = crate::formats::natural_cmp;
+    v.sort_by(|a, b| {
+        let o = match sort {
+            IssueSort::Series => nat(&a.series_name, &b.series_name).then_with(|| nat(&a.number, &b.number)),
+            IssueSort::Released => a.store_date.cmp(&b.store_date).then_with(|| nat(&a.series_name, &b.series_name)),
+        };
+        dir(o, desc)
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum PullSort {
+    #[default]
+    Name,
+    Latest,
+    Next,
+    Missing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum StatusFilter {
+    #[default]
+    All,
+    Missing,
+    Owned,
+    Read,
+    Wanted,
+    Upcoming,
+}
+
+#[derive(Default)]
+pub struct PullsState {
+    tab: Tab,
+    week: Option<Date>,
+    loading_weeks: HashSet<Date>,
+    week_err: Option<String>,
+    filter: String,
+    search: String,
+    search_req: u64,
+    search_loading: bool,
+    /// Series search results with cover URLs; shown in place of the tab content.
+    search_results: Option<Result<Vec<(MSeries, String)>, String>>,
+    loading_series: HashSet<i64>,
+    series_err: HashMap<i64, String>,
+    finding: HashSet<i64>,
+    /// Library series being linked to Metron: (local series id, its name).
+    pub linking: Option<(i64, String)>,
+    /// Note being edited: (kind, ref, text). Saved on every change.
+    note: Option<(String, i64, String)>,
+    /// View to return to from a series page.
+    pub back: Option<View>,
+    /// Weeks still to load before the auto-download check runs.
+    auto_pending: usize,
+    // sort / filter state per view
+    series_filter: SeriesFilter,
+    week_sort: IssueSort,
+    week_desc: bool,
+    pulls_filter: String,
+    pulls_sort: PullSort,
+    pulls_desc: bool,
+    want_filter: String,
+    want_sort: IssueSort,
+    want_desc: bool,
+    issue_status: StatusFilter,
+    issues_newest_first: bool,
+    /// Issue shown in the series page's details panel.
+    selected_issue: Option<i64>,
+    loading_details: HashSet<i64>,
+}
+
+/// Something a click asked for; applied after drawing so borrows stay simple.
+enum Act {
+    OpenSeries(i64),
+    Pull(i64, bool),
+    Auto(i64, bool),
+    Want(i64, bool),
+    Download(MIssue),
+    Read(i64),
+    AddToList(ListPick, i64),
+    Week(i64),
+    ThisWeek,
+    RefreshWeek,
+    RefreshSeries(i64),
+    Rate(&'static str, i64, u8),
+    Link(i64, i64),
+    SelectIssue(Option<i64>),
+    DownloadMany(Vec<MIssue>),
+}
+
+const CARD: egui::Vec2 = vec2(150.0, 268.0);
+const COVER_H: f32 = 220.0;
+const WEEK_TTL_CURRENT: i64 = 12 * 3600;
+const WEEK_TTL_PAST: i64 = 7 * 24 * 3600;
+const SERIES_TTL: i64 = 24 * 3600;
+const AUTO_EVERY: f64 = 6.0 * 3600.0;
+
+/// Filled five-point star, drawn as a triangle fan (the default font has no star glyph).
+fn paint_star(painter: &egui::Painter, center: egui::Pos2, r: f32, color: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, color);
+    for k in 0..=10 {
+        let angle = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
+        let radius = if k % 2 == 0 { r } else { r * 0.45 };
+        mesh.colored_vertex(center + radius * vec2(angle.cos(), angle.sin()), color);
+        if k > 0 {
+            mesh.add_triangle(0, k, k + 1);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// 1-5 clickable stars; clicking the current rating clears it.
+pub fn stars(ui: &mut egui::Ui, rating: u8) -> Option<u8> {
+    let mut out = None;
+    let size = ui.spacing().interact_size.y.max(22.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for n in 1..=5u8 {
+            let (rect, r) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+            let lit = n <= rating || r.hovered();
+            let color = if lit { Color32::from_rgb(250, 200, 60) } else { Color32::from_gray(80) };
+            paint_star(ui.painter(), rect.center(), size * 0.42, color);
+            if r.on_hover_text(format!("{n} star{}", if n == 1 { "" } else { "s" })).clicked() {
+                out = Some(if n == rating { 0 } else { n });
+            }
+        }
+    });
+    out
+}
+
+fn week_label(start: Date) -> String {
+    const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let end = start.add_days(6);
+    format!("{} {} – {} {}, {}", M[start.m as usize - 1], start.d, M[end.m as usize - 1], end.d, end.y)
+}
+
+impl App {
+    fn token(&self) -> String {
+        self.metron_token.clone()
+    }
+
+    fn spawn(&self, ctx: &egui::Context, job: impl FnOnce() -> Msg + Send + 'static) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+            ctx.request_repaint();
+        });
+    }
+
+    /// Fetch a week from Metron unless the cached copy is fresh (or `force`).
+    fn ensure_week(&mut self, ctx: &egui::Context, start: Date, force: bool) -> bool {
+        if self.pulls.loading_weeks.contains(&start) || self.metron_token.trim().is_empty() {
+            return false;
+        }
+        let ttl = if start.add_days(6) < Date::today() { WEEK_TTL_PAST } else { WEEK_TTL_CURRENT };
+        let fresh = self.db.week_fetched(&start.to_string()).is_some_and(|t| now() - t < ttl);
+        if fresh && !force {
+            return false;
+        }
+        self.pulls.loading_weeks.insert(start);
+        let token = self.token();
+        self.spawn(ctx, move || Msg::MWeek(start, metron::week(&token, start)));
+        true
+    }
+
+    fn ensure_series(&mut self, ctx: &egui::Context, id: i64, force: bool) {
+        if self.pulls.loading_series.contains(&id) || self.metron_token.trim().is_empty() {
+            return;
+        }
+        let fresh = self.db.series_info(id).is_some_and(|(_, t)| now() - t < SERIES_TTL);
+        if fresh && !force {
+            return;
+        }
+        self.pulls.loading_series.insert(id);
+        self.pulls.series_err.remove(&id);
+        let token = self.token();
+        self.spawn(ctx, move || Msg::MSeries(id, metron::series_with_issues(&token, id)));
+    }
+
+    /// Fetch one issue's credits/synopsis once (cached forever; they rarely change).
+    fn ensure_issue_detail(&mut self, ctx: &egui::Context, id: i64) {
+        if self.metron_token.trim().is_empty() || self.pulls.loading_details.contains(&id) || self.db.issue_detail(id).is_some() {
+            return;
+        }
+        self.pulls.loading_details.insert(id);
+        let token = self.token();
+        self.spawn(ctx, move || Msg::MIssueDetail(id, metron::issue_detail(&token, id)));
+    }
+
+    /// Creators by role and synopsis for a Metron issue (loads on first view).
+    pub(crate) fn credits_ui(&mut self, ui: &mut egui::Ui, issue_id: i64, show_description: bool) {
+        let ctx = ui.ctx().clone();
+        self.ensure_issue_detail(&ctx, issue_id);
+        match self.db.issue_detail(issue_id) {
+            Some(d) => {
+                if d.credits.is_empty() {
+                    ui.weak("No creator credits on Metron yet.");
+                }
+                egui::Grid::new(("credits", issue_id)).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                    for line in &d.credits {
+                        let (role, names) = line.split_once(": ").unwrap_or((line, ""));
+                        ui.strong(role);
+                        ui.label(names);
+                        ui.end_row();
+                    }
+                    if d.pages > 0 {
+                        ui.strong("Pages");
+                        ui.label(d.pages.to_string());
+                        ui.end_row();
+                    }
+                });
+                if show_description && !d.description.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(&d.description);
+                }
+            }
+            None if self.pulls.loading_details.contains(&issue_id) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("Loading credits…");
+                });
+            }
+            None => {}
+        }
+    }
+
+    pub fn open_metron_series(&mut self, ctx: &egui::Context, id: i64) {
+        if !matches!(self.view, View::MetronSeries(_)) {
+            self.pulls.back = Some(self.view);
+        }
+        self.view = View::MetronSeries(id);
+        self.ensure_series(ctx, id, false);
+    }
+
+    /// Look the issue up on GetComics and queue the download (linked to Metron) if found.
+    fn find_and_download(&mut self, ctx: &egui::Context, is: MIssue, auto: bool) {
+        if !self.pulls.finding.insert(is.id) {
+            return;
+        }
+        if !auto {
+            self.status = format!("Looking for {} on GetComics…", is.label());
+        }
+        self.spawn(ctx, move || {
+            let res = crate::sources::find_issue(&is.series_name, is.year(), &is.number);
+            Msg::Found(Box::new(is), auto, res)
+        });
+    }
+
+    /// Look up many issues on GetComics one at a time (polite to the site); each result
+    /// arrives as its own `Found` message and is queued for download.
+    fn find_many(&mut self, ctx: &egui::Context, issues: Vec<MIssue>, auto: bool) {
+        let issues: Vec<MIssue> = issues.into_iter().filter(|is| self.pulls.finding.insert(is.id)).collect();
+        if issues.is_empty() {
+            return;
+        }
+        if !auto {
+            self.status = format!("Looking for {} issue(s) on GetComics…", issues.len());
+        }
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            for is in issues {
+                let res = crate::sources::find_issue(&is.series_name, is.year(), &is.number);
+                if tx.send(Msg::Found(Box::new(is), auto, res)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+                std::thread::sleep(std::time::Duration::from_millis(700));
+            }
+        });
+    }
+
+    pub(crate) fn on_metron_msg(&mut self, ctx: &egui::Context, msg: Msg) {
+        match msg {
+            Msg::MWeek(start, res) => {
+                self.pulls.loading_weeks.remove(&start);
+                match res {
+                    Ok(issues) => {
+                        self.db.cache_issues(&issues);
+                        self.db.set_week_fetched(&start.to_string());
+                        self.pulls.week_err = None;
+                    }
+                    Err(e) => self.pulls.week_err = Some(e),
+                }
+                if self.pulls.auto_pending > 0 {
+                    self.pulls.auto_pending -= 1;
+                    if self.pulls.auto_pending == 0 {
+                        self.run_auto_download(ctx);
+                    }
+                }
+            }
+            Msg::MSeries(id, res) => {
+                self.pulls.loading_series.remove(&id);
+                match res {
+                    Ok((series, issues)) => self.db.cache_series(&series, &issues),
+                    Err(e) => {
+                        self.pulls.series_err.insert(id, e);
+                    }
+                }
+            }
+            Msg::MIssueDetail(id, res) => {
+                self.pulls.loading_details.remove(&id);
+                match res {
+                    Ok(d) => self.db.cache_issue_detail(&d),
+                    Err(e) => self.status = format!("Couldn't load issue details: {e}"),
+                }
+            }
+            Msg::MSearch(req, res) => {
+                if req == self.pulls.search_req {
+                    self.pulls.search_loading = false;
+                    self.pulls.search_results = Some(res);
+                }
+            }
+            Msg::Found(is, auto, res) => {
+                self.pulls.finding.remove(&is.id);
+                match res {
+                    Ok(Some(info)) if !info.issues.is_empty() => {
+                        let issue = info.issues[0].clone();
+                        self.queue_download_linked(&info, &issue, Some((is.series_id, is.id)));
+                        self.status = format!("{} {}", if auto { "Auto-downloading" } else { "Downloading" }, is.label());
+                    }
+                    Ok(_) if !auto => self.status = format!("{} isn't on GetComics yet.", is.label()),
+                    Err(e) if !auto => self.status = format!("GetComics search failed: {e}"),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every few hours: refresh this and last week, then queue pulled issues not owned yet.
+    pub fn auto_tick(&mut self, ctx: &egui::Context) {
+        if !self.auto_download || self.metron_token.trim().is_empty() {
+            return;
+        }
+        let t = ctx.input(|i| i.time);
+        if t < self.auto_next {
+            ctx.request_repaint_after(Duration::from_secs_f64(self.auto_next - t));
+            return;
+        }
+        self.auto_next = t + AUTO_EVERY;
+        let this = Date::today().week_start();
+        self.pulls.auto_pending = 0;
+        for w in [this, this.add_days(-7)] {
+            if self.ensure_week(ctx, w, true) {
+                self.pulls.auto_pending += 1;
+            }
+        }
+        if self.pulls.auto_pending == 0 {
+            self.run_auto_download(ctx);
+        }
+    }
+
+    fn run_auto_download(&mut self, ctx: &egui::Context) {
+        let today = Date::today();
+        let retry_before = now() - 20 * 3600;
+        let mut candidates = self.db.auto_candidates(&today.add_days(-14).to_string(), &today.to_string(), retry_before);
+        if self.auto_wanted {
+            for is in self.db.wanted_candidates(&today.to_string(), retry_before) {
+                if !candidates.iter().any(|c| c.id == is.id) {
+                    candidates.push(is);
+                }
+            }
+        }
+        candidates.retain(|is| self.owned.get(is).is_none());
+        for is in &candidates {
+            self.db.record_attempt(is.id);
+        }
+        self.find_many(ctx, candidates, true);
+    }
+
+    fn apply(&mut self, ctx: &egui::Context, acts: Vec<Act>) {
+        for a in acts {
+            match a {
+                Act::OpenSeries(id) => self.open_metron_series(ctx, id),
+                Act::Pull(id, on) => {
+                    self.db.set_pull(id, on);
+                    if on {
+                        self.ensure_series(ctx, id, false);
+                    }
+                }
+                Act::Auto(id, on) => self.db.set_pull_auto(id, on),
+                Act::Want(id, on) => {
+                    let mut m = self.db.mark("issue", id);
+                    m.want = on;
+                    self.db.set_mark("issue", id, &m);
+                }
+                Act::Download(is) => self.find_and_download(ctx, is, false),
+                Act::Read(comic) => self.open_comic(ctx, comic),
+                Act::AddToList(pick, issue) => self.add_to_list(pick, "issue", issue),
+                Act::Week(delta) => {
+                    let w = self.pulls.week.unwrap_or_else(|| Date::today().week_start());
+                    self.pulls.week = Some(w.add_days(7 * delta));
+                }
+                Act::ThisWeek => self.pulls.week = Some(Date::today().week_start()),
+                Act::RefreshWeek => {
+                    let w = self.pulls.week.unwrap_or_else(|| Date::today().week_start());
+                    self.ensure_week(ctx, w, true);
+                }
+                Act::RefreshSeries(id) => self.ensure_series(ctx, id, true),
+                Act::Rate(kind, r, stars) => {
+                    let mut m = self.db.mark(kind, r);
+                    m.rating = stars;
+                    self.db.set_mark(kind, r, &m);
+                }
+                Act::SelectIssue(id) => self.pulls.selected_issue = id,
+                Act::DownloadMany(list) => self.find_many(ctx, list, false),
+                Act::Link(local, metron) => {
+                    self.db.link_series(local, metron);
+                    self.pulls.linking = None;
+                    self.comics_dirty = true;
+                    self.open_metron_series(ctx, metron);
+                }
+            }
+        }
+    }
+
+    fn no_token_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        if !self.metron_token.trim().is_empty() {
+            return false;
+        }
+        ui.add_space(20.0);
+        ui.heading("Connect Metron");
+        ui.label("Pull lists, weekly releases and series pages use the free Metron comic database.");
+        ui.label("Create an account at metron.cloud, copy your API token from your account page, and paste it in Settings.");
+        ui.horizontal(|ui| {
+            if ui.button("Open metron.cloud").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab("https://metron.cloud/"));
+            }
+            if ui.button("Open Settings").clicked() {
+                self.view = View::Settings;
+            }
+        });
+        true
+    }
+
+    /// Note editor bound to (kind, ref); keeps the text across frames and saves each change.
+    pub(crate) fn note_editor(&mut self, ui: &mut egui::Ui, kind: &str, reference: i64) {
+        if !matches!(&self.pulls.note, Some((k, r, _)) if k == kind && *r == reference) {
+            self.pulls.note = Some((kind.to_string(), reference, self.db.mark(kind, reference).note));
+        }
+        let Some((_, _, text)) = &mut self.pulls.note else { return };
+        let resp = ui.add(egui::TextEdit::multiline(text).hint_text("Your notes…").desired_rows(3).desired_width(f32::INFINITY));
+        if resp.changed() {
+            let mut m = self.db.mark(kind, reference);
+            m.note = text.clone();
+            self.db.set_mark(kind, reference, &m);
+        }
+    }
+
+    // ---- Pulls tab -----------------------------------------------------------------------
+
+    pub fn pulls_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut acts = Vec::new();
+        egui::Panel::top("pulls_tabs").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.pulls.tab, Tab::Home, "This week");
+                ui.selectable_value(&mut self.pulls.tab, Tab::Week, "Releases");
+                ui.selectable_value(&mut self.pulls.tab, Tab::Pulls, "My pulls");
+                ui.selectable_value(&mut self.pulls.tab, Tab::Want, "Want list");
+                ui.separator();
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.pulls.search).hint_text("Find a series on Metron…").desired_width(220.0));
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Find").clicked() || enter) && !self.pulls.search.trim().is_empty() {
+                    self.search_metron(&ctx, self.pulls.search.clone());
+                }
+                if self.pulls.search_loading {
+                    ui.spinner();
+                }
+            });
+        });
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.no_token_ui(ui) {
+                return;
+            }
+            if (self.pulls.search_results.is_some() || self.pulls.search_loading) && self.pulls.linking.is_none() {
+                ui.horizontal(|ui| {
+                    if ui.button("‹ Back").clicked() {
+                        self.pulls.search_results = None;
+                        self.pulls.search_loading = false;
+                    }
+                    ui.heading(format!("Series matching “{}”", self.pulls.search.trim()));
+                    if self.pulls.search_loading {
+                        ui.spinner();
+                    }
+                });
+                ui.weak("Click a cover to open the series. Gold border = pulled. Right-click / long-press to pull.");
+                ui.separator();
+                self.search_results_ui(ui, None, &mut acts);
+                return;
+            }
+            match self.pulls.tab {
+                Tab::Home => self.home_ui(ui, &mut acts),
+                Tab::Week => self.week_ui(ui, &mut acts),
+                Tab::Pulls => self.my_pulls_ui(ui, &mut acts),
+                Tab::Want => self.want_ui(ui, &mut acts),
+            }
+        });
+        self.apply(&ctx, acts);
+    }
+
+    fn search_metron(&mut self, ctx: &egui::Context, q: String) {
+        self.pulls.search_req += 1;
+        self.pulls.search_loading = true;
+        let (req, token) = (self.pulls.search_req, self.token());
+        self.spawn(ctx, move || Msg::MSearch(req, metron::search_series(&token, &q)));
+    }
+
+    /// Series search results; with `link_to` set, each row links that library series instead.
+    fn search_results_ui(&mut self, ui: &mut egui::Ui, link_to: Option<i64>, acts: &mut Vec<Act>) {
+        match &self.pulls.search_results {
+            None => {}
+            Some(Err(e)) => {
+                ui.colored_label(Color32::from_rgb(230, 120, 100), e);
+            }
+            Some(Ok(v)) if v.is_empty() => {
+                ui.label("No series found.");
+            }
+            Some(Ok(all)) => {
+                let all = all.clone();
+                let v = filter_series(&all, &self.pulls.series_filter);
+                if link_to.is_none() {
+                    self.series_filter_bar(ui, &all, v.len());
+                    ui.separator();
+                }
+                if v.is_empty() {
+                    ui.label("No series match the filters.");
+                    return;
+                }
+                let pulled: HashSet<i64> = self.db.pulls().into_iter().map(|p| p.0).collect();
+                let sub = |s: &MSeries| {
+                    let mut parts = vec![format!("{} issues", s.issue_count)];
+                    if !s.publisher.is_empty() {
+                        parts.push(s.publisher.clone());
+                    }
+                    parts.join(" · ")
+                };
+                if let Some(local) = link_to {
+                    // Link dialog: compact rows with a small cover.
+                    egui::ScrollArea::vertical().id_salt("series_results").max_height(420.0).show(ui, |ui| {
+                        for (s, cover) in &v {
+                            ui.horizontal(|ui| {
+                                let (rect, _) = ui.allocate_exact_size(vec2(40.0, 60.0), Sense::hover());
+                                self.paint_cover(ui, cover, rect);
+                                ui.vertical(|ui| {
+                                    ui.strong(s.label());
+                                    ui.weak(sub(s));
+                                    if ui.button("Link to this series").clicked() {
+                                        acts.push(Act::Link(local, s.id));
+                                    }
+                                });
+                            });
+                        }
+                    });
+                    return;
+                }
+                egui::ScrollArea::vertical().id_salt("series_results").auto_shrink(false).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (s, cover) in &v {
+                            let (rect, resp) = ui.allocate_exact_size(CARD, Sense::click());
+                            if !ui.is_rect_visible(rect) {
+                                continue;
+                            }
+                            let cover_rect = Rect::from_min_size(rect.min, vec2(CARD.x, COVER_H));
+                            self.paint_cover(ui, cover, cover_rect);
+                            let painter = ui.painter_at(rect);
+                            let on = pulled.contains(&s.id);
+                            if on {
+                                painter.rect_stroke(cover_rect, 4.0, egui::Stroke::new(3.0, Color32::from_rgb(250, 200, 60)), egui::StrokeKind::Inside);
+                            } else if resp.hovered() {
+                                painter.rect_stroke(cover_rect, 4.0, egui::Stroke::new(2.0, ui.visuals().selection.bg_fill), egui::StrokeKind::Inside);
+                            }
+                            if cover.is_empty() {
+                                painter.text(cover_rect.center(), egui::Align2::CENTER_CENTER, "No cover", egui::FontId::proportional(12.0), Color32::GRAY);
+                            }
+                            let text = Rect::from_min_max(egui::pos2(rect.left(), cover_rect.bottom() + 4.0), rect.max);
+                            let p = painter.with_clip_rect(text);
+                            let g = p.layout(s.label(), egui::FontId::proportional(13.0), ui.visuals().strong_text_color(), CARD.x);
+                            let h = g.size().y;
+                            p.galley(text.min, g, Color32::WHITE);
+                            let g2 = p.layout(sub(s), egui::FontId::proportional(11.0), ui.visuals().weak_text_color(), CARD.x);
+                            p.galley(text.min + vec2(0.0, h + 2.0), g2, Color32::WHITE);
+                            let resp = resp.on_hover_text(s.label());
+                            if resp.clicked() {
+                                acts.push(Act::OpenSeries(s.id));
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Open series").clicked() {
+                                    acts.push(Act::OpenSeries(s.id));
+                                    ui.close();
+                                }
+                                if ui.button(if on { "Unpull series" } else { "Pull series" }).clicked() {
+                                    acts.push(Act::Pull(s.id, !on));
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    fn series_filter_bar(&mut self, ui: &mut egui::Ui, all: &[(MSeries, String)], shown: usize) {
+        let f = &mut self.pulls.series_filter;
+        ui.horizontal_wrapped(|ui| {
+            filter_box(ui, &mut f.text, "Filter results…");
+            let pubs: std::collections::BTreeSet<String> = all.iter().map(|(s, _)| s.publisher.clone()).filter(|p| !p.is_empty()).collect();
+            let label = if f.publisher.is_empty() { "Any publisher".to_string() } else { f.publisher.clone() };
+            egui::ComboBox::from_id_salt("series_pub").selected_text(label).show_ui(ui, |ui| {
+                ui.selectable_value(&mut f.publisher, String::new(), "Any publisher");
+                for p in pubs {
+                    ui.selectable_value(&mut f.publisher, p.clone(), p);
+                }
+            });
+            let year = |v: i64| if v == 0 { "any".to_string() } else { v.to_string() };
+            ui.label("Started");
+            ui.add(egui::DragValue::new(&mut f.year_min).range(0..=2100).custom_formatter(move |v, _| year(v as i64)));
+            ui.label("to");
+            ui.add(egui::DragValue::new(&mut f.year_max).range(0..=2100).custom_formatter(move |v, _| year(v as i64)));
+            ui.label("Min issues");
+            ui.add(egui::DragValue::new(&mut f.min_issues).range(0..=5000));
+            sort_bar(
+                ui,
+                "series_sort",
+                &[(SeriesSort::Relevance, "Relevance"), (SeriesSort::Name, "Name"), (SeriesSort::Year, "Start year"), (SeriesSort::Issues, "Issue count")],
+                &mut f.sort,
+                &mut f.desc,
+            );
+            ui.weak(format!("{shown} of {} shown", all.len()));
+        });
+    }
+
+    /// Dashboard: what's new for your pulls this week, what to read/get next, what's coming.
+    fn home_ui(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let ctx = ui.ctx().clone();
+        let today = Date::today();
+        let this_week = today.week_start();
+        self.ensure_week(&ctx, this_week, false);
+        self.ensure_week(&ctx, this_week.add_days(7), false);
+        let pulls = self.db.pulls();
+        if pulls.is_empty() {
+            ui.heading("Nothing pulled yet");
+            ui.label("Pull series to see their new issues here. Find a series above, or open Releases and right-click a cover → Pull series.");
+            return;
+        }
+        let pulled: HashSet<i64> = pulls.iter().map(|p| p.0).collect();
+        for &(id, _) in &pulls {
+            self.ensure_series(&ctx, id, false);
+        }
+        let wanted: HashSet<i64> = self.db.wanted().into_iter().collect();
+        let lists = self.lists.cache.clone();
+        let t = today.to_string();
+
+        let mut new_this_week: Vec<MIssue> = self
+            .db
+            .issues_between(&this_week.to_string(), &this_week.add_days(6).to_string())
+            .into_iter()
+            .filter(|i| pulled.contains(&i.series_id))
+            .collect();
+        sort_issues(&mut new_this_week, IssueSort::Series, false);
+
+        // Next up per pulled series: the first released issue you haven't read (owned or not).
+        let mut next_up: Vec<MIssue> = pulls
+            .iter()
+            .filter_map(|&(id, _)| {
+                self.db
+                    .series_issues(id)
+                    .into_iter()
+                    .filter(|i| !i.store_date.is_empty() && i.store_date <= t)
+                    .find(|i| !matches!(self.owned.get(i), Some((_, true))))
+            })
+            .collect();
+        // Owned (ready to read) first, then by release date.
+        next_up.sort_by(|a, b| self.owned.get(a).is_none().cmp(&self.owned.get(b).is_none()).then(a.store_date.cmp(&b.store_date)));
+
+        let mut coming: Vec<MIssue> = self
+            .db
+            .issues_between(&today.add_days(1).to_string(), &today.add_days(28).to_string())
+            .into_iter()
+            .filter(|i| pulled.contains(&i.series_id))
+            .collect();
+        sort_issues(&mut coming, IssueSort::Released, false);
+
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.heading(format!("New for your pulls · {}", week_label(this_week)));
+            if self.pulls.loading_weeks.contains(&this_week) {
+                ui.spinner();
+            }
+            if new_this_week.is_empty() {
+                ui.weak("None of your pulled series have a release this week.");
+            }
+            ui.horizontal_wrapped(|ui| {
+                for is in &new_this_week {
+                    self.issue_card(ui, is, true, wanted.contains(&is.id), &lists, acts);
+                }
+            });
+            ui.add_space(8.0);
+            ui.heading("Next up");
+            ui.weak("The next issue you haven't read in each pulled series. Owned ones first.");
+            if next_up.is_empty() {
+                ui.weak("You're all caught up.");
+            }
+            ui.horizontal_wrapped(|ui| {
+                for is in &next_up {
+                    self.issue_card(ui, is, true, wanted.contains(&is.id), &lists, acts);
+                }
+            });
+            ui.add_space(8.0);
+            ui.heading("Coming soon");
+            if coming.is_empty() {
+                ui.weak("No upcoming issues known for the next four weeks.");
+            }
+            for is in &coming {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(32.0, 48.0), Sense::hover());
+                    self.paint_cover(ui, &is.image, rect);
+                    ui.add_sized([96.0, 18.0], egui::Label::new(egui::RichText::new(&is.store_date).weak()));
+                    if ui.link(is.label()).clicked() {
+                        acts.push(Act::OpenSeries(is.series_id));
+                    }
+                });
+            }
+        });
+    }
+
+    fn week_ui(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let ctx = ui.ctx().clone();
+        let start = *self.pulls.week.get_or_insert_with(|| Date::today().week_start());
+        self.ensure_week(&ctx, start, false);
+        ui.horizontal(|ui| {
+            if ui.button("‹").on_hover_text("Previous week").clicked() {
+                acts.push(Act::Week(-1));
+            }
+            ui.heading(week_label(start));
+            if ui.button("›").on_hover_text("Next week").clicked() {
+                acts.push(Act::Week(1));
+            }
+            if start != Date::today().week_start() && ui.button("This week").clicked() {
+                acts.push(Act::ThisWeek);
+            }
+            if ui.button("Refresh").clicked() {
+                acts.push(Act::RefreshWeek);
+            }
+            filter_box(ui, &mut self.pulls.filter, "Filter…");
+            sort_bar(
+                ui,
+                "week_sort",
+                &[(IssueSort::Series, "Series"), (IssueSort::Released, "Release day")],
+                &mut self.pulls.week_sort,
+                &mut self.pulls.week_desc,
+            );
+            if self.pulls.loading_weeks.contains(&start) {
+                ui.spinner();
+                ui.weak("Loading releases from Metron…");
+            }
+        });
+        if let Some(e) = &self.pulls.week_err {
+            ui.colored_label(Color32::from_rgb(230, 120, 100), e);
+        }
+        let issues = self.db.issues_between(&start.to_string(), &start.add_days(6).to_string());
+        let pulled: HashSet<i64> = self.db.pulls().into_iter().map(|p| p.0).collect();
+        let wanted: HashSet<i64> = self.db.wanted().into_iter().collect();
+        let f = self.pulls.filter.to_lowercase();
+        let issues: Vec<MIssue> = issues.into_iter().filter(|i| f.is_empty() || i.label().to_lowercase().contains(&f)).collect();
+        if issues.is_empty() && !self.pulls.loading_weeks.contains(&start) {
+            ui.label("No releases cached for this week. Press Refresh to load them.");
+            return;
+        }
+        let mut issues = issues;
+        sort_issues(&mut issues, self.pulls.week_sort, self.pulls.week_desc);
+        let (mine, rest): (Vec<_>, Vec<_>) = issues.into_iter().partition(|i| pulled.contains(&i.series_id));
+        let (want, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|i| wanted.contains(&i.id));
+        let lists = self.lists.cache.clone();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for (title, group) in [("Your pulls", &mine), ("Wanted", &want), ("All releases", &rest)] {
+                if group.is_empty() {
+                    continue;
+                }
+                ui.add_space(6.0);
+                ui.heading(format!("{title} ({})", group.len()));
+                ui.horizontal_wrapped(|ui| {
+                    for is in group.iter() {
+                        self.issue_card(ui, is, pulled.contains(&is.series_id), wanted.contains(&is.id), &lists, acts);
+                    }
+                });
+            }
+        });
+    }
+
+    fn issue_card(&mut self, ui: &mut egui::Ui, is: &MIssue, pulled: bool, wanted: bool, lists: &[(i64, String, i64)], acts: &mut Vec<Act>) {
+        let (rect, resp) = ui.allocate_exact_size(CARD, Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let cover = Rect::from_min_size(rect.min, vec2(CARD.x, COVER_H));
+        self.paint_cover(ui, &is.image, cover);
+        let painter = ui.painter_at(rect);
+        let owned = self.owned.get(is);
+        let badge = match owned {
+            Some((_, true)) => Some(("Read", Color32::from_rgb(40, 140, 70))),
+            Some((_, false)) => Some(("Owned", Color32::from_rgb(60, 110, 190))),
+            None if self.pulls.finding.contains(&is.id) => Some(("Searching", Color32::from_gray(90))),
+            None if wanted => Some(("Wanted", Color32::from_rgb(190, 120, 40))),
+            None => None,
+        };
+        if let Some((text, color)) = badge {
+            let b = Rect::from_min_size(cover.left_top() + vec2(6.0, 6.0), vec2(62.0, 20.0));
+            painter.rect_filled(b, 4.0, color);
+            painter.text(b.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(12.0), Color32::WHITE);
+        }
+        if pulled {
+            painter.rect_stroke(cover, 4.0, egui::Stroke::new(3.0, Color32::from_rgb(250, 200, 60)), egui::StrokeKind::Inside);
+        } else if resp.hovered() {
+            painter.rect_stroke(cover, 4.0, egui::Stroke::new(2.0, ui.visuals().selection.bg_fill), egui::StrokeKind::Inside);
+        }
+        let text = Rect::from_min_max(egui::pos2(rect.left(), cover.bottom() + 4.0), rect.max);
+        let p = painter.with_clip_rect(text);
+        let g = p.layout(is.label(), egui::FontId::proportional(13.0), ui.visuals().strong_text_color(), CARD.x);
+        p.galley(text.min, g, Color32::WHITE);
+
+        let resp = resp.on_hover_text(format!("{}\nReleased {}", is.label(), is.store_date));
+        if resp.clicked() {
+            acts.push(Act::OpenSeries(is.series_id));
+        }
+        resp.context_menu(|ui| self.issue_menu(ui, is, pulled, wanted, lists, acts));
+    }
+
+    /// Actions for one issue, shared by cards (context menu) and the series page.
+    fn issue_menu(
+        &self,
+        ui: &mut egui::Ui,
+        is: &MIssue,
+        pulled: bool,
+        wanted: bool,
+        lists: &[(i64, String, i64)],
+        acts: &mut Vec<Act>,
+    ) {
+        let owned = self.owned.get(is);
+        if let Some((comic, _)) = owned {
+            if ui.button("Read").clicked() {
+                acts.push(Act::Read(comic));
+                ui.close();
+            }
+        } else if ui.add_enabled(!self.pulls.finding.contains(&is.id), egui::Button::new("Download")).clicked() {
+            acts.push(Act::Download(is.clone()));
+            ui.close();
+        }
+        if ui.button("Open series").clicked() {
+            acts.push(Act::OpenSeries(is.series_id));
+            ui.close();
+        }
+        if ui.button(if pulled { "Unpull series" } else { "Pull series" }).clicked() {
+            acts.push(Act::Pull(is.series_id, !pulled));
+            ui.close();
+        }
+        if owned.is_none() && ui.button(if wanted { "Remove from want list" } else { "Want" }).clicked() {
+            acts.push(Act::Want(is.id, !wanted));
+            ui.close();
+        }
+        if let Some(pick) = add_to_list_menu(ui, lists) {
+            acts.push(Act::AddToList(pick, is.id));
+        }
+    }
+
+    fn my_pulls_ui(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let pulls = self.db.pulls();
+        if pulls.is_empty() {
+            ui.label("You aren't pulling any series yet. Use Pull on a release, a series page, or Find a series above.");
+            return;
+        }
+        let today = Date::today().to_string();
+        struct Row {
+            id: i64,
+            auto: bool,
+            name: String,
+            owned: usize,
+            released: usize,
+            latest: Option<MIssue>,
+            next: Option<MIssue>,
+            cover: String,
+        }
+        let mut rows: Vec<Row> = pulls
+            .into_iter()
+            .map(|(id, auto)| {
+                let issues = self.db.series_issues(id);
+                let released: Vec<&MIssue> = issues.iter().filter(|i| !i.store_date.is_empty() && i.store_date <= today).collect();
+                Row {
+                    id,
+                    auto,
+                    name: self.db.series_info(id).map(|s| s.0.label()).unwrap_or_else(|| format!("Series {id}")),
+                    owned: released.iter().filter(|i| self.owned.get(i).is_some()).count(),
+                    released: released.len(),
+                    latest: released.last().map(|i| (*i).clone()),
+                    next: issues.iter().find(|i| i.store_date > today).cloned(),
+                    cover: released
+                        .iter()
+                        .rev()
+                        .chain(issues.iter().collect::<Vec<_>>().iter())
+                        .find(|i| !i.image.is_empty())
+                        .map(|i| i.image.clone())
+                        .unwrap_or_default(),
+                }
+            })
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            filter_box(ui, &mut self.pulls.pulls_filter, "Filter series…");
+            sort_bar(
+                ui,
+                "pulls_sort",
+                &[(PullSort::Name, "Name"), (PullSort::Latest, "Latest release"), (PullSort::Next, "Next release"), (PullSort::Missing, "Missing issues")],
+                &mut self.pulls.pulls_sort,
+                &mut self.pulls.pulls_desc,
+            );
+        });
+        let f = self.pulls.pulls_filter.to_lowercase();
+        rows.retain(|r| has(&r.name, &f));
+        let date = |i: &Option<MIssue>| i.as_ref().map(|i| i.store_date.clone()).unwrap_or_default();
+        let nat = crate::formats::natural_cmp;
+        rows.sort_by(|a, b| {
+            let o = match self.pulls.pulls_sort {
+                PullSort::Name => nat(&a.name, &b.name),
+                PullSort::Latest => date(&a.latest).cmp(&date(&b.latest)),
+                // Series with no known next issue go last.
+                PullSort::Next => (a.next.is_none(), date(&a.next)).cmp(&(b.next.is_none(), date(&b.next))),
+                PullSort::Missing => (a.released - a.owned).cmp(&(b.released - b.owned)),
+            };
+            dir(o, self.pulls.pulls_desc)
+        });
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            egui::Grid::new("pulls").striped(true).num_columns(7).spacing([16.0, 8.0]).show(ui, |ui| {
+                for h in ["", "Series", "Owned", "Latest", "Next", "Auto-download", ""] {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                for r in &rows {
+                    let (rect, cover) = ui.allocate_exact_size(vec2(56.0, 84.0), Sense::click());
+                    self.paint_cover(ui, &r.cover, rect);
+                    if cover.on_hover_text("Open series").clicked() {
+                        acts.push(Act::OpenSeries(r.id));
+                    }
+                    if ui.link(&r.name).clicked() {
+                        acts.push(Act::OpenSeries(r.id));
+                    }
+                    ui.label(format!("{} / {}", r.owned, r.released));
+                    ui.label(r.latest.as_ref().map(|i| format!("#{} · {}", i.number, i.store_date)).unwrap_or_default());
+                    ui.label(r.next.as_ref().map(|i| format!("#{} · {}", i.number, i.store_date)).unwrap_or_else(|| "—".into()));
+                    let mut a = r.auto;
+                    if ui.checkbox(&mut a, "").changed() {
+                        acts.push(Act::Auto(r.id, a));
+                    }
+                    if ui.button("Unpull").clicked() {
+                        acts.push(Act::Pull(r.id, false));
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn want_ui(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let mut wanted: Vec<MIssue> = self.db.wanted().into_iter().filter_map(|id| self.db.issue(id)).collect();
+        if wanted.is_empty() {
+            ui.label("Your want list is empty. Use Want on an issue you don't own.");
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            filter_box(ui, &mut self.pulls.want_filter, "Filter…");
+            sort_bar(
+                ui,
+                "want_sort",
+                &[(IssueSort::Released, "Release date"), (IssueSort::Series, "Series")],
+                &mut self.pulls.want_sort,
+                &mut self.pulls.want_desc,
+            );
+        });
+        let f = self.pulls.want_filter.to_lowercase();
+        wanted.retain(|i| has(&i.label(), &f));
+        sort_issues(&mut wanted, self.pulls.want_sort, self.pulls.want_desc);
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for is in &wanted {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(40.0, 60.0), Sense::hover());
+                    self.paint_cover(ui, &is.image, rect);
+                    match self.owned.get(is) {
+                        Some((comic, _)) => {
+                            if ui.button("Read").clicked() {
+                                acts.push(Act::Read(comic));
+                            }
+                        }
+                        None => {
+                            if ui.add_enabled(!self.pulls.finding.contains(&is.id), egui::Button::new("Download")).clicked() {
+                                acts.push(Act::Download(is.clone()));
+                            }
+                        }
+                    }
+                    if ui.button("Remove").clicked() {
+                        acts.push(Act::Want(is.id, false));
+                    }
+                    if ui.link(is.label()).clicked() {
+                        acts.push(Act::OpenSeries(is.series_id));
+                    }
+                    ui.weak(&is.store_date);
+                });
+            }
+        });
+    }
+
+    // ---- Series page ---------------------------------------------------------------------
+
+    pub fn metron_series_ui(&mut self, ui: &mut egui::Ui, id: i64) {
+        let ctx = ui.ctx().clone();
+        let mut acts = Vec::new();
+        self.ensure_series(&ctx, id, false);
+        let info = self.db.series_info(id).map(|s| s.0);
+        let issues = self.db.series_issues(id);
+        let pulled = self.db.pulls().into_iter().find(|p| p.0 == id);
+        let wanted: HashSet<i64> = self.db.wanted().into_iter().collect();
+        let lists = self.lists.cache.clone();
+        let today = Date::today().to_string();
+
+        egui::Panel::top("mseries_top").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("‹ Back").clicked() {
+                    self.view = self.pulls.back.take().unwrap_or(View::Pulls);
+                }
+                ui.heading(info.as_ref().map(|s| s.label()).unwrap_or_else(|| "Series".into()));
+                if self.pulls.loading_series.contains(&id) {
+                    ui.spinner();
+                } else if ui.button("Refresh").clicked() {
+                    acts.push(Act::RefreshSeries(id));
+                }
+            });
+        });
+        egui::Panel::left("mseries_info").default_size(300.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(220.0, 330.0), Sense::hover());
+                if let Some(first) = issues.first() {
+                    self.paint_cover(ui, &first.image, rect);
+                }
+                if let Some(s) = &info {
+                    let years = match (s.year_began, s.year_end) {
+                        (0, _) => String::new(),
+                        (b, 0) => format!("{b}–present"),
+                        (b, e) => format!("{b}–{e}"),
+                    };
+                    ui.label([s.publisher.as_str(), years.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · "));
+                    if !s.genres.is_empty() {
+                        ui.weak(&s.genres);
+                    }
+                }
+                let released: Vec<&MIssue> = issues.iter().filter(|i| !i.store_date.is_empty() && i.store_date <= today).collect();
+                let owned = released.iter().filter(|i| self.owned.get(i).is_some()).count();
+                ui.strong(format!("{owned} of {} released issues owned", released.len()));
+                let missing: Vec<MIssue> = released
+                    .iter()
+                    .filter(|i| self.owned.get(i).is_none() && !self.pulls.finding.contains(&i.id))
+                    .map(|i| (*i).clone())
+                    .collect();
+                if !missing.is_empty()
+                    && ui
+                        .button(format!("Download all missing ({})", missing.len()))
+                        .on_hover_text("Searches GetComics for each one and queues what it finds (one at a time)")
+                        .clicked()
+                {
+                    acts.push(Act::DownloadMany(missing));
+                }
+                ui.horizontal(|ui| {
+                    let on = pulled.is_some();
+                    if ui.selectable_label(on, if on { "Pulled" } else { "Pull this series" }).clicked() {
+                        acts.push(Act::Pull(id, !on));
+                    }
+                    if let Some((_, auto)) = pulled {
+                        let mut a = auto;
+                        if ui.checkbox(&mut a, "Auto-download").changed() {
+                            acts.push(Act::Auto(id, a));
+                        }
+                    }
+                });
+                if let Some(r) = stars(ui, self.db.mark("series", id).rating) {
+                    acts.push(Act::Rate("series", id, r));
+                }
+                self.note_editor(ui, "series", id);
+                if let Some(s) = &info
+                    && !s.description.is_empty()
+                {
+                    ui.separator();
+                    ui.label(&s.description);
+                }
+                if let Some(e) = self.pulls.series_err.get(&id) {
+                    ui.colored_label(Color32::from_rgb(230, 120, 100), e);
+                }
+            });
+        });
+        if let Some(sel) = self.pulls.selected_issue.and_then(|s| issues.iter().find(|i| i.id == s).cloned()) {
+            egui::Panel::right("mseries_issue").default_size(320.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading(sel.label());
+                        if ui.button("Close").clicked() {
+                            acts.push(Act::SelectIssue(None));
+                        }
+                    });
+                    let (rect, _) = ui.allocate_exact_size(vec2(240.0, 360.0), Sense::hover());
+                    self.paint_cover(ui, &sel.image, rect);
+                    ui.weak(format!("Released {}", if sel.store_date.is_empty() { "TBA" } else { &sel.store_date }));
+                    ui.horizontal_wrapped(|ui| {
+                        let owned = self.owned.get(&sel);
+                        match owned {
+                            Some((comic, _)) => {
+                                if ui.button("Read").clicked() {
+                                    acts.push(Act::Read(comic));
+                                }
+                            }
+                            None if !sel.store_date.is_empty()
+                                && sel.store_date <= today
+                                && ui.add_enabled(!self.pulls.finding.contains(&sel.id), egui::Button::new("Download")).clicked() =>
+                            {
+                                acts.push(Act::Download(sel.clone()));
+                            }
+                            None => {}
+                        }
+                        let w = wanted.contains(&sel.id);
+                        if owned.is_none() && ui.selectable_label(w, "Want").clicked() {
+                            acts.push(Act::Want(sel.id, !w));
+                        }
+                        if let Some(pick) = add_to_list_menu(ui, &lists) {
+                            acts.push(Act::AddToList(pick, sel.id));
+                        }
+                    });
+                    if let Some(r) = stars(ui, self.db.mark("issue", sel.id).rating) {
+                        acts.push(Act::Rate("issue", sel.id, r));
+                    }
+                    ui.separator();
+                    self.credits_ui(ui, sel.id, true);
+                    ui.separator();
+                    self.note_editor(ui, "issue", sel.id);
+                });
+            });
+        }
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.no_token_ui(ui) {
+                return;
+            }
+            if issues.is_empty() {
+                ui.label(if self.pulls.loading_series.contains(&id) { "Loading issues…" } else { "No issues cached." });
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (f, label) in [
+                    (StatusFilter::All, "All"),
+                    (StatusFilter::Missing, "Missing"),
+                    (StatusFilter::Owned, "Owned"),
+                    (StatusFilter::Read, "Read"),
+                    (StatusFilter::Wanted, "Wanted"),
+                    (StatusFilter::Upcoming, "Upcoming"),
+                ] {
+                    ui.selectable_value(&mut self.pulls.issue_status, f, label);
+                }
+                ui.separator();
+                ui.checkbox(&mut self.pulls.issues_newest_first, "Newest first");
+            });
+            let status = self.pulls.issue_status;
+            let mut view: Vec<&MIssue> = issues
+                .iter()
+                .filter(|is| {
+                    let owned = self.owned.get(is);
+                    let upcoming = is.store_date.is_empty() || is.store_date > today;
+                    match status {
+                        StatusFilter::All => true,
+                        StatusFilter::Missing => owned.is_none() && !upcoming,
+                        StatusFilter::Owned => owned.is_some(),
+                        StatusFilter::Read => matches!(owned, Some((_, true))),
+                        StatusFilter::Wanted => wanted.contains(&is.id),
+                        StatusFilter::Upcoming => upcoming,
+                    }
+                })
+                .collect();
+            if self.pulls.issues_newest_first {
+                view.reverse();
+            }
+            if view.is_empty() {
+                ui.label("No issues match.");
+                return;
+            }
+            let row_h = 66.0f32.max(ui.spacing().interact_size.y + 4.0);
+            egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, view.len(), |ui, range| {
+                for &is in &view[range] {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(row_h);
+                        let (rect, thumb) = ui.allocate_exact_size(vec2(40.0, 60.0), Sense::click());
+                        self.paint_cover(ui, &is.image, rect);
+                        if thumb.on_hover_text("Details").clicked() {
+                            acts.push(Act::SelectIssue(Some(is.id)));
+                        }
+                        let owned = self.owned.get(is);
+                        let is_wanted = wanted.contains(&is.id);
+                        let (chip, color) = match owned {
+                            Some((_, true)) => ("Read", Color32::from_rgb(90, 180, 110)),
+                            Some((_, false)) => ("Owned", Color32::from_rgb(110, 160, 230)),
+                            None if is.store_date.is_empty() || is.store_date > today => ("Upcoming", Color32::GRAY),
+                            None if is_wanted => ("Wanted", Color32::from_rgb(230, 160, 70)),
+                            None => ("Missing", Color32::from_rgb(230, 120, 100)),
+                        };
+                        ui.add_sized([70.0, row_h - 4.0], egui::Label::new(egui::RichText::new(chip).color(color)));
+                        let selected = self.pulls.selected_issue == Some(is.id);
+                        if ui.add_sized([90.0, 24.0], egui::Button::selectable(selected, format!("#{}", is.number))).on_hover_text("Details and credits").clicked() {
+                            acts.push(Act::SelectIssue(if selected { None } else { Some(is.id) }));
+                        }
+                        ui.weak(&is.store_date);
+                        if let Some(r) = stars(ui, self.db.mark("issue", is.id).rating) {
+                            acts.push(Act::Rate("issue", is.id, r));
+                        }
+                        let released = !is.store_date.is_empty() && is.store_date <= today;
+                        match owned {
+                            Some((comic, _)) => {
+                                if ui.button("Read").clicked() {
+                                    acts.push(Act::Read(comic));
+                                }
+                            }
+                            None if released => {
+                                let busy = self.pulls.finding.contains(&is.id);
+                                if ui.add_enabled(!busy, egui::Button::new(if busy { "Searching…" } else { "Download" })).clicked() {
+                                    acts.push(Act::Download(is.clone()));
+                                }
+                            }
+                            None => {}
+                        }
+                        if owned.is_none() && ui.selectable_label(is_wanted, "Want").clicked() {
+                            acts.push(Act::Want(is.id, !is_wanted));
+                        }
+                        if let Some(pick) = add_to_list_menu(ui, &lists) {
+                            acts.push(Act::AddToList(pick, is.id));
+                        }
+                    });
+                }
+            });
+        });
+        self.apply(&ctx, acts);
+    }
+
+    /// "Link to Metron" dialog for a library series, opened from the library details panel.
+    pub fn link_dialog(&mut self, ctx: &egui::Context) {
+        let Some((local, name)) = self.pulls.linking.clone() else { return };
+        let mut open = true;
+        let mut acts = Vec::new();
+        egui::Window::new(format!("Link “{name}” to Metron")).open(&mut open).collapsible(false).default_width(460.0).show(ctx, |ui| {
+            if self.no_token_ui(ui) {
+                return;
+            }
+            ui.horizontal(|ui| {
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.pulls.search).desired_width(280.0));
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("Search").clicked() || enter {
+                    self.search_metron(ctx, self.pulls.search.clone());
+                }
+                if self.pulls.search_loading {
+                    ui.spinner();
+                }
+            });
+            ui.weak("Pick the matching series (check the start year).");
+            self.search_results_ui(ui, Some(local), &mut acts);
+        });
+        if !open {
+            self.pulls.linking = None;
+        }
+        self.apply(ctx, acts);
+    }
+
+    /// Start linking a library series: prefill and run the search.
+    pub fn start_link(&mut self, ctx: &egui::Context, local_series_id: i64, name: &str) {
+        self.pulls.linking = Some((local_series_id, name.to_string()));
+        self.pulls.search = name.to_string();
+        self.pulls.search_results = None;
+        if !self.metron_token.trim().is_empty() {
+            self.search_metron(ctx, name.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ownership_by_link_or_series_number() {
+        let comics = vec![
+            Comic { id: 1, number: "001".into(), series_metron_id: Some(7), ..Default::default() },
+            Comic { id: 2, read: true, metron_issue_id: Some(99), ..Default::default() },
+        ];
+        let o = Owned::build(&comics);
+        let issue = |id, series_id, number: &str| MIssue { id, series_id, number: number.into(), ..Default::default() };
+        assert_eq!(o.get(&issue(5, 7, "1")), Some((1, false)), "same number in linked series");
+        assert_eq!(o.get(&issue(99, 3, "4")), Some((2, true)), "direct link");
+        assert_eq!(o.get(&issue(6, 7, "2")), None);
+        assert_eq!(o.get(&issue(5, 8, "1")), None, "other series");
+    }
+
+    #[test]
+    fn series_filter_and_sort() {
+        let s = |id, name: &str, year, issues, publisher: &str| {
+            (MSeries { id, name: name.into(), year_began: year, issue_count: issues, publisher: publisher.into(), ..Default::default() }, String::new())
+        };
+        let all = vec![s(1, "Batman", 2016, 160, "DC Comics"), s(2, "Batman", 1940, 700, "DC Comics"), s(3, "Batman Beyond", 1999, 6, "DC Comics"), s(4, "Bat Boy", 2020, 3, "Image")];
+        let ids = |f: &SeriesFilter| filter_series(&all, f).iter().map(|x| x.0.id).collect::<Vec<_>>();
+        assert_eq!(ids(&SeriesFilter::default()), [1, 2, 3, 4], "relevance keeps API order");
+        assert_eq!(ids(&SeriesFilter { sort: SeriesSort::Year, ..Default::default() }), [2, 3, 1, 4]);
+        assert_eq!(ids(&SeriesFilter { sort: SeriesSort::Issues, desc: true, ..Default::default() }), [2, 1, 3, 4]);
+        assert_eq!(ids(&SeriesFilter { publisher: "Image".into(), ..Default::default() }), [4]);
+        assert_eq!(ids(&SeriesFilter { year_min: 2000, year_max: 2019, ..Default::default() }), [1]);
+        assert_eq!(ids(&SeriesFilter { min_issues: 100, text: "bat".into(), ..Default::default() }), [1, 2]);
+    }
+
+    #[test]
+    fn week_labels() {
+        assert_eq!(week_label(Date { y: 2026, m: 11, d: 29 }), "Nov 29 – Dec 5, 2026");
+    }
+}

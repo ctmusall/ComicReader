@@ -1,0 +1,239 @@
+//! Custom lists (reading orders, favourites…) of local comics and Metron issues.
+
+use crate::App;
+use egui::Color32;
+
+/// Choice from an "Add to list" menu.
+#[derive(Clone, Copy, Debug)]
+pub enum ListPick {
+    Existing(i64),
+    New,
+}
+
+#[derive(Default)]
+pub struct ListsState {
+    /// (id, name, item count), kept in sync with the database for menus.
+    pub cache: Vec<(i64, String, i64)>,
+    selected: Option<i64>,
+    rename: String,
+    new_name: String,
+    confirm_delete: bool,
+}
+
+/// "Add to list" submenu. Returns the picked list, if any.
+pub fn add_to_list_menu(ui: &mut egui::Ui, lists: &[(i64, String, i64)]) -> Option<ListPick> {
+    let mut pick = None;
+    ui.menu_button("Add to list…", |ui| {
+        for (id, name, _) in lists {
+            if ui.button(name).clicked() {
+                pick = Some(ListPick::Existing(*id));
+                ui.close();
+            }
+        }
+        if !lists.is_empty() {
+            ui.separator();
+        }
+        if ui.button("New list…").clicked() {
+            pick = Some(ListPick::New);
+            ui.close();
+        }
+    });
+    pick
+}
+
+enum Act {
+    Select(i64),
+    Create,
+    Rename(i64),
+    Delete(i64),
+    Move(i64, bool),
+    Remove(i64),
+    ReadComic(i64),
+    OpenSeries(i64),
+}
+
+impl App {
+    pub fn refresh_lists(&mut self) {
+        self.lists.cache = self.db.lists();
+    }
+
+    /// Add a comic ("comic") or Metron issue ("issue") to a list; `New` creates "List N" first.
+    pub fn add_to_list(&mut self, pick: ListPick, kind: &str, reference: i64) {
+        let id = match pick {
+            ListPick::Existing(id) => id,
+            ListPick::New => {
+                let id = self.db.create_list(&format!("List {}", self.lists.cache.len() + 1));
+                self.lists.selected = Some(id);
+                id
+            }
+        };
+        self.db.add_to_list(id, kind, reference);
+        self.refresh_lists();
+        let name = self.lists.cache.iter().find(|l| l.0 == id).map(|l| l.1.clone()).unwrap_or_default();
+        self.status = format!("Added to “{name}”");
+    }
+
+    pub fn lists_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut acts = Vec::new();
+        egui::Panel::left("lists_side").default_size(240.0).show(ui, |ui| {
+            ui.heading("Lists");
+            ui.horizontal(|ui| {
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.lists.new_name).hint_text("New list name").desired_width(150.0));
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Create").clicked() || enter) && !self.lists.new_name.trim().is_empty() {
+                    acts.push(Act::Create);
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for (id, name, count) in &self.lists.cache {
+                    if ui.selectable_label(self.lists.selected == Some(*id), format!("{name}  ({count})")).clicked() {
+                        acts.push(Act::Select(*id));
+                    }
+                }
+                if self.lists.cache.is_empty() {
+                    ui.weak("No lists yet. Create one here, or use “Add to list” on any comic.");
+                }
+            });
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            let Some(list) = self.lists.selected.filter(|id| self.lists.cache.iter().any(|l| l.0 == *id)) else {
+                ui.label("Select a list.");
+                return;
+            };
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut self.lists.rename).desired_width(260.0).font(egui::TextStyle::Heading));
+                if r.lost_focus() && !self.lists.rename.trim().is_empty() {
+                    acts.push(Act::Rename(list));
+                }
+                if self.lists.confirm_delete {
+                    ui.label("Delete this list? Comics stay in your library.");
+                    if ui.button(egui::RichText::new("Delete").color(Color32::from_rgb(230, 90, 80))).clicked() {
+                        acts.push(Act::Delete(list));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.lists.confirm_delete = false;
+                    }
+                } else if ui.button("Delete list").clicked() {
+                    self.lists.confirm_delete = true;
+                }
+            });
+            ui.separator();
+            let items = self.db.list_items(list);
+            if items.is_empty() {
+                ui.weak("Empty. Add comics with “Add to list” from the Library, Pulls or a series page.");
+            }
+            let mut loads = 0;
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                for (n, it) in items.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{}.", n + 1));
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 60.0), egui::Sense::hover());
+                        match it.kind.as_str() {
+                            "comic" => self.paint_comic_cover(ui, it.reference, rect, &mut loads),
+                            _ => {
+                                let image = self.db.issue(it.reference).map(|i| i.image).unwrap_or_default();
+                                self.paint_cover(ui, &image, rect);
+                            }
+                        }
+                        if ui.add_enabled(n > 0, egui::Button::new("Up")).clicked() {
+                            acts.push(Act::Move(it.position, true));
+                        }
+                        if ui.add_enabled(n + 1 < items.len(), egui::Button::new("Down")).clicked() {
+                            acts.push(Act::Move(it.position, false));
+                        }
+                        if ui.button("Remove").clicked() {
+                            acts.push(Act::Remove(it.position));
+                        }
+                        match it.kind.as_str() {
+                            "comic" => match self.comics.iter().find(|c| c.id == it.reference) {
+                                Some(c) => {
+                                    if ui.button("Read").clicked() {
+                                        acts.push(Act::ReadComic(c.id));
+                                    }
+                                    ui.label(c.display_title());
+                                    ui.weak(if c.read { "read" } else { "in library" });
+                                }
+                                None => {
+                                    ui.weak("(removed from library)");
+                                }
+                            },
+                            _ => match self.db.issue(it.reference) {
+                                Some(is) => {
+                                    match self.owned.get(&is) {
+                                        Some((comic, read)) => {
+                                            if ui.button("Read").clicked() {
+                                                acts.push(Act::ReadComic(comic));
+                                            }
+                                            if ui.link(is.label()).clicked() {
+                                                acts.push(Act::OpenSeries(is.series_id));
+                                            }
+                                            ui.weak(if read { "read" } else { "owned" });
+                                        }
+                                        None => {
+                                            if ui.link(is.label()).clicked() {
+                                                acts.push(Act::OpenSeries(is.series_id));
+                                            }
+                                            ui.weak(format!("not owned · {}", is.store_date));
+                                        }
+                                    }
+                                }
+                                None => {
+                                    ui.weak(format!("Metron issue {}", it.reference));
+                                }
+                            },
+                        }
+                    });
+                }
+            });
+        });
+
+        for a in acts {
+            match a {
+                Act::Select(id) => {
+                    self.lists.selected = Some(id);
+                    self.lists.confirm_delete = false;
+                    self.lists.rename = self.lists.cache.iter().find(|l| l.0 == id).map(|l| l.1.clone()).unwrap_or_default();
+                }
+                Act::Create => {
+                    let id = self.db.create_list(self.lists.new_name.trim());
+                    self.lists.new_name.clear();
+                    self.refresh_lists();
+                    self.lists.selected = Some(id);
+                    self.lists.rename = self.lists.cache.iter().find(|l| l.0 == id).map(|l| l.1.clone()).unwrap_or_default();
+                }
+                Act::Rename(id) => {
+                    self.db.rename_list(id, self.lists.rename.trim());
+                    self.refresh_lists();
+                }
+                Act::Delete(id) => {
+                    self.db.delete_list(id);
+                    self.lists.selected = None;
+                    self.lists.confirm_delete = false;
+                    self.refresh_lists();
+                }
+                Act::Move(pos, up) => {
+                    if let Some(l) = self.lists.selected {
+                        self.db.move_in_list(l, pos, up);
+                    }
+                }
+                Act::Remove(pos) => {
+                    if let Some(l) = self.lists.selected {
+                        self.db.remove_from_list(l, pos);
+                        self.refresh_lists();
+                    }
+                }
+                Act::ReadComic(id) => self.open_comic(&ctx, id),
+                Act::OpenSeries(id) => self.open_metron_series(&ctx, id),
+            }
+        }
+        // Keep the rename box in sync when a list was picked from elsewhere (e.g. "New list…").
+        if let Some(id) = self.lists.selected
+            && self.lists.rename.is_empty()
+        {
+            self.lists.rename = self.lists.cache.iter().find(|l| l.0 == id).map(|l| l.1.clone()).unwrap_or_default();
+        }
+    }
+}

@@ -2,7 +2,7 @@
 //! "DOWNLOAD NOW" (`/dls/...`) redirects to the file itself; other hosts are browser-only links.
 //! Structure verified 2026-11-30.
 
-use super::{encode, get_text_and_header, html_text, Issue, ListPage, Listing, SeriesInfo, Source};
+use super::{encode, get_text_and_header, html_text, Issue, ListPage, ListSort, Listing, SeriesInfo, Source};
 use scraper::{Html, Selector};
 use serde::Deserialize;
 
@@ -43,13 +43,15 @@ impl Source for GetComics {
         "https://getcomics.org/"
     }
 
-    fn latest(&self, page: u32, per_page: u32) -> Result<ListPage, String> {
-        self.list(&format!("{API}?page={}&per_page={}&{FIELDS}", page.max(1), per_page.clamp(1, MAX_PER_PAGE)))
+    fn latest(&self, page: u32, per_page: u32, sort: ListSort) -> Result<ListPage, String> {
+        let order = order_params(if sort == ListSort::Relevance { ListSort::Newest } else { sort });
+        self.list(&format!("{API}?page={}&per_page={}&{order}&{FIELDS}", page.max(1), per_page.clamp(1, MAX_PER_PAGE)))
     }
 
-    fn search(&self, query: &str, page: u32, per_page: u32) -> Result<ListPage, String> {
+    fn search(&self, query: &str, page: u32, per_page: u32, sort: ListSort) -> Result<ListPage, String> {
         let per_page = per_page.clamp(1, MAX_PER_PAGE);
-        self.list(&format!("{API}?search={}&page={}&per_page={per_page}&{FIELDS}", encode(query.trim()), page.max(1)))
+        let order = order_params(sort);
+        self.list(&format!("{API}?search={}&page={}&per_page={per_page}&{order}&{FIELDS}", encode(query.trim()), page.max(1)))
     }
 
     fn series(&self, url: &str) -> Result<SeriesInfo, String> {
@@ -65,6 +67,49 @@ impl GetComics {
         let (body, total) = get_text_and_header(url, self.referer(), "x-wp-totalpages")?;
         let items = parse_posts(&body)?.iter().map(to_listing).collect();
         Ok(ListPage { items, total_pages: total.and_then(|t| t.parse().ok()).unwrap_or(1) })
+    }
+}
+
+/// WordPress REST `orderby`/`order` for a sort.
+fn order_params(sort: ListSort) -> &'static str {
+    match sort {
+        ListSort::Newest => "orderby=date&order=desc",
+        ListSort::Oldest => "orderby=date&order=asc",
+        ListSort::TitleAz => "orderby=title&order=asc",
+        ListSort::TitleZa => "orderby=title&order=desc",
+        ListSort::Relevance => "orderby=relevance&order=desc",
+    }
+}
+
+/// Series name folded for comparison: lowercase, punctuation/dashes to spaces, "&" = "and", no leading "the".
+fn norm_series(s: &str) -> String {
+    let s = s.to_lowercase().replace('&', " and ");
+    let s: String = s.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let words = if words.first() == Some(&"the") { &words[1..] } else { &words[..] };
+    words.join(" ")
+}
+
+/// Whether a GetComics post title is this issue: same series (normalized) and same number.
+fn matches_issue(post_title: &str, series_name: &str, number: &str) -> bool {
+    let (series, num) = split_title(post_title);
+    !num.is_empty()
+        && crate::metron::norm_number(&num) == crate::metron::norm_number(number)
+        && norm_series(&series) == norm_series(series_name)
+}
+
+/// Find a specific issue on GetComics and load its post (with the download link).
+/// `year` (the release year) breaks ties between volumes that share a name.
+pub fn find_issue(series_name: &str, year: Option<i32>, number: &str) -> Result<Option<SeriesInfo>, String> {
+    let page = GetComics.search(&format!("{series_name} #{number}"), 1, 30, ListSort::Relevance)?;
+    let mut hits: Vec<&Listing> = page.items.iter().filter(|l| matches_issue(&l.title, series_name, number)).collect();
+    if let Some(y) = year {
+        // Prefer posts tagged with the release year (or the year before, for late-December releases).
+        hits.sort_by_key(|l| !(l.title.contains(&format!("({y})")) || l.title.contains(&format!("({})", y - 1))));
+    }
+    match hits.first() {
+        Some(l) => GetComics.series(&l.url).map(Some),
+        None => Ok(None),
     }
 }
 
@@ -204,6 +249,16 @@ mod tests {
         assert_eq!((i.number.as_str(), i.size.as_str(), i.id.as_str()), ("2", "87 MB", "411797"));
         assert_eq!(i.url, "https://getcomics.org/dls/0JZ3OZlK+Nk9");
         assert_eq!(i.links.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["VIKINGFILE", "READ ONLINE"]);
+    }
+
+    #[test]
+    fn matching_metron_issues_to_posts() {
+        assert!(matches_issue("Batman – Bad Seeds – Gotham General #2 (2026)", "Batman: Bad Seeds - Gotham General", "2"));
+        assert!(matches_issue("The Amazing Spider-Man #1 (2026)", "Amazing Spider-Man", "001"));
+        assert!(matches_issue("Fantastic Four & Friends #3 (2026)", "Fantastic Four and Friends", "3"));
+        assert!(!matches_issue("Saga #66 (2026)", "Saga", "6"));
+        assert!(!matches_issue("Batman Beyond #2 (2026)", "Batman", "2"));
+        assert!(!matches_issue("Saga Vol. 12 (2026)", "Saga", "12"), "trades are not issues");
     }
 
     #[test]

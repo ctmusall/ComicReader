@@ -13,21 +13,36 @@ A desktop comic book reader and library manager for Windows and Linux, written i
 - Pages are decoded at the window's real size, so they stay sharp in fullscreen
 - Toolbars hide while you read. Hover near the top or bottom edge, swipe in from it, or tap the center to show them.
 - Keyboard: arrows, PgUp/PgDn, Space, Home/End, F11 for fullscreen, Esc to go back
+- Drag a page up or down to rip it out (in dual mode, only the page you grab tears off at the binding). It just skips to the next page; your file is never changed.
 
 **Library**
 - Import files or whole folders, or rescan your library folder
 - Reads `ComicInfo.xml` metadata and falls back to parsing file names (`Series (Year) #N`)
 - Metadata editor, which can also write `ComicInfo.xml` back into a CBZ
-- Read/unread state and per-comic progress, plus a "Continue reading" row
-- Filter by Unread / Reading / Read / Downloaded, and search
+- Read/unread state and per-comic progress
+- Home rows: Continue reading, Next up (the next unread issue in each series you've started), New this week
+- Filter by Unread / Reading / Read / Downloaded, search, and sort by series, title, date added, last read, progress, year or publisher
 - Browse by Series, Writers, Artists, Publishers, Genres or Years
+- Covers everywhere, star ratings, notes, and creator credits for comics linked to Metron
 - Everything works offline
 
 **Browse and download**
-- Browse and search [GetComics](https://getcomics.org/) through its WordPress API
+- Browse and search [GetComics](https://getcomics.org/) through its WordPress API, sorted newest, oldest, by title or best match
 - One-click downloads go straight into the library. Packs are unpacked into separate issues.
-- A Downloads page to queue, cancel and retry downloads
+- A Downloads page to queue, cancel, retry and filter downloads
 - Links that need a browser (file hosts with captchas or wait pages) open in your default browser
+
+**Pull list and tracking** (metadata from [Metron](https://metron.cloud/))
+- A "This week" home: new releases of your pulls, next up, and what's coming in the next four weeks
+- Weekly releases (Sunday to Saturday), with your pulls and wanted issues shown first; browse back and forward by week
+- Series search with covers, filters (publisher, start year, issue count) and sorting
+- Pull a series to follow it. New issues of pulled series and wanted issues can download automatically from GetComics, checked every 6 hours.
+- Series pages list every issue as Read, Owned, Missing, Wanted or Upcoming, with "x of y owned", "Download all missing", and an issue panel with creators by role and the synopsis
+- Want list, 1–5 star ratings and notes for series, issues and library comics
+- Custom lists (reading orders, favourites) of library comics and Metron issues, with manual ordering
+- Link a library series to Metron from its details panel so owned issues are recognized
+
+To use it, create a free account at metron.cloud and paste your API token into Settings.
 
 **Touch**
 - Touch mode turns on automatically and enlarges hit targets

@@ -126,12 +126,22 @@ fn unpack_if_pack(zip_path: &Path, dir: &Path) -> Result<Option<Vec<PathBuf>>, S
 /// File name from Content-Disposition, else the last segment of the final (redirected) URL.
 fn file_name_from(resp: &reqwest::blocking::Response) -> Option<String> {
     let cd = resp.headers().get(reqwest::header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let from_cd = cd.split(';').map(str::trim).find_map(|p| p.strip_prefix("filename=")).map(|f| f.trim_matches('"').to_string());
-    from_cd.or_else(|| {
-        let seg = resp.url().path_segments()?.next_back()?.to_string();
-        let seg = seg.replace("%20", " ").replace("%28", "(").replace("%29", ")");
+    name_from_disposition(cd).or_else(|| {
+        let seg = super::percent_decode(resp.url().path_segments()?.next_back()?);
         is_book(Path::new(&seg)).then_some(seg)
     })
+}
+
+/// `filename*=UTF-8''<percent-encoded>` (preferred) or `filename="..."` from a Content-Disposition header.
+fn name_from_disposition(cd: &str) -> Option<String> {
+    let parts: Vec<&str> = cd.split(';').map(str::trim).collect();
+    let extended = parts.iter().find_map(|p| p.strip_prefix("filename*=")).map(|v| {
+        let v = v.trim_matches('"');
+        super::percent_decode(v.split_once("''").map_or(v, |(_, name)| name))
+    });
+    extended
+        .or_else(|| parts.iter().find_map(|p| p.strip_prefix("filename=")).map(|f| super::percent_decode(f.trim_matches('"'))))
+        .filter(|n| !n.is_empty())
 }
 
 /// Make a string safe as a Windows/Linux file name.
@@ -193,6 +203,15 @@ mod tests {
         let part = dir.join("bad.part");
         std::fs::write(&part, b"<html>").unwrap();
         assert!(place(&part, &dir, None, "x").is_err());
+    }
+
+    #[test]
+    fn file_names_are_decoded() {
+        assert_eq!(super::super::percent_decode("Disney_and_Pixar%27s_Cars_%282026%29.cbz"), "Disney_and_Pixar's_Cars_(2026).cbz");
+        assert_eq!(super::super::percent_decode("caf%C3%A9 100%"), "café 100%", "UTF-8 and a stray % at the end");
+        assert_eq!(name_from_disposition(r#"attachment; filename="A%27s.cbz""#).as_deref(), Some("A's.cbz"));
+        assert_eq!(name_from_disposition("attachment; filename=x.cbz; filename*=UTF-8''Caf%C3%A9.cbz").as_deref(), Some("Café.cbz"));
+        assert_eq!(name_from_disposition("inline"), None);
     }
 
     #[test]

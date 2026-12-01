@@ -1,6 +1,24 @@
 //! Downloads page: every queued, running, failed, cancelled and finished download.
 
+use crate::sortbar::{filter_box, has};
 use crate::{App, DlState};
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Show {
+    #[default]
+    All,
+    Active,
+    Done,
+    Problems,
+}
+
+/// Filter state for the Downloads page.
+#[derive(Default)]
+pub struct DownloadsView {
+    text: String,
+    show: Show,
+    newest_first: bool,
+}
 use egui::Color32;
 
 enum Action {
@@ -46,13 +64,40 @@ impl App {
                     actions.push(Action::ClearFinished);
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                filter_box(ui, &mut self.dl_view.text, "Filter downloads…");
+                for (s, label) in [(Show::All, "All"), (Show::Active, "Active"), (Show::Done, "Done"), (Show::Problems, "Failed / cancelled")] {
+                    ui.selectable_value(&mut self.dl_view.show, s, label);
+                }
+                ui.checkbox(&mut self.dl_view.newest_first, "Newest first");
+            });
             ui.separator();
             if self.downloads.is_empty() {
-                ui.weak("Nothing downloaded yet. Use Download on a comic in Browse.");
+                ui.weak("Nothing downloaded yet. Use Download on a comic in Browse or Pulls.");
+            }
+            let t = self.dl_view.text.to_lowercase();
+            let show = self.dl_view.show;
+            // Owned copies, so painting covers (needs `&mut self`) can happen inside the loop.
+            let mut rows: Vec<crate::DlEntry> = self
+                .downloads
+                .iter()
+                .filter(|e| has(&e.issue.title, &t) || has(&e.series.title, &t))
+                .filter(|e| match show {
+                    Show::All => true,
+                    Show::Active => e.state.active(),
+                    Show::Done => e.state == DlState::Done,
+                    Show::Problems => matches!(e.state, DlState::Failed(_) | DlState::Cancelled),
+                })
+                .cloned()
+                .collect();
+            if self.dl_view.newest_first {
+                rows.reverse();
             }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                for e in &self.downloads {
+                for e in &rows {
                     ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 60.0), egui::Sense::hover());
+                        self.paint_cover(ui, &e.series.cover, rect);
                         ui.vertical(|ui| {
                             ui.label(&e.issue.title);
                             ui.weak(&e.series.title);

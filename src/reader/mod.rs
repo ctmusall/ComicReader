@@ -1,6 +1,7 @@
 //! Reader view: single/dual pages, RTL, zoom & pan, keyboard/mouse/touch, page-turn animations.
 
 pub mod curl;
+mod rip;
 
 use crate::formats::Book;
 use egui::{Color32, ColorImage, Key, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2, pos2, vec2};
@@ -118,6 +119,16 @@ struct Turn {
     anim: Option<TurnAnim>,
 }
 
+/// A page being ripped out (vertical drag). `anim` = (start, from, to, complete).
+struct Rip {
+    offset: Vec2,
+    anim: Option<(f64, Vec2, Vec2, bool)>,
+    /// Slot (0 or 1, in reading order) of the page being torn when two pages are showing.
+    slot: usize,
+}
+
+const RIP_SECS: f32 = 0.35;
+
 struct Slide {
     t0: f64,
     forward: bool,
@@ -141,6 +152,7 @@ pub struct Reader {
     pan: Vec2,
     turn: Option<Turn>,
     slide: Option<Slide>,
+    rip: Option<Rip>,
     /// Bars pinned open (centre tap). Otherwise they show only while revealed.
     toolbar: bool,
     /// Bars stay visible until this time (hover near an edge, edge swipe, opening the comic).
@@ -180,6 +192,7 @@ impl Reader {
             bars_until: -1.0,
             bar_h: (48.0, 56.0),
             edge_drag: false,
+            rip: None,
             wheel_acc: 0.0,
             events: Vec::new(),
         };
@@ -377,6 +390,19 @@ impl Reader {
             }
             ctx.request_repaint();
         }
+        if let Some(rip) = &mut self.rip
+            && let Some((t0, from, to, complete)) = rip.anim
+        {
+            let t = ((now - t0) as f32 / RIP_SECS).min(1.0);
+            rip.offset = from + (to - from) * curl::ease(t);
+            if t >= 1.0 {
+                self.rip = None;
+                if complete && let Some(p) = self.next_start() {
+                    self.set_page(p);
+                }
+            }
+            ctx.request_repaint();
+        }
         if let Some(s) = &self.slide {
             if (now - s.t0) as f32 >= SLIDE_SECS {
                 let target = s.target;
@@ -446,7 +472,42 @@ impl Reader {
 
         // ---- draw
         let (_, n) = self.spread_at(self.page);
-        if let Some(turn) = &self.turn {
+        if let Some(rip) = &self.rip {
+            let pages = self.layout(avail, self.page);
+            let next = self.layout(avail, self.next_start().unwrap_or(self.page));
+            let spread = pages.iter().fold(Rect::NOTHING, |a, r| a.union(r.1));
+            let angle = rip::angle_for(rip.offset, avail.height());
+            if pages.len() == 2 {
+                // Dual: only the grabbed page tears off, along the binding; the matching page of
+                // the next spread shows through its slot and the other page stays put.
+                let slot = rip.slot.min(1);
+                let (i, r) = pages[slot];
+                if let Some(&(n, _)) = next.get(slot) {
+                    self.paint_page(&painter, n, r);
+                }
+                let (o, other) = pages[1 - slot];
+                self.paint_page(&painter, o, other);
+                if let Some(t) = self.textures.get(&i) {
+                    let left_side = r.center().x < spread.center().x;
+                    let side = if left_side { -1.0 } else { 1.0 };
+                    let edge = if left_side { rip::Edge::Right } else { rip::Edge::Left };
+                    let pull = (rip.offset.y.abs() / avail.height()).min(1.0);
+                    let offset = rip.offset + vec2(side * rip.offset.y.abs() * 0.3, 0.0);
+                    rip::paint(&painter, t.id(), r, edge, offset, angle + side * pull * 0.25, r.center());
+                }
+            } else {
+                // Single: next page underneath; tear near the edge the page is pulled away from.
+                for (n, r) in &next {
+                    self.paint_page(&painter, *n, *r);
+                }
+                let edge = if rip.offset.y >= 0.0 { rip::Edge::Top } else { rip::Edge::Bottom };
+                for (i, r) in &pages {
+                    if let Some(t) = self.textures.get(i) {
+                        rip::paint(&painter, t.id(), *r, edge, rip.offset, angle, spread.center());
+                    }
+                }
+            }
+        } else if let Some(turn) = &self.turn {
             self.draw_turn(&painter, avail, turn);
         } else if let Some(s) = &self.slide {
             let t = curl::ease((now - s.t0) as f32 / SLIDE_SECS);
@@ -579,7 +640,9 @@ impl Reader {
             }
         }
         let zoomed = self.zoom > 1.01;
-        let busy = self.turn.as_ref().is_some_and(|t| t.anim.is_some()) || self.slide.is_some();
+        let busy = self.turn.as_ref().is_some_and(|t| t.anim.is_some())
+            || self.slide.is_some()
+            || self.rip.as_ref().is_some_and(|r| r.anim.is_some());
 
         // Wheel: pan when zoomed, otherwise turn pages.
         if resp.hovered() && (zoom_delta - 1.0).abs() <= 1e-3 {
@@ -643,6 +706,38 @@ impl Reader {
             return;
         }
         if busy {
+            return;
+        }
+        // Mostly-vertical drag: rip the page out (just skips to the next page; the file is untouched).
+        if resp.drag_started() && self.next_start().is_some() {
+            let d = resp.drag_delta();
+            if d.y.abs() > d.x.abs() * 1.5 {
+                // Tear the page under the finger (in dual mode the other page stays put).
+                let at = resp.interact_pointer_pos().map(|p| p.x).unwrap_or(avail.center().x);
+                let pages = self.layout(avail, self.page);
+                let slot = pages
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| (a.1.1.center().x - at).abs().total_cmp(&(b.1.1.center().x - at).abs()))
+                    .map_or(0, |(i, _)| i);
+                self.rip = Some(Rip { offset: d, anim: None, slot });
+                return;
+            }
+        }
+        if let Some(rip) = &mut self.rip
+            && rip.anim.is_none()
+        {
+            rip.offset += resp.drag_delta();
+            if resp.drag_stopped() || !resp.dragged() {
+                let complete = rip.offset.y.abs() > avail.height() * 0.22;
+                let to = if complete {
+                    vec2(rip.offset.x * 1.6, rip.offset.y.signum() * avail.height() * 1.3)
+                } else {
+                    Vec2::ZERO
+                };
+                rip.anim = Some((now, rip.offset, to, complete));
+            }
+            ctx.request_repaint();
             return;
         }
         let (leaf, mirror) = self.leaf_rect(avail);
