@@ -27,7 +27,11 @@ pub struct MIssue {
 
 impl MIssue {
     pub fn label(&self) -> String {
-        if self.number.is_empty() { self.series_name.clone() } else { format!("{} #{}", self.series_name, self.number) }
+        if self.number.is_empty() { self.series_name.clone() } else { format!("{} {}", self.series_name, self.short()) }
+    }
+    /// "#12" for comics, "Vol. 12" for manga volumes (negative ids, see `anilist`).
+    pub fn short(&self) -> String {
+        if crate::anilist::is_manga(self.id) { format!("Vol. {}", self.number) } else { format!("#{}", self.number) }
     }
     /// Release year, for telling volumes apart when matching downloads.
     pub fn year(&self) -> Option<i32> {

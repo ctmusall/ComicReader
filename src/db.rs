@@ -82,6 +82,13 @@ const MIGRATIONS: &[&str] = &[
         credits TEXT NOT NULL DEFAULT '',
         pages INTEGER NOT NULL DEFAULT 0,
         fetched_at INTEGER NOT NULL);",
+    // v4: weebcentral chapter ids (comma-separated) of each manga volume (negative tracker id).
+    "CREATE TABLE manga_chapters(issue_id INTEGER PRIMARY KEY, chapters TEXT NOT NULL DEFAULT '');",
+    // v5: pre-release builds created a different v4 table; replace it.
+    "DROP TABLE IF EXISTS manga_links;
+     CREATE TABLE IF NOT EXISTS manga_chapters(issue_id INTEGER PRIMARY KEY, chapters TEXT NOT NULL DEFAULT '');",
+    // v6: which tracker series a Browse series (by URL) was pulled as.
+    "CREATE TABLE source_links(url TEXT PRIMARY KEY, series_id INTEGER NOT NULL);",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -112,6 +119,8 @@ pub struct Comic {
     pub metron_issue_id: Option<i64>,
     /// Metron series the comic's series is linked to.
     pub series_metron_id: Option<i64>,
+    /// Online source of the comic's series ("getcomics", "weebcentral"), empty for local imports.
+    pub source: String,
 }
 
 impl Comic {
@@ -196,7 +205,7 @@ impl Db {
             "SELECT c.id, c.series_id, COALESCE(s.title, ''), c.number, c.title, c.path, c.format, c.page_count,
                     c.last_page, c.read, c.added, c.read_at, c.source_chapter_id IS NOT NULL, c.writer, c.penciller, c.summary,
                     COALESCE(s.publisher, ''), COALESCE(s.year, ''), COALESCE(s.genres, ''), COALESCE(s.source_url, ''),
-                    c.metron_issue_id, s.metron_id
+                    c.metron_issue_id, s.metron_id, COALESCE(s.source, '')
              FROM comics c LEFT JOIN series s ON s.id = c.series_id",
         )?;
         let rows = st.query_map([], |r| {
@@ -223,6 +232,7 @@ impl Db {
                 web: r.get(19)?,
                 metron_issue_id: r.get(20)?,
                 series_metron_id: r.get(21)?,
+                source: r.get(22)?,
             })
         })?;
         let mut v = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -345,6 +355,38 @@ impl Db {
         Ok(())
     }
 
+    /// Series-level fields of a library series.
+    pub fn series_meta(&self, id: i64) -> Option<SeriesMeta> {
+        self.0
+            .query_row("SELECT title, publisher, year, description, genres FROM series WHERE id=?", [id], |r| {
+                Ok(SeriesMeta { title: r.get(0)?, publisher: r.get(1)?, year: r.get(2)?, description: r.get(3)?, genres: r.get(4)?, ..Default::default() })
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn update_series(&self, id: i64, s: &SeriesMeta) -> rusqlite::Result<()> {
+        self.0.execute(
+            "UPDATE series SET title=?2, publisher=?3, year=?4, description=?5, genres=?6 WHERE id=?1",
+            params![id, s.title, s.publisher, s.year, s.description, s.genres],
+        )?;
+        Ok(())
+    }
+
+    /// Set writer / artist on every comic of a series (empty values are skipped); `only_empty` keeps credits already there.
+    pub fn fill_series_creators(&self, id: i64, writer: &str, artist: &str, only_empty: bool) -> rusqlite::Result<()> {
+        for (col, value) in [("writer", writer), ("penciller", artist)] {
+            if !value.trim().is_empty() {
+                self.0.execute(
+                    &format!("UPDATE comics SET {col}=?2 WHERE series_id=?1 AND (?3 = 0 OR {col} = '')"),
+                    params![id, value.trim(), only_empty],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn remove_comic(&self, id: i64) {
         let _ = self.0.execute("DELETE FROM comics WHERE id=?", [id]);
         let _ = self.0.execute("DELETE FROM series WHERE id NOT IN (SELECT DISTINCT series_id FROM comics WHERE series_id IS NOT NULL)", []);
@@ -396,6 +438,24 @@ mod tests {
         let db = Db::open(&path).unwrap(); // second open runs no migrations
         let v: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn series_edit_fills_missing_creators() {
+        let db = Db::memory().unwrap();
+        let sid = db.upsert_series(&SeriesMeta { title: "Saga".into(), ..Default::default() }).unwrap();
+        let credited = ComicInfo { title: "Saga #1".into(), writer: "Brian K. Vaughan".into(), ..Default::default() };
+        db.add_comic(Some(sid), &credited, "C:/s1.cbz", "cbz", None).unwrap();
+        db.add_comic(Some(sid), &ComicInfo { title: "Saga #2".into(), ..Default::default() }, "C:/s2.cbz", "cbz", None).unwrap();
+        db.update_series(sid, &SeriesMeta { title: "Saga".into(), publisher: "Image".into(), description: "Space opera.".into(), ..Default::default() }).unwrap();
+        db.fill_series_creators(sid, "BKV", "Fiona Staples", true).unwrap();
+        let comics = db.comics().unwrap();
+        let by_title = |t: &str| comics.iter().find(|c| c.title == t).unwrap().clone();
+        assert_eq!((by_title("Saga #1").writer.as_str(), by_title("Saga #2").writer.as_str()), ("Brian K. Vaughan", "BKV"), "only empty writers filled");
+        assert_eq!(by_title("Saga #1").penciller, "Fiona Staples");
+        assert_eq!(db.series_meta(sid).unwrap().description, "Space opera.");
+        db.fill_series_creators(sid, "BKV", "", false).unwrap();
+        assert_eq!(db.comics().unwrap().iter().filter(|c| c.writer == "BKV").count(), 2, "overwrite when asked");
     }
 
     #[test]

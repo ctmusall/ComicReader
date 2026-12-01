@@ -13,8 +13,6 @@ const ROWS: usize = 72;
 pub struct Leaf {
     /// Screen rect of the turning page.
     pub rect: Rect,
-    /// Spine on the right of `rect` (right-to-left reading).
-    pub mirror: bool,
     pub front: TextureId,
     /// Texture printed on the back of the leaf (next spread's left page); `None` = blank paper
     /// with the front showing through faintly.
@@ -71,12 +69,12 @@ pub fn paint(painter: &Painter, leaf: &Leaf, corner: Vec2, pointer: Vec2) {
     let pointer = clamp_pointer(corner, pointer, w, h);
     let pull = (corner - pointer).length();
     let to_screen = |p: Vec2| {
-        let x = if leaf.mirror { leaf.rect.right() - p.x } else { leaf.rect.left() + p.x };
+        let x = leaf.rect.left() + p.x;
         pos2(x, leaf.rect.top() + p.y)
     };
     let uv = |p: Vec2| {
         let u = (p.x / w).clamp(0.0, 1.0);
-        pos2(if leaf.mirror { 1.0 - u } else { u }, (p.y / h).clamp(0.0, 1.0))
+        pos2(u, (p.y / h).clamp(0.0, 1.0))
     };
     if pull < 0.5 {
         let mut m = Mesh::with_texture(leaf.front);
@@ -154,9 +152,8 @@ pub fn ease(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-pub fn local_of(rect: Rect, mirror: bool, pos: Pos2) -> Vec2 {
-    let x = if mirror { rect.right() - pos.x } else { pos.x - rect.left() };
-    vec2(x, pos.y - rect.top())
+pub fn local_of(rect: Rect, pos: Pos2) -> Vec2 {
+    pos - rect.left_top()
 }
 
 #[cfg(test)]

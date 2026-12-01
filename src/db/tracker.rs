@@ -292,6 +292,31 @@ impl Db {
         let _ = tx.commit();
     }
 
+    // ---- manga download sources -----------------------------------------------------------
+
+    /// Store each volume's weebcentral chapter ids.
+    pub fn set_manga_chapters(&self, volumes: &[crate::anilist::Volume]) {
+        let Ok(tx) = self.0.unchecked_transaction() else { return };
+        for v in volumes {
+            let _ = tx.execute("INSERT OR REPLACE INTO manga_chapters(issue_id, chapters) VALUES (?, ?)", params![v.issue.id, v.chapters.join(",")]);
+        }
+        let _ = tx.commit();
+    }
+
+    /// weebcentral chapter ids of a manga volume (empty: unknown or none available).
+    pub fn manga_chapters(&self, issue_id: i64) -> Vec<String> {
+        let s: Option<String> = self.0.query_row("SELECT chapters FROM manga_chapters WHERE issue_id=?", [issue_id], |r| r.get(0)).optional().ok().flatten();
+        s.unwrap_or_default().split(',').filter(|c| !c.is_empty()).map(String::from).collect()
+    }
+
+    pub fn source_link(&self, url: &str) -> Option<i64> {
+        self.0.query_row("SELECT series_id FROM source_links WHERE url=?", [url], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    pub fn set_source_link(&self, url: &str, series_id: i64) {
+        let _ = self.0.execute("INSERT OR REPLACE INTO source_links(url, series_id) VALUES (?, ?)", params![url, series_id]);
+    }
+
     // ---- links between the library and Metron ------------------------------------------
 
     pub fn link_series(&self, local_series_id: i64, metron_series_id: i64) {
@@ -363,6 +388,16 @@ mod tests {
         assert_eq!(ids(&db, now()), [1], "unreleased #2 and unwanted #3 excluded");
         db.record_attempt(1);
         assert!(ids(&db, now() - 60).is_empty());
+    }
+
+    #[test]
+    fn manga_chapters_round_trip() {
+        let db = Db::memory().unwrap();
+        let mut v = crate::anilist::Volume { chapters: vec!["a".into(), "b".into()], ..Default::default() };
+        v.issue.id = -7001;
+        db.set_manga_chapters(&[v]);
+        assert_eq!(db.manga_chapters(-7001), ["a", "b"]);
+        assert!(db.manga_chapters(-7002).is_empty());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod anilist;
 mod browse;
 mod db;
 mod downloads;
@@ -93,6 +94,10 @@ enum Msg {
     MSeries(i64, Result<(metron::MSeries, Vec<metron::MIssue>), String>),
     MSearch(u64, Result<Vec<(metron::MSeries, String)>, String>),
     MIssueDetail(i64, Result<metron::IssueDetail, String>),
+    /// Tracker series found for a Browse series being pulled: (Browse URL, match).
+    PullFound(String, Result<Option<metron::MSeries>, String>),
+    /// AniList series with its volumes and download sources.
+    Manga(i64, Result<anilist::Manga, String>),
     /// GetComics lookup for a Metron issue: (issue, automatic?, post found).
     Found(Box<metron::MIssue>, bool, Result<Option<SeriesInfo>, String>),
 }
@@ -135,6 +140,8 @@ pub struct App {
     comics: Vec<Comic>,
     comics_dirty: bool,
     view: View,
+    /// Last view + open comic written to settings, restored on the next launch.
+    saved_state: String,
     reader: Option<Reader>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -187,10 +194,6 @@ impl App {
             _ => TouchMode::Auto,
         };
         let reader_settings = ReaderSettings::decode(&db.setting("reader").unwrap_or_default());
-        let fullscreen = db.setting("fullscreen").as_deref() == Some("true");
-        if fullscreen {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-        }
         let cancelled = Arc::new(Mutex::new(HashSet::new()));
         let dl_tx = spawn_downloader(tx.clone(), ctx.clone(), cancelled.clone());
         let thumb_tx = browse::spawn_thumb_loader(tx.clone(), ctx.clone());
@@ -199,6 +202,7 @@ impl App {
             comics: Vec::new(),
             comics_dirty: true,
             view: View::Library,
+            saved_state: String::new(),
             reader: None,
             tx,
             rx,
@@ -211,7 +215,7 @@ impl App {
             touch_seen: false,
             touch_applied: None,
             reader_settings,
-            fullscreen,
+            fullscreen: false,
             covers: HashMap::new(),
             lib: Default::default(),
             browse: Default::default(),
@@ -235,8 +239,38 @@ impl App {
         app.reload();
         if let Some(path) = open.and_then(|p| std::path::absolute(&p).ok()) {
             app.open_path(ctx, &path);
+        } else {
+            app.restore_state(ctx);
         }
         app
+    }
+
+    /// "view|comic id" of what's on screen; the comic is kept open behind other views ("Resume reading").
+    fn state_key(&self) -> String {
+        let view = match self.view {
+            View::MetronSeries(id) => format!("MetronSeries:{id}"),
+            View::Series => "Browse".into(), // the browsed series page isn't kept
+            v => format!("{v:?}"),
+        };
+        format!("{view}|{}", self.reader.as_ref().map(|r| r.comic_id.to_string()).unwrap_or_default())
+    }
+
+    fn restore_state(&mut self, ctx: &egui::Context) {
+        let saved = self.db.setting("last_state").unwrap_or_default();
+        let (view, comic) = saved.split_once('|').unwrap_or((&saved, ""));
+        if let Ok(id) = comic.parse() {
+            self.open_comic(ctx, id);
+        }
+        self.view = match view {
+            "Browse" => View::Browse,
+            "Pulls" => View::Pulls,
+            "Lists" => View::Lists,
+            "Downloads" => View::Downloads,
+            "Settings" => View::Settings,
+            "Reader" if self.reader.is_some() => View::Reader,
+            v => v.strip_prefix("MetronSeries:").and_then(|id| id.parse().ok()).map_or(View::Library, View::MetronSeries),
+        };
+        self.saved_state = self.state_key();
     }
 
     fn open_path(&mut self, ctx: &egui::Context, path: &std::path::Path) {
@@ -272,7 +306,9 @@ impl App {
             return;
         }
         let start = if c.read && c.last_page + 1 >= c.page_count { 0 } else { c.last_page };
-        match Reader::open(ctx, c.id, c.display_title(), PathBuf::from(&c.path), start, self.reader_settings) {
+        let mut settings = self.reader_settings;
+        settings.rtl |= is_manga(&c);
+        match Reader::open(ctx, c.id, c.display_title(), PathBuf::from(&c.path), start, settings) {
             Ok(r) => {
                 if r.page_count() != c.page_count {
                     self.db.set_page_count(c.id, r.page_count());
@@ -413,7 +449,7 @@ impl App {
                         self.set_dl(&key, DlState::Failed(e));
                     }
                 }
-                m @ (Msg::MWeek(..) | Msg::MSeries(..) | Msg::MSearch(..) | Msg::MIssueDetail(..) | Msg::Found(..)) => {
+                m @ (Msg::MWeek(..) | Msg::MSeries(..) | Msg::MSearch(..) | Msg::MIssueDetail(..) | Msg::Found(..) | Msg::Manga(..) | Msg::PullFound(..)) => {
                     self.on_metron_msg(ctx, m)
                 }
             }
@@ -564,8 +600,21 @@ impl App {
                     ui.selectable_value(&mut s.anim, Anim::Curl, "Curl");
                     ui.selectable_value(&mut s.anim, Anim::Slide, "Slide");
                     ui.selectable_value(&mut s.anim, Anim::None, "No animation");
+                    ui.separator();
+                    ui.checkbox(&mut s.shadow, "Spine shadow");
+                    ui.separator();
+                    ui.label("Light:");
+                    ui.selectable_value(&mut s.ambience, reader::Ambience::Off, "Off");
+                    ui.selectable_value(&mut s.ambience, reader::Ambience::Beach, "Beach");
+                    ui.selectable_value(&mut s.ambience, reader::Ambience::Meadow, "Meadow");
+                    ui.selectable_value(&mut s.ambience, reader::Ambience::Woods, "Woods");
+                    ui.checkbox(&mut s.sound, "Ambient sound");
                     if before != s.encode() {
                         self.db.set_setting("reader", &s.encode());
+                        // The comic left open ("Resume reading") picks the change up too, keeping its reading direction.
+                        if let Some(r) = &mut self.reader {
+                            r.settings = reader::ReaderSettings { rtl: r.settings.rtl, ..*s };
+                        }
                     }
                 });
                 ui.end_row();
@@ -629,9 +678,14 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.handle_messages(&ctx);
         self.apply_touch_style(&ctx);
+        let state = self.state_key();
+        if state != self.saved_state {
+            self.db.set_setting("last_state", &state);
+            self.saved_state = state;
+        }
 
-        // Full screen works in every view: F11 toggles, and the state is remembered across launches
-        // (whichever control changed it: F11, a button, Esc in the reader, or the OS).
+        // Full screen works in every view: F11 toggles. eframe's persistence restores it (with size,
+        // position, maximized) on the next launch.
         let (f11, fullscreen) = ctx.input(|i| (i.key_pressed(egui::Key::F11), i.viewport().fullscreen));
         if f11 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen.unwrap_or(false)));
@@ -640,7 +694,6 @@ impl eframe::App for App {
             && fs != self.fullscreen
         {
             self.fullscreen = fs;
-            self.db.set_setting("fullscreen", if fs { "true" } else { "false" });
         }
 
         if self.view == View::Reader
@@ -658,7 +711,11 @@ impl eframe::App for App {
                             c.read_at = Some(db::now());
                         }
                     }
-                    ReaderEvent::SettingsChanged(s) => {
+                    ReaderEvent::SettingsChanged(mut s) => {
+                        // Manga open right-to-left on their own; don't make that the default for comics.
+                        if self.comics.iter().any(|c| c.id == id && is_manga(c)) {
+                            s.rtl = self.reader_settings.rtl;
+                        }
                         self.reader_settings = s;
                         self.db.set_setting("reader", &s.encode());
                     }
@@ -672,6 +729,9 @@ impl eframe::App for App {
         }
         if self.view == View::Reader {
             self.view = View::Library;
+        }
+        if let Some(r) = &mut self.reader {
+            r.pause_sound();
         }
 
         self.auto_tick(&ctx);
@@ -689,6 +749,11 @@ impl eframe::App for App {
             View::Reader => {}
         }
     }
+}
+
+/// Manga (reads right-to-left): linked to an AniList series, or downloaded from a manga site.
+pub(crate) fn is_manga(c: &Comic) -> bool {
+    c.source == "weebcentral" || c.series_metron_id.is_some_and(anilist::is_manga) || c.metron_issue_id.is_some_and(anilist::is_manga)
 }
 
 fn dl_key(series: &SeriesInfo, issue: &Issue) -> String {
@@ -709,7 +774,12 @@ fn spawn_downloader(tx: Sender<Msg>, ctx: egui::Context, cancelled: Arc<Mutex<Ha
                 ctx.request_repaint();
                 !cancelled.lock().unwrap().contains(&key)
             };
-            let result = sources::download::download_issue(job.source, &job.series, &job.issue, &job.lib_dir, &progress);
+            // weebcentral chapters are page images, packed into a CBZ here; other sources serve files.
+            let result = if job.source.id() == "weebcentral" {
+                sources::weebcentral::download_issue(&job.series, &job.issue, &job.lib_dir, &progress)
+            } else {
+                sources::download::download_issue(job.source, &job.series, &job.issue, &job.lib_dir, &progress)
+            };
             match result {
                 Ok(paths) => {
                     for path in paths {

@@ -2,6 +2,8 @@
 
 pub mod download;
 mod getcomics;
+pub mod mangadex;
+pub mod weebcentral;
 pub use getcomics::find_issue;
 
 use std::sync::OnceLock;
@@ -19,6 +21,8 @@ pub struct Listing {
 pub struct ListPage {
     pub items: Vec<Listing>,
     pub total_pages: u32,
+    /// The site doesn't report a total: `total_pages` is only "this page, plus one more if this one was full".
+    pub open_ended: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -45,7 +49,7 @@ pub struct SeriesInfo {
     pub publisher: String,
     pub writers: Vec<String>,
     pub year: String,
-    /// Newest first, as sites list them.
+    /// In the order the site lists them.
     pub issues: Vec<Issue>,
 }
 
@@ -75,7 +79,19 @@ pub trait Source: Send + Sync {
 }
 
 pub fn all() -> Vec<&'static dyn Source> {
-    vec![&getcomics::GetComics]
+    vec![&getcomics::GetComics, &weebcentral::WeebCentral]
+}
+
+pub(crate) use getcomics::norm_series;
+
+/// Year in a post title: "Batman #2 (2026)" -> 2026.
+pub fn title_year(title: &str) -> Option<i64> {
+    title.match_indices('(').filter_map(|(i, _)| title.get(i + 1..i + 5)?.parse().ok()).rfind(|y| (1900..2200).contains(y))
+}
+
+/// Series name from a post title: "Batman #2 (2026)" -> "Batman".
+pub fn series_name(title: &str) -> String {
+    getcomics::split_title(title).0
 }
 
 pub fn by_id(id: &str) -> Option<&'static dyn Source> {

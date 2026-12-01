@@ -1,7 +1,9 @@
 //! Reader view: single/dual pages, RTL, zoom & pan, keyboard/mouse/touch, page-turn animations.
 
-pub mod curl;
-mod rip;
+mod ambient;
+mod curl;
+mod sound;
+pub use ambient::Ambience;
 
 use crate::formats::Book;
 use egui::{Color32, ColorImage, Key, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2, pos2, vec2};
@@ -29,11 +31,17 @@ pub struct ReaderSettings {
     pub mode: Mode,
     pub rtl: bool,
     pub anim: Anim,
+    /// Shadow down the spine between facing pages.
+    pub shadow: bool,
+    /// Light falling on the pages (sun and clouds, shade under a tree).
+    pub ambience: Ambience,
+    /// Ambient sound for the light's scene.
+    pub sound: bool,
 }
 
 impl ReaderSettings {
     pub fn encode(&self) -> String {
-        format!("{:?},{},{:?}", self.mode, self.rtl, self.anim)
+        format!("{:?},{},{:?},{},{:?},{}", self.mode, self.rtl, self.anim, self.shadow, self.ambience, self.sound)
     }
     pub fn decode(s: &str) -> ReaderSettings {
         let mut it = s.split(',');
@@ -48,7 +56,15 @@ impl ReaderSettings {
             Some("None") => Anim::None,
             _ => Anim::Curl,
         };
-        ReaderSettings { mode, rtl, anim }
+        let shadow = it.next() != Some("false");
+        let ambience = match it.next() {
+            Some("Beach") => Ambience::Beach,
+            Some("Meadow") => Ambience::Meadow,
+            Some("Woods") => Ambience::Woods,
+            _ => Ambience::Off,
+        };
+        let sound = it.next() == Some("true");
+        ReaderSettings { mode, rtl, anim, shadow, ambience, sound }
     }
 }
 
@@ -110,24 +126,16 @@ struct TurnAnim {
     lift: bool,
 }
 
-/// A page turn in progress. For a backward turn the leaf is the previous spread's outer page
-/// falling back into place, so the same geometry runs in reverse.
+/// A page turn in progress, in screen terms like a printed book: the right page folds over to the
+/// left (`fold_left`), or the left spread's page falls back onto the right. Folding left is the next
+/// page left-to-right and the previous page right-to-left.
 struct Turn {
-    forward: bool,
+    fold_left: bool,
     corner: Vec2,
     pointer: Vec2,
     anim: Option<TurnAnim>,
 }
 
-/// A page being ripped out (vertical drag). `anim` = (start, from, to, complete).
-struct Rip {
-    offset: Vec2,
-    anim: Option<(f64, Vec2, Vec2, bool)>,
-    /// Slot (0 or 1, in reading order) of the page being torn when two pages are showing.
-    slot: usize,
-}
-
-const RIP_SECS: f32 = 0.35;
 
 struct Slide {
     t0: f64,
@@ -141,6 +149,9 @@ pub struct Reader {
     pages: usize,
     page: usize,
     pub settings: ReaderSettings,
+    /// Ambient sound while the reader is on screen; `sound_failed` stops retrying without a device.
+    sound: Option<sound::Player>,
+    sound_failed: bool,
     loader: Loader,
     textures: HashMap<usize, TextureHandle>,
     /// Height each texture was requested at, so pages re-decode sharper when the window grows.
@@ -152,15 +163,14 @@ pub struct Reader {
     pan: Vec2,
     turn: Option<Turn>,
     slide: Option<Slide>,
-    rip: Option<Rip>,
     /// Bars pinned open (centre tap). Otherwise they show only while revealed.
     toolbar: bool,
-    /// Bars stay visible until this time (hover near an edge, edge swipe, opening the comic).
+    /// Bars stay visible until this time (hover near an edge, opening the comic).
     bars_until: f64,
     /// Measured heights of the top and bottom bars, for the hover zones.
     bar_h: (f32, f32),
-    /// A drag that started at the top/bottom edge reveals the bars instead of turning or panning.
-    edge_drag: bool,
+    /// Horizontal distance of the current drag (egui forgets it on the release frame).
+    drag_dx: f32,
     wheel_acc: f32,
     events: Vec<ReaderEvent>,
 }
@@ -168,6 +178,19 @@ pub struct Reader {
 const TURN_SECS: f32 = 0.45;
 const SLIDE_SECS: f32 = 0.25;
 const DEFAULT_ASPECT: f32 = 0.66;
+
+/// Gutter shadow widths (left, right of the spine) at `page` of `pages`: the side holding more of
+/// the book gets the wider shadow. Read pages lie on the left, or on the right reading right-to-left.
+fn gutter_widths(page: usize, pages: usize, rtl: bool) -> (f32, f32) {
+    let read = page as f32 / pages.saturating_sub(1).max(1) as f32;
+    let (read_w, unread_w) = (4.0 + 18.0 * read, 4.0 + 18.0 * (1.0 - read));
+    if rtl { (unread_w, read_w) } else { (read_w, unread_w) }
+}
+
+/// Pages close enough in shape for the curl to turn one onto the other.
+fn similar_aspect(a: f32, b: f32) -> bool {
+    (a / b - 1.0).abs() < 0.15
+}
 
 impl Reader {
     pub fn open(ctx: &egui::Context, comic_id: i64, title: String, path: PathBuf, start_page: usize, settings: ReaderSettings) -> Result<Reader, String> {
@@ -178,6 +201,8 @@ impl Reader {
             pages,
             page: 0,
             settings,
+            sound: None,
+            sound_failed: false,
             loader,
             textures: HashMap::new(),
             decoded_at: HashMap::new(),
@@ -191,8 +216,7 @@ impl Reader {
             toolbar: false,
             bars_until: -1.0,
             bar_h: (48.0, 56.0),
-            edge_drag: false,
-            rip: None,
+            drag_dx: 0.0,
             wheel_acc: 0.0,
             events: Vec::new(),
         };
@@ -316,23 +340,63 @@ impl Reader {
         }
     }
 
+    // ---- sound ---------------------------------------------------------------------------
+
+    fn update_sound(&mut self) {
+        let scene = self.settings.ambience;
+        if !self.settings.sound || scene == Ambience::Off {
+            self.sound = None;
+            self.sound_failed = false;
+        } else if let Some(p) = &self.sound {
+            p.set_scene(scene);
+        } else if !self.sound_failed {
+            match sound::Player::start(scene) {
+                Ok(p) => self.sound = Some(p),
+                Err(e) => {
+                    eprintln!("ambient sound: {e}");
+                    self.sound_failed = true;
+                }
+            }
+        }
+    }
+
+    /// Stop the ambient sound while the reader is off screen; it resumes on the next frame shown.
+    pub fn pause_sound(&mut self) {
+        self.sound = None;
+    }
+
     // ---- turning -------------------------------------------------------------------------
 
     /// Whether the curl can run between the current spread and its neighbour (both full spreads,
     /// or single mode). Otherwise turns fall back to the slide.
-    fn curl_ok(&self, forward: bool) -> bool {
+    fn curl_ok(&self, fold_left: bool) -> bool {
         if self.settings.anim != Anim::Curl || self.zoom > 1.01 {
             return false;
         }
-        let other = if forward { self.next_start() } else { self.prev_start() };
-        let Some(other) = other else { return false };
-        self.settings.mode == Mode::Single || (self.spread_at(self.page).1 == 2 && self.spread_at(other).1 == 2)
+        let Some(other) = self.spread_toward(fold_left) else { return false };
+        let ((s, n), (o, m)) = (self.spread_at(self.page), self.spread_at(other));
+        // The leaf and the page under it are drawn in the current page's rect: a differently shaped
+        // page (a two-page spread among single pages) would be squashed, then jump when the turn ends.
+        let same_shape = (s..s + n).zip(o..o + m).all(|(a, b)| similar_aspect(self.aspect(a), self.aspect(b)));
+        same_shape && (self.settings.mode == Mode::Single || (n == 2 && m == 2))
     }
 
-    /// Rect of the turning leaf and whether its spine is on its right edge.
-    fn leaf_rect(&self, avail: Rect) -> (Rect, bool) {
-        let rects = self.layout(avail, self.page);
-        (rects.last().map(|r| r.1).unwrap_or(avail), self.settings.rtl)
+    /// Start of the spread a turn reveals: folding left goes forward left-to-right, back right-to-left.
+    fn spread_toward(&self, fold_left: bool) -> Option<usize> {
+        if fold_left != self.settings.rtl { self.next_start() } else { self.prev_start() }
+    }
+
+    /// Rect of the turning leaf: the page on the right of the screen.
+    fn leaf_rect(&self, avail: Rect) -> Rect {
+        self.screen_order(self.layout(avail, self.page)).last().map_or(avail, |r| r.1)
+    }
+
+    /// A spread's pages left to right on screen (`layout` gives them in reading order).
+    fn screen_order(&self, mut pages: Vec<(usize, Rect)>) -> Vec<(usize, Rect)> {
+        if self.settings.rtl {
+            pages.reverse();
+        }
+        pages
     }
 
     pub fn turn(&mut self, forward: bool, now: f64, avail: Rect) {
@@ -340,15 +404,16 @@ impl Reader {
             return;
         }
         let Some(target) = (if forward { self.next_start() } else { self.prev_start() }) else { return };
-        if self.curl_ok(forward) {
-            let (leaf, _) = self.leaf_rect(avail);
+        let fold_left = forward != self.settings.rtl;
+        if self.curl_ok(fold_left) {
+            let leaf = self.leaf_rect(avail);
             let (w, h) = (leaf.width(), leaf.height());
             // Tap/key turns grab the middle of the edge, so the fold runs top-to-bottom like a real
             // page; a slight lift keeps it from looking mechanical.
             let corner = vec2(w, h * 0.5);
-            let (from, to) = if forward { (corner, vec2(-w, corner.y)) } else { (vec2(-w, corner.y), corner) };
+            let (from, to) = if fold_left { (corner, vec2(-w, corner.y)) } else { (vec2(-w, corner.y), corner) };
             self.turn = Some(Turn {
-                forward,
+                fold_left,
                 corner,
                 pointer: from,
                 anim: Some(TurnAnim { t0: now, dur: TURN_SECS, from, to, complete: true, lift: true }),
@@ -362,8 +427,8 @@ impl Reader {
 
     fn release_turn(&mut self, now: f64, w: f32) {
         let Some(turn) = &mut self.turn else { return };
-        let complete = if turn.forward { turn.pointer.x < w * 0.6 } else { turn.pointer.x > -w * 0.6 };
-        let to = if turn.forward == complete { vec2(-w, turn.corner.y) } else { turn.corner };
+        let complete = if turn.fold_left { turn.pointer.x < w * 0.6 } else { turn.pointer.x > -w * 0.6 };
+        let to = if turn.fold_left == complete { vec2(-w, turn.corner.y) } else { turn.corner };
         let frac = (turn.pointer - to).length() / (2.0 * w);
         turn.anim = Some(TurnAnim { t0: now, dur: (TURN_SECS * frac).max(0.12), from: turn.pointer, to, complete, lift: false });
     }
@@ -379,26 +444,13 @@ impl Reader {
                 turn.pointer.y -= (e * std::f32::consts::PI).sin() * a.from.y.max(a.to.y) * 0.08;
             }
             if t >= 1.0 {
-                let (forward, complete) = (turn.forward, a.complete);
+                let (fold_left, complete) = (turn.fold_left, a.complete);
                 self.turn = None;
                 if complete {
-                    let target = if forward { self.next_start() } else { self.prev_start() };
+                    let target = self.spread_toward(fold_left);
                     if let Some(p) = target {
                         self.set_page(p);
                     }
-                }
-            }
-            ctx.request_repaint();
-        }
-        if let Some(rip) = &mut self.rip
-            && let Some((t0, from, to, complete)) = rip.anim
-        {
-            let t = ((now - t0) as f32 / RIP_SECS).min(1.0);
-            rip.offset = from + (to - from) * curl::ease(t);
-            if t >= 1.0 {
-                self.rip = None;
-                if complete && let Some(p) = self.next_start() {
-                    self.set_page(p);
                 }
             }
             ctx.request_repaint();
@@ -461,6 +513,7 @@ impl Reader {
             self.decode_h = wanted;
         }
         self.pump(&ctx);
+        self.update_sound();
         self.step_animations(now, &ctx);
 
         let avail = ui.max_rect();
@@ -472,42 +525,7 @@ impl Reader {
 
         // ---- draw
         let (_, n) = self.spread_at(self.page);
-        if let Some(rip) = &self.rip {
-            let pages = self.layout(avail, self.page);
-            let next = self.layout(avail, self.next_start().unwrap_or(self.page));
-            let spread = pages.iter().fold(Rect::NOTHING, |a, r| a.union(r.1));
-            let angle = rip::angle_for(rip.offset, avail.height());
-            if pages.len() == 2 {
-                // Dual: only the grabbed page tears off, along the binding; the matching page of
-                // the next spread shows through its slot and the other page stays put.
-                let slot = rip.slot.min(1);
-                let (i, r) = pages[slot];
-                if let Some(&(n, _)) = next.get(slot) {
-                    self.paint_page(&painter, n, r);
-                }
-                let (o, other) = pages[1 - slot];
-                self.paint_page(&painter, o, other);
-                if let Some(t) = self.textures.get(&i) {
-                    let left_side = r.center().x < spread.center().x;
-                    let side = if left_side { -1.0 } else { 1.0 };
-                    let edge = if left_side { rip::Edge::Right } else { rip::Edge::Left };
-                    let pull = (rip.offset.y.abs() / avail.height()).min(1.0);
-                    let offset = rip.offset + vec2(side * rip.offset.y.abs() * 0.3, 0.0);
-                    rip::paint(&painter, t.id(), r, edge, offset, angle + side * pull * 0.25, r.center());
-                }
-            } else {
-                // Single: next page underneath; tear near the edge the page is pulled away from.
-                for (n, r) in &next {
-                    self.paint_page(&painter, *n, *r);
-                }
-                let edge = if rip.offset.y >= 0.0 { rip::Edge::Top } else { rip::Edge::Bottom };
-                for (i, r) in &pages {
-                    if let Some(t) = self.textures.get(i) {
-                        rip::paint(&painter, t.id(), *r, edge, rip.offset, angle, spread.center());
-                    }
-                }
-            }
-        } else if let Some(turn) = &self.turn {
+        if let Some(turn) = &self.turn {
             self.draw_turn(&painter, avail, turn);
         } else if let Some(s) = &self.slide {
             let t = curl::ease((now - s.t0) as f32 / SLIDE_SECS);
@@ -523,11 +541,13 @@ impl Reader {
             for (i, r) in self.layout(avail, self.page) {
                 self.paint_page(&painter, i, r);
             }
-            if n == 2 {
-                // Gutter shading between facing pages.
+            if n == 2 && self.settings.shadow {
+                // Gutter shading between facing pages. The side holding more pages curves deeper into
+                // the spine, so its shadow is wider: unread side at the start, read side near the end.
                 let rects = self.layout(avail, self.page);
                 let spine = if self.settings.rtl { rects[0].1.left() } else { rects[0].1.right() };
-                let g = Rect::from_min_max(pos2(spine - 10.0, rects[0].1.top()), pos2(spine + 10.0, rects[0].1.bottom()));
+                let (left_w, right_w) = gutter_widths(self.page, self.pages, self.settings.rtl);
+                let g = Rect::from_min_max(pos2(spine - left_w, rects[0].1.top()), pos2(spine + right_w, rects[0].1.bottom()));
                 let mut m = egui::Mesh::default();
                 let dark = Color32::from_black_alpha(70);
                 let clear = Color32::TRANSPARENT;
@@ -544,7 +564,28 @@ impl Reader {
             }
         }
 
-        // Bars hide while reading; hovering near the top/bottom edge or swiping in from it shows them.
+        if self.settings.ambience != Ambience::Off {
+            let pages = self.layout(avail, self.page).iter().fold(Rect::NOTHING, |a, r| a.union(r.1));
+            ambient::paint(&painter, pages, self.settings.ambience, now);
+            ctx.request_repaint_after(std::time::Duration::from_millis(33)); // ~30 fps is plenty for drifting light
+        }
+
+        // Menu button in the top-right margin toggles the bars (easy to hit by touch); it sits below the top bar while that shows.
+        let shown = self.toolbar || now < self.bars_until;
+        let y = avail.top() + 8.0 + if shown { self.bar_h.0 } else { 0.0 };
+        egui::Area::new(ui.scope_id().with("reader_menu"))
+            .fixed_pos(pos2(avail.right() - 72.0, y))
+            .order(egui::Order::Foreground)
+            .show(&ctx, |ui| {
+                let btn = egui::Button::new(egui::RichText::new("Menu").size(16.0).color(Color32::WHITE))
+                    .fill(Color32::from_black_alpha(140))
+                    .min_size(vec2(60.0, 36.0));
+                if ui.add(btn).clicked() {
+                    self.toolbar = !shown;
+                    self.bars_until = 0.0;
+                }
+            });
+        // Bars hide while reading; hovering near the top/bottom edge shows them.
         if self.bars_until < 0.0 {
             self.bars_until = now + 2.5; // show briefly when a comic opens
         }
@@ -564,17 +605,18 @@ impl Reader {
     }
 
     fn draw_turn(&self, painter: &egui::Painter, avail: Rect, turn: &Turn) {
-        let (leaf, mirror) = self.leaf_rect(avail);
-        let cur = self.layout(avail, self.page);
-        let (base_pages, leaf_front, leaf_back): (Vec<(usize, Rect)>, usize, Option<usize>) = if turn.forward {
-            let next = self.layout(avail, self.next_start().unwrap_or(self.page));
+        let leaf = self.leaf_rect(avail);
+        // Screen order: [0] is the left page, [1] the right (the leaf), whatever the reading direction.
+        let cur = self.screen_order(self.layout(avail, self.page));
+        let (base_pages, leaf_front, leaf_back): (Vec<(usize, Rect)>, usize, Option<usize>) = if turn.fold_left {
+            let next = self.screen_order(self.layout(avail, self.spread_toward(true).unwrap_or(self.page)));
             match self.settings.mode {
                 Mode::Single => (vec![(next[0].0, leaf)], cur[0].0, None),
                 _ => (vec![(cur[0].0, cur[0].1), (next[1].0, leaf)], cur[1].0, Some(next[0].0)),
             }
         } else {
-            let prev_start = self.prev_start().unwrap_or(self.page);
-            let prev = self.layout(avail, prev_start);
+            let prev_start = self.spread_toward(false).unwrap_or(self.page);
+            let prev = self.screen_order(self.layout(avail, prev_start));
             match self.settings.mode {
                 Mode::Single => (vec![(cur[0].0, leaf)], prev[0].0, None),
                 _ => (vec![(prev[0].0, cur[0].1), (cur[1].0, leaf)], prev[1].0, Some(cur[0].0)),
@@ -586,7 +628,7 @@ impl Reader {
         let (Some(front), back) = (self.textures.get(&leaf_front), leaf_back.and_then(|b| self.textures.get(&b))) else {
             return;
         };
-        let leaf_spec = curl::Leaf { rect: leaf, mirror, front: front.id(), back: back.map(|t| t.id()) };
+        let leaf_spec = curl::Leaf { rect: leaf, front: front.id(), back: back.map(|t| t.id()) };
         curl::paint(painter, &leaf_spec, turn.corner, turn.pointer);
     }
 
@@ -641,8 +683,7 @@ impl Reader {
         }
         let zoomed = self.zoom > 1.01;
         let busy = self.turn.as_ref().is_some_and(|t| t.anim.is_some())
-            || self.slide.is_some()
-            || self.rip.as_ref().is_some_and(|r| r.anim.is_some());
+            || self.slide.is_some();
 
         // Wheel: pan when zoomed, otherwise turn pages.
         if resp.hovered() && (zoom_delta - 1.0).abs() <= 1e-3 {
@@ -658,6 +699,7 @@ impl Reader {
             }
         }
 
+        let press = ctx.input(|i| i.pointer.press_origin());
         // Taps: outer thirds turn, centre toggles toolbar, double-tap in centre zooms.
         if resp.double_clicked()
             && let Some(pos) = resp.interact_pointer_pos()
@@ -682,21 +724,6 @@ impl Reader {
             }
         }
 
-        // Swipe in from the top or bottom edge: show the bars, nothing else.
-        if resp.drag_started()
-            && let Some(pos) = resp.interact_pointer_pos()
-            && (pos.y < avail.top() + 40.0 || pos.y > avail.bottom() - 40.0)
-        {
-            self.edge_drag = true;
-            self.bars_until = now + 4.0;
-        }
-        if self.edge_drag {
-            if resp.drag_stopped() || !resp.dragged() {
-                self.edge_drag = false;
-            }
-            return;
-        }
-
         // Drags: pan when zoomed; otherwise curl the page (or swipe for slide/none).
         if zoomed {
             if resp.dragged() {
@@ -708,62 +735,36 @@ impl Reader {
         if busy {
             return;
         }
-        // Mostly-vertical drag: rip the page out (just skips to the next page; the file is untouched).
-        if resp.drag_started() && self.next_start().is_some() {
-            let d = resp.drag_delta();
-            if d.y.abs() > d.x.abs() * 1.5 {
-                // Tear the page under the finger (in dual mode the other page stays put).
-                let at = resp.interact_pointer_pos().map(|p| p.x).unwrap_or(avail.center().x);
-                let pages = self.layout(avail, self.page);
-                let slot = pages
-                    .iter()
-                    .enumerate()
-                    .min_by(|a, b| (a.1.1.center().x - at).abs().total_cmp(&(b.1.1.center().x - at).abs()))
-                    .map_or(0, |(i, _)| i);
-                self.rip = Some(Rip { offset: d, anim: None, slot });
-                return;
-            }
+        if let Some(d) = resp.total_drag_delta() {
+            self.drag_dx = d.x;
         }
-        if let Some(rip) = &mut self.rip
-            && rip.anim.is_none()
-        {
-            rip.offset += resp.drag_delta();
-            if resp.drag_stopped() || !resp.dragged() {
-                let complete = rip.offset.y.abs() > avail.height() * 0.22;
-                let to = if complete {
-                    vec2(rip.offset.x * 1.6, rip.offset.y.signum() * avail.height() * 1.3)
-                } else {
-                    Vec2::ZERO
-                };
-                rip.anim = Some((now, rip.offset, to, complete));
-            }
-            ctx.request_repaint();
-            return;
-        }
-        let (leaf, mirror) = self.leaf_rect(avail);
+        let leaf = self.leaf_rect(avail);
         if resp.drag_started()
-            && let Some(pos) = resp.interact_pointer_pos()
+            && let Some(pos) = press
         {
-            let local = curl::local_of(leaf, mirror, pos);
-            let forward = local.x > 0.0;
-            if self.curl_ok(forward) {
+            let local = curl::local_of(leaf, pos);
+            // Like a printed book: drag left folds the right page over, drag right brings the left one back
+            // (next/previous left-to-right, the other way round right-to-left). The whole drag so far decides.
+            let fold_left = resp.total_drag_delta().map_or(local.x > 0.0, |d| d.x < 0.0);
+            // The curl follows the finger when the grabbed page is the one that folds; other drags turn on release.
+            if fold_left == (local.x > 0.0) && self.curl_ok(fold_left) {
                 // Near a corner: curl that corner. Elsewhere on the edge: turn the whole edge.
                 let h = leaf.height();
                 let y = local.y.clamp(0.0, h);
                 let corner_y = if y < h * 0.2 { 0.0 } else if y > h * 0.8 { h } else { y };
                 let corner = vec2(leaf.width(), corner_y);
-                self.turn = Some(Turn { forward, corner, pointer: if forward { corner } else { vec2(-leaf.width(), corner.y) }, anim: None });
+                self.turn = Some(Turn { fold_left, corner, pointer: if fold_left { corner } else { vec2(-leaf.width(), corner.y) }, anim: None });
             }
         }
         if let Some(turn) = &mut self.turn
             && turn.anim.is_none()
         {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let local = curl::local_of(leaf, mirror, pos);
+                let local = curl::local_of(leaf, pos);
                 let corner_grab = turn.corner.y == 0.0 || turn.corner.y == leaf.height();
                 // Edge grabs follow the finger vertically only a little, keeping the fold upright.
-                let y = if corner_grab && turn.forward { local.y } else { turn.corner.y + (local.y - turn.corner.y) * 0.3 };
-                let x = if turn.forward { local.x } else { local.x.min(leaf.width()) };
+                let y = if corner_grab && turn.fold_left { local.y } else { turn.corner.y + (local.y - turn.corner.y) * 0.3 };
+                let x = if turn.fold_left { local.x } else { local.x.min(leaf.width()) };
                 turn.pointer = vec2(x, y);
             }
             if resp.drag_stopped() {
@@ -771,17 +772,16 @@ impl Reader {
             }
             ctx.request_repaint();
         } else if resp.drag_stopped() {
-            let dx = resp.total_drag_delta().map(|d| d.x).unwrap_or(0.0);
-            if dx.abs() > 60.0 {
-                let forward = (dx < 0.0) != rtl;
-                self.turn(forward, now, avail);
+            let dx = std::mem::take(&mut self.drag_dx);
+            if dx.abs() > 40.0 {
+                self.turn((dx < 0.0) != rtl, now, avail);
             }
         }
     }
 
     fn toolbar_ui(&mut self, ctx: &egui::Context, avail: Rect) {
         let mut changed = false;
-        let before = (self.settings.mode, self.settings.rtl, self.settings.anim);
+        let before = self.settings.encode();
         let top = egui::Area::new(egui::Id::unique("reader_top"))
             .fixed_pos(avail.left_top())
             .order(egui::Order::Foreground)
@@ -815,6 +815,18 @@ impl Reader {
                                 ui.selectable_value(&mut self.settings.anim, Anim::Slide, "Slide");
                                 ui.selectable_value(&mut self.settings.anim, Anim::None, "None");
                             });
+                        ui.toggle_value(&mut self.settings.shadow, "Spine shadow");
+                        egui::ComboBox::from_id_salt("ambience")
+                            .selected_text(format!("Light: {:?}", self.settings.ambience))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.settings.ambience, Ambience::Off, "Off");
+                                ui.selectable_value(&mut self.settings.ambience, Ambience::Beach, "Beach (sun, passing clouds)");
+                                ui.selectable_value(&mut self.settings.ambience, Ambience::Meadow, "Meadow (shade, leaves in the wind)");
+                                ui.selectable_value(&mut self.settings.ambience, Ambience::Woods, "Woods (golden light, sun shafts)");
+                            });
+                        if self.settings.ambience != Ambience::Off {
+                            ui.toggle_value(&mut self.settings.sound, "Sound");
+                        }
                         let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                         if ui.button(if fs { "Exit full screen" } else { "Full screen" }).clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
@@ -841,7 +853,7 @@ impl Reader {
                 });
             });
         self.bar_h = (top.response.rect.height(), bottom.response.rect.height());
-        if before != (self.settings.mode, self.settings.rtl, self.settings.anim) {
+        if before != self.settings.encode() {
             changed = true;
         }
         if changed {
@@ -858,9 +870,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gutter_shadow_leans_to_the_thicker_side() {
+        let (l, r) = gutter_widths(0, 100, false);
+        assert!(r > l, "start: unread pages on the right");
+        assert_eq!(gutter_widths(0, 100, true), (r, l), "right-to-left mirrors");
+        let (l, r) = gutter_widths(98, 100, false);
+        assert!(l > r, "end: read pages on the left");
+    }
+
+    #[test]
     fn settings_round_trip() {
-        let s = ReaderSettings { mode: Mode::DualCover, rtl: true, anim: Anim::Slide };
+        let s = ReaderSettings { mode: Mode::DualCover, rtl: true, anim: Anim::Slide, shadow: false, ambience: Ambience::Woods, sound: true };
         let d = ReaderSettings::decode(&s.encode());
-        assert_eq!((d.mode, d.rtl, d.anim), (s.mode, s.rtl, s.anim));
+        assert_eq!((d.mode, d.rtl, d.anim, d.shadow, d.ambience, d.sound), (s.mode, s.rtl, s.anim, s.shadow, s.ambience, s.sound));
+        assert!(ReaderSettings::decode("Dual,true,Curl").shadow, "older saved settings keep the shadow");
+    }
+
+    #[test]
+    fn spreads_dont_curl_onto_single_pages() {
+        let (page, spread) = (1124.0 / 1600.0, 2133.0 / 1519.0);
+        assert!(similar_aspect(page, 1100.0 / 1600.0), "small differences between scans still curl");
+        assert!(!similar_aspect(page, spread));
+        assert!(!similar_aspect(spread, page));
     }
 }

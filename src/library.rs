@@ -16,6 +16,24 @@ pub enum Filter {
     Downloaded,
 }
 
+/// Comics, manga (right-to-left), or both.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Kind {
+    #[default]
+    All,
+    Comics,
+    Manga,
+}
+
+/// Series fields being edited, plus credits to apply to the series' comics.
+pub struct SeriesEdit {
+    id: i64,
+    meta: crate::db::SeriesMeta,
+    writer: String,
+    artist: String,
+    only_empty: bool,
+}
+
 /// How the library is browsed: every comic, or grouped by a metadata field.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum GroupBy {
@@ -135,6 +153,7 @@ fn next_up(comics: &[Comic]) -> Vec<usize> {
 pub struct LibraryState {
     search: String,
     filter: Filter,
+    kind: Kind,
     sort: ComicSort,
     desc: bool,
     group_sort: GroupSort,
@@ -144,6 +163,7 @@ pub struct LibraryState {
     group: Option<String>,
     selected: Option<i64>,
     edit: Option<Comic>,
+    series_edit: Option<SeriesEdit>,
     write_to_file: bool,
     confirm_remove: Option<i64>,
 }
@@ -153,6 +173,8 @@ enum Action {
     Select(i64),
     SetRead(i64, bool),
     Edit(i64),
+    /// Edit a library series (its id).
+    EditSeries(i64),
     ShowInFolder(i64),
     Remove(i64),
     AddToList(ListPick, i64),
@@ -170,8 +192,13 @@ const COVER_H: f32 = 220.0;
 /// Covers decoded per frame, so scrolling a big library stays smooth.
 const COVER_LOADS_PER_FRAME: usize = 6;
 
-fn matches(c: &Comic, filter: Filter, q: &str) -> bool {
-    let state_ok = match filter {
+fn matches(c: &Comic, filter: Filter, kind: Kind, q: &str) -> bool {
+    let kind_ok = match kind {
+        Kind::All => true,
+        Kind::Comics => !crate::is_manga(c),
+        Kind::Manga => crate::is_manga(c),
+    };
+    let state_ok = kind_ok && match filter {
         Filter::All => true,
         Filter::Unread => !c.read && c.last_page == 0,
         Filter::Reading => !c.read && c.last_page > 0,
@@ -202,6 +229,10 @@ impl App {
                     (Filter::Downloaded, "Downloaded"),
                 ] {
                     ui.selectable_value(&mut self.lib.filter, f, label);
+                }
+                ui.separator();
+                for (k, label) in [(Kind::All, "Comics & manga"), (Kind::Comics, "Comics"), (Kind::Manga, "Manga")] {
+                    ui.selectable_value(&mut self.lib.kind, k, label);
                 }
                 ui.separator();
                 let before = self.lib.group_by;
@@ -300,6 +331,11 @@ impl App {
                         ui.label(if sel.read { "Read".to_string() } else { format!("Page {} / {}", sel.last_page + 1, sel.page_count) });
                         ui.end_row();
                     });
+                    if let Some(local) = sel.series_id
+                        && ui.button("Edit series…").on_hover_text("Publisher, year, genres, description, and writer/artist for every comic in the series").clicked()
+                    {
+                        actions.push(Action::EditSeries(local));
+                    }
                     if let Some(issue) = sel.metron_issue_id {
                         ui.separator();
                         ui.strong("Creators");
@@ -317,7 +353,7 @@ impl App {
 
         egui::CentralPanel::default().show(ui, |ui| {
             let q = self.lib.search.to_lowercase();
-            let mut shown: Vec<usize> = (0..self.comics.len()).filter(|&i| matches(&self.comics[i], self.lib.filter, &q)).collect();
+            let mut shown: Vec<usize> = (0..self.comics.len()).filter(|&i| matches(&self.comics[i], self.lib.filter, self.lib.kind, &q)).collect();
             if self.comics.is_empty() {
                 ui.centered_and_justified(|ui| {
                     ui.label("Your library is empty.\nImport CBZ / CBR / PDF / EPUB files, or download issues from Browse.");
@@ -363,6 +399,11 @@ impl App {
                                 && let Some(c) = shown.first().map(|&i| &self.comics[i])
                             {
                                 ui.separator();
+                                if let Some(local) = c.series_id
+                                    && ui.button("Edit series…").on_hover_text("Publisher, year, genres, description, and writer/artist for its comics").clicked()
+                                {
+                                    actions.push(Action::EditSeries(local));
+                                }
                                 match (c.series_metron_id, c.series_id) {
                                     (Some(m), _) => {
                                         if ui.button("Series info").clicked() {
@@ -388,7 +429,7 @@ impl App {
             }
 
             sort_comics(&self.comics, &mut shown, self.lib.sort, self.lib.desc);
-            let home = self.lib.filter == Filter::All && q.is_empty() && self.lib.group_by == GroupBy::Comics;
+            let home = self.lib.filter == Filter::All && self.lib.kind == Kind::All && q.is_empty() && self.lib.group_by == GroupBy::Comics;
             let (next, new) = if home {
                 let next: Vec<Comic> = next_up(&self.comics).into_iter().take(12).map(|i| self.comics[i].clone()).collect();
                 let week_ago = crate::db::now() - 7 * 24 * 3600;
@@ -436,6 +477,7 @@ impl App {
         });
 
         self.metadata_editor(&ctx);
+        self.series_editor(&ctx);
         self.remove_dialog(&ctx);
 
         for a in actions {
@@ -462,6 +504,7 @@ impl App {
                     }
                 }
                 Action::Remove(id) => self.lib.confirm_remove = Some(id),
+                Action::EditSeries(id) => self.start_series_edit(id),
                 Action::AddToList(pick, id) => self.add_to_list(pick, "comic", id),
                 Action::SeriesInfo(id) => self.open_metron_series(&ctx, id),
                 Action::Link(local, name) => self.start_link(&ctx, local, &name),
@@ -652,6 +695,61 @@ impl App {
             self.lib.edit = None;
         } else if !open {
             self.lib.edit = None;
+        }
+    }
+
+    /// Open the series editor, prefilled with the series fields and its comics' most common writer/artist.
+    fn start_series_edit(&mut self, id: i64) {
+        let Some(meta) = self.db.series_meta(id) else { return };
+        let members: Vec<&Comic> = self.comics.iter().filter(|c| c.series_id == Some(id)).collect();
+        let common = |f: fn(&Comic) -> &str| {
+            let mut counts: std::collections::HashMap<&str, usize> = Default::default();
+            for c in &members {
+                if !f(c).is_empty() {
+                    *counts.entry(f(c)).or_default() += 1;
+                }
+            }
+            counts.into_iter().max_by_key(|e| e.1).map(|e| e.0.to_string()).unwrap_or_default()
+        };
+        let (writer, artist) = (common(|c| &c.writer), common(|c| &c.penciller));
+        self.lib.series_edit = Some(SeriesEdit { id, meta, writer, artist, only_empty: true });
+    }
+
+    fn series_editor(&mut self, ctx: &egui::Context) {
+        let Some(edit) = &mut self.lib.series_edit else { return };
+        let mut open = true;
+        let mut save = false;
+        egui::Window::new("Edit series").open(&mut open).collapsible(false).resizable(true).default_width(460.0).show(ctx, |ui| {
+            egui::Grid::new("series_edit").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                for (k, v) in [
+                    ("Series", &mut edit.meta.title),
+                    ("Publisher", &mut edit.meta.publisher),
+                    ("Year", &mut edit.meta.year),
+                    ("Genres", &mut edit.meta.genres),
+                    ("Writer", &mut edit.writer),
+                    ("Artist", &mut edit.artist),
+                ] {
+                    ui.label(k);
+                    ui.add(egui::TextEdit::singleline(v).desired_width(320.0));
+                    ui.end_row();
+                }
+                ui.label("Description");
+                ui.add(egui::TextEdit::multiline(&mut edit.meta.description).desired_width(320.0).desired_rows(4));
+                ui.end_row();
+            });
+            ui.checkbox(&mut edit.only_empty, "Writer/artist: only fill comics that don't have one yet");
+            save = ui.button("Save").clicked();
+        });
+        if save {
+            let SeriesEdit { id, meta, writer, artist, only_empty } = self.lib.series_edit.take().unwrap();
+            let result = self.db.update_series(id, &meta).and_then(|_| self.db.fill_series_creators(id, &writer, &artist, only_empty));
+            self.status = match result {
+                Ok(()) => "Series saved.".into(),
+                Err(e) => format!("Save failed: {e}"),
+            };
+            self.comics_dirty = true;
+        } else if !open {
+            self.lib.series_edit = None;
         }
     }
 

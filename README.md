@@ -11,9 +11,9 @@ A desktop comic book reader and library manager for Windows and Linux, written i
 - 3D page curl that follows your mouse or finger, plus slide or no animation
 - Pinch, Ctrl+scroll or double-tap to zoom; drag to pan; "Fit page" and "Fit width"
 - Pages are decoded at the window's real size, so they stay sharp in fullscreen
-- Toolbars hide while you read. Hover near the top or bottom edge, swipe in from it, or tap the center to show them.
+- Toolbars hide while you read. Tap the Menu button (top right) or the center, or hover near the top or bottom edge, to show them.
+- Reading spot: optional light over the pages (Beach: sun and passing clouds; Meadow: shade with swaying sun spots; Woods: golden light and sun shafts) with optional ambient sound synthesized live (surf, wind, rustling leaves, birds)
 - Keyboard: arrows, PgUp/PgDn, Space, Home/End, F11 for fullscreen, Esc to go back
-- Drag a page up or down to rip it out (in dual mode, only the page you grab tears off at the binding). It just skips to the next page; your file is never changed.
 
 **Library**
 - Import files or whole folders, or rescan your library folder
@@ -43,6 +43,12 @@ A desktop comic book reader and library manager for Windows and Linux, written i
 - Link a library series to Metron from its details panel so owned issues are recognized
 
 To use it, create a free account at metron.cloud and paste your API token into Settings.
+
+**Manga** (metadata from [AniList](https://anilist.co/), no account needed)
+- Switch the Pulls search to Manga to find series. Pull, want, rate and list volumes like comics; manga open right-to-left.
+- Volumes download from [weebcentral](https://weebcentral.com/) as one CBZ each. Chapters are grouped into volumes using [MangaDex](https://mangadex.org/)'s chapter list; where MangaDex has gaps, the chapters are split evenly across the missing volumes, so volume boundaries there can be off by a few chapters.
+- Chapters newer than the last volume can be downloaded one CBZ each from the series page.
+- Pulled manga are rechecked every 6 hours; a volume that becomes downloadable shows up as a new release that week.
 
 **Touch**
 - Touch mode turns on automatically and enlarges hit targets
@@ -100,7 +106,8 @@ cargo clippy --all-targets
 | `src/library.rs` | Library grid, grouping, details panel, metadata editor |
 | `src/db.rs` | SQLite schema, migrations and queries |
 | `src/meta.rs` | `ComicInfo.xml` reading and writing, and file-name parsing |
-| `src/sources/` | Online sources (`Source` trait) and the shared downloader |
+| `src/sources/` | Online sources (`Source` trait), weebcentral and MangaDex (manga), and the shared downloader |
+| `src/metron.rs`, `src/anilist.rs` | Comic (Metron) and manga (AniList) databases; manga use negative ids in the tracker tables |
 | `src/browse.rs`, `src/downloads.rs` | Browse/series views and the Downloads page |
 
 CI (`.github/workflows/build.yml`) builds and tests every push on Windows and Linux. To publish a release, bump `version` in `Cargo.toml`, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.

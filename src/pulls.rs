@@ -3,7 +3,9 @@
 
 use crate::db::{now, Comic};
 use crate::lists::{add_to_list_menu, ListPick};
+use crate::anilist;
 use crate::metron::{self, norm_number, Date, MIssue, MSeries};
+use crate::sources::{Issue, SeriesInfo};
 use crate::sortbar::{dir, filter_box, has, sort_bar};
 use crate::{App, Msg, View};
 use egui::{Color32, Rect, Sense, vec2};
@@ -151,6 +153,8 @@ pub struct PullsState {
     finding: HashSet<i64>,
     /// Library series being linked to Metron: (local series id, its name).
     pub linking: Option<(i64, String)>,
+    /// Browse series (by URL) being looked up on Metron/AniList to pull.
+    pub resolving: HashSet<String>,
     /// Note being edited: (kind, ref, text). Saved on every change.
     note: Option<(String, i64, String)>,
     /// View to return to from a series page.
@@ -172,6 +176,10 @@ pub struct PullsState {
     /// Issue shown in the series page's details panel.
     selected_issue: Option<i64>,
     loading_details: HashSet<i64>,
+    /// Series search looks up manga (AniList) instead of comics (Metron).
+    pub manga: bool,
+    /// MangaDex chapters not in a volume yet, per manga series (from the last fetch).
+    manga_loose: HashMap<i64, Vec<(String, String)>>,
 }
 
 /// Something a click asked for; applied after drawing so borrows stay simple.
@@ -191,6 +199,7 @@ enum Act {
     Link(i64, i64),
     SelectIssue(Option<i64>),
     DownloadMany(Vec<MIssue>),
+    Chapters(i64, Vec<(String, String)>),
 }
 
 const CARD: egui::Vec2 = vec2(150.0, 268.0);
@@ -199,6 +208,51 @@ const WEEK_TTL_CURRENT: i64 = 12 * 3600;
 const WEEK_TTL_PAST: i64 = 7 * 24 * 3600;
 const SERIES_TTL: i64 = 24 * 3600;
 const AUTO_EVERY: f64 = 6.0 * 3600.0;
+
+const PULLED_GOLD: Color32 = Color32::from_rgb(250, 200, 60);
+const PULL_HINT: &str = "Follow this series: new releases show up under Pulls";
+const UNPULL_HINT: &str = "Click to stop pulling this series";
+
+/// "+ Pull" / "Pulled" toggle button (series pages).
+pub(crate) fn pull_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
+    let b = if on { egui::Button::new(egui::RichText::new("Pulled").color(Color32::BLACK)).fill(PULLED_GOLD) } else { egui::Button::new("+ Pull") };
+    ui.add(b).on_hover_text(if on { UNPULL_HINT } else { PULL_HINT })
+}
+
+/// "+ Pull" / "Pulled" pill painted over the bottom of a cover, without taking layout space
+/// (a placed widget would shift the next card). Returns true when clicked.
+pub(crate) fn pull_pill(ui: &mut egui::Ui, cover: Rect, salt: impl std::hash::Hash + std::fmt::Debug, on: bool, busy: bool) -> bool {
+    let rect = Rect::from_min_size(cover.left_bottom() + vec2(6.0, -30.0), vec2(cover.width() - 12.0, 24.0));
+    let b = ui.interact(rect, ui.scope_id().with(salt), if busy { Sense::hover() } else { Sense::click() });
+    let fill = if on {
+        PULLED_GOLD
+    } else if b.hovered() && !busy {
+        ui.visuals().widgets.hovered.weak_bg_fill
+    } else {
+        ui.visuals().widgets.inactive.weak_bg_fill
+    };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, fill);
+    let (label, color) = match (busy, on) {
+        (true, _) => ("Finding…", ui.visuals().weak_text_color()),
+        (false, true) => ("Pulled", Color32::BLACK),
+        (false, false) => ("+ Pull", ui.visuals().strong_text_color()),
+    };
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(14.0), color);
+    !busy && b.on_hover_text(if on { UNPULL_HINT } else { PULL_HINT }).clicked()
+}
+
+/// The tracker series a Browse series is: same name (folded), and for comics the run that started
+/// closest before the post's year (or the newest run). Manga fall back to AniList's best match.
+fn pick_series(results: &[(MSeries, String)], name: &str, year: Option<i64>, manga: bool) -> Option<MSeries> {
+    let want = crate::sources::norm_series(name);
+    let same: Vec<&MSeries> = results.iter().map(|r| &r.0).filter(|s| crate::sources::norm_series(&s.name) == want).collect();
+    let best = match year {
+        Some(y) => same.iter().filter(|s| s.year_began <= y).max_by_key(|s| s.year_began).or(same.first()),
+        None => same.iter().max_by_key(|s| s.year_began),
+    };
+    best.map(|s| (*s).clone()).or_else(|| if manga { results.first().map(|r| r.0.clone()) } else { None })
+}
 
 /// Filled five-point star, drawn as a triangle fan (the default font has no star glyph).
 fn paint_star(painter: &egui::Painter, center: egui::Pos2, r: f32, color: Color32) {
@@ -270,22 +324,28 @@ impl App {
     }
 
     fn ensure_series(&mut self, ctx: &egui::Context, id: i64, force: bool) {
-        if self.pulls.loading_series.contains(&id) || self.metron_token.trim().is_empty() {
+        let manga = anilist::is_manga(id);
+        if self.pulls.loading_series.contains(&id) || (!manga && self.metron_token.trim().is_empty()) {
             return;
         }
         let fresh = self.db.series_info(id).is_some_and(|(_, t)| now() - t < SERIES_TTL);
-        if fresh && !force {
+        // Loose manga chapters are only kept in memory, so the first visit after start-up refetches.
+        if fresh && !force && (!manga || self.pulls.manga_loose.contains_key(&id)) {
             return;
         }
         self.pulls.loading_series.insert(id);
         self.pulls.series_err.remove(&id);
-        let token = self.token();
-        self.spawn(ctx, move || Msg::MSeries(id, metron::series_with_issues(&token, id)));
+        if manga {
+            self.spawn(ctx, move || Msg::Manga(id, anilist::fetch(id)));
+        } else {
+            let token = self.token();
+            self.spawn(ctx, move || Msg::MSeries(id, metron::series_with_issues(&token, id)));
+        }
     }
 
     /// Fetch one issue's credits/synopsis once (cached forever; they rarely change).
     fn ensure_issue_detail(&mut self, ctx: &egui::Context, id: i64) {
-        if self.metron_token.trim().is_empty() || self.pulls.loading_details.contains(&id) || self.db.issue_detail(id).is_some() {
+        if anilist::is_manga(id) || self.metron_token.trim().is_empty() || self.pulls.loading_details.contains(&id) || self.db.issue_detail(id).is_some() {
             return;
         }
         self.pulls.loading_details.insert(id);
@@ -340,6 +400,10 @@ impl App {
 
     /// Look the issue up on GetComics and queue the download (linked to Metron) if found.
     fn find_and_download(&mut self, ctx: &egui::Context, is: MIssue, auto: bool) {
+        if anilist::is_manga(is.id) {
+            self.download_volume(&is, auto);
+            return;
+        }
         if !self.pulls.finding.insert(is.id) {
             return;
         }
@@ -355,6 +419,10 @@ impl App {
     /// Look up many issues on GetComics one at a time (polite to the site); each result
     /// arrives as its own `Found` message and is queued for download.
     fn find_many(&mut self, ctx: &egui::Context, issues: Vec<MIssue>, auto: bool) {
+        let (manga, issues): (Vec<MIssue>, Vec<MIssue>) = issues.into_iter().partition(|is| anilist::is_manga(is.id));
+        for is in &manga {
+            self.download_volume(is, auto);
+        }
         let issues: Vec<MIssue> = issues.into_iter().filter(|is| self.pulls.finding.insert(is.id)).collect();
         if issues.is_empty() {
             return;
@@ -403,6 +471,28 @@ impl App {
                     }
                 }
             }
+            Msg::Manga(id, res) => {
+                self.pulls.loading_series.remove(&id);
+                match res {
+                    Ok(m) => self.cache_manga(m),
+                    Err(e) => {
+                        self.pulls.series_err.insert(id, e);
+                    }
+                }
+            }
+            Msg::PullFound(url, res) => {
+                self.pulls.resolving.remove(&url);
+                match res {
+                    Ok(Some(s)) => {
+                        self.db.set_source_link(&url, s.id);
+                        self.db.set_pull(s.id, true);
+                        self.ensure_series(ctx, s.id, false);
+                        self.status = format!("Pulled {}", s.label());
+                    }
+                    Ok(None) => self.status = "Couldn't find that series on Metron/AniList. Try Pulls → Find.".into(),
+                    Err(e) => self.status = e,
+                }
+            }
             Msg::MIssueDetail(id, res) => {
                 self.pulls.loading_details.remove(&id);
                 match res {
@@ -444,6 +534,12 @@ impl App {
             return;
         }
         self.auto_next = t + AUTO_EVERY;
+        // Manga have no weekly feed: refetch pulled series so newly posted volumes show up (dated today).
+        for (id, _) in self.db.pulls() {
+            if anilist::is_manga(id) {
+                self.ensure_series(ctx, id, true);
+            }
+        }
         let this = Date::today().week_start();
         self.pulls.auto_pending = 0;
         for w in [this, this.add_days(-7)] {
@@ -510,6 +606,7 @@ impl App {
                 }
                 Act::SelectIssue(id) => self.pulls.selected_issue = id,
                 Act::DownloadMany(list) => self.find_many(ctx, list, false),
+                Act::Chapters(id, chapters) => self.download_chapters(id, chapters),
                 Act::Link(local, metron) => {
                     self.db.link_series(local, metron);
                     self.pulls.linking = None;
@@ -565,7 +662,10 @@ impl App {
                 ui.selectable_value(&mut self.pulls.tab, Tab::Pulls, "My pulls");
                 ui.selectable_value(&mut self.pulls.tab, Tab::Want, "Want list");
                 ui.separator();
-                let edit = ui.add(egui::TextEdit::singleline(&mut self.pulls.search).hint_text("Find a series on Metron…").desired_width(220.0));
+                ui.selectable_value(&mut self.pulls.manga, false, "Comics");
+                ui.selectable_value(&mut self.pulls.manga, true, "Manga");
+                let hint = if self.pulls.manga { "Find a manga on AniList…" } else { "Find a series on Metron…" };
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.pulls.search).hint_text(hint).desired_width(220.0));
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (ui.button("Find").clicked() || enter) && !self.pulls.search.trim().is_empty() {
                     self.search_metron(&ctx, self.pulls.search.clone());
@@ -590,7 +690,7 @@ impl App {
                         ui.spinner();
                     }
                 });
-                ui.weak("Click a cover to open the series. Gold border = pulled. Right-click / long-press to pull.");
+                ui.weak("Press + Pull to follow a series (new issues show up on This week). Click a cover to see all its issues first.");
                 ui.separator();
                 self.search_results_ui(ui, None, &mut acts);
                 return;
@@ -608,11 +708,11 @@ impl App {
     fn search_metron(&mut self, ctx: &egui::Context, q: String) {
         self.pulls.search_req += 1;
         self.pulls.search_loading = true;
-        let (req, token) = (self.pulls.search_req, self.token());
-        self.spawn(ctx, move || Msg::MSearch(req, metron::search_series(&token, &q)));
+        let (req, token, manga) = (self.pulls.search_req, self.token(), self.pulls.manga);
+        self.spawn(ctx, move || Msg::MSearch(req, if manga { anilist::search_series(&q) } else { metron::search_series(&token, &q) }));
     }
 
-    /// Series search results; with `link_to` set, each row links that library series instead.
+    /// Series search results: a cover grid, or with `link_to` compact rows that link that library series.
     fn search_results_ui(&mut self, ui: &mut egui::Ui, link_to: Option<i64>, acts: &mut Vec<Act>) {
         match &self.pulls.search_results {
             None => {}
@@ -635,7 +735,12 @@ impl App {
                 }
                 let pulled: HashSet<i64> = self.db.pulls().into_iter().map(|p| p.0).collect();
                 let sub = |s: &MSeries| {
-                    let mut parts = vec![format!("{} issues", s.issue_count)];
+                    let count = match (anilist::is_manga(s.id), s.issue_count) {
+                        (true, 0) => "Ongoing".to_string(), // AniList has no volume count until a series ends
+                        (true, n) => format!("{n} volumes"),
+                        (false, n) => format!("{n} issues"),
+                    };
+                    let mut parts = vec![count];
                     if !s.publisher.is_empty() {
                         parts.push(s.publisher.clone());
                     }
@@ -686,6 +791,9 @@ impl App {
                             p.galley(text.min, g, Color32::WHITE);
                             let g2 = p.layout(sub(s), egui::FontId::proportional(11.0), ui.visuals().weak_text_color(), CARD.x);
                             p.galley(text.min + vec2(0.0, h + 2.0), g2, Color32::WHITE);
+                            if pull_pill(ui, cover_rect, ("pull", s.id), on, false) {
+                                acts.push(Act::Pull(s.id, !on));
+                            }
                             let resp = resp.on_hover_text(s.label());
                             if resp.clicked() {
                                 acts.push(Act::OpenSeries(s.id));
@@ -747,7 +855,11 @@ impl App {
         let pulls = self.db.pulls();
         if pulls.is_empty() {
             ui.heading("Nothing pulled yet");
-            ui.label("Pull series to see their new issues here. Find a series above, or open Releases and right-click a cover → Pull series.");
+            ui.label("Pulling a series follows it: new issues (comics) or volumes (manga) show up here, and can download automatically.");
+            ui.add_space(6.0);
+            ui.label("1. In the bar above, choose Comics or Manga and type the series name, then press Find.");
+            ui.label("2. Press + Pull under the series you want.");
+            ui.label("You can also pull from Browse: open a series and press Pull series…");
             return;
         }
         let pulled: HashSet<i64> = pulls.iter().map(|p| p.0).collect();
@@ -1049,8 +1161,8 @@ impl App {
                         acts.push(Act::OpenSeries(r.id));
                     }
                     ui.label(format!("{} / {}", r.owned, r.released));
-                    ui.label(r.latest.as_ref().map(|i| format!("#{} · {}", i.number, i.store_date)).unwrap_or_default());
-                    ui.label(r.next.as_ref().map(|i| format!("#{} · {}", i.number, i.store_date)).unwrap_or_else(|| "—".into()));
+                    ui.label(r.latest.as_ref().map(|i| format!("{} · {}", i.short(), i.store_date)).unwrap_or_default());
+                    ui.label(r.next.as_ref().map(|i| format!("{} · {}", i.short(), i.store_date)).unwrap_or_else(|| "—".into()));
                     let mut a = r.auto;
                     if ui.checkbox(&mut a, "").changed() {
                         acts.push(Act::Auto(r.id, a));
@@ -1166,14 +1278,18 @@ impl App {
                 if !missing.is_empty()
                     && ui
                         .button(format!("Download all missing ({})", missing.len()))
-                        .on_hover_text("Searches GetComics for each one and queues what it finds (one at a time)")
+                        .on_hover_text(if anilist::is_manga(id) {
+                            "Queues every volume whose chapters are on weebcentral (one at a time)"
+                        } else {
+                            "Searches GetComics for each one and queues what it finds (one at a time)"
+                        })
                         .clicked()
                 {
                     acts.push(Act::DownloadMany(missing));
                 }
                 ui.horizontal(|ui| {
                     let on = pulled.is_some();
-                    if ui.selectable_label(on, if on { "Pulled" } else { "Pull this series" }).clicked() {
+                    if pull_button(ui, on).clicked() {
                         acts.push(Act::Pull(id, !on));
                     }
                     if let Some((_, auto)) = pulled {
@@ -1183,6 +1299,13 @@ impl App {
                         }
                     }
                 });
+                if let Some(loose) = self.pulls.manga_loose.get(&id).filter(|l| !l.is_empty()).cloned() {
+                    let (first, last) = (&loose[0].0, &loose[loose.len() - 1].0);
+                    ui.label(format!("{} chapter(s) not in a volume yet (ch. {first}–{last})", loose.len()));
+                    if ui.button("Download new chapters").on_hover_text("One CBZ per chapter, from weebcentral").clicked() {
+                        acts.push(Act::Chapters(id, loose));
+                    }
+                }
                 if let Some(r) = stars(ui, self.db.mark("series", id).rating) {
                     acts.push(Act::Rate("series", id, r));
                 }
@@ -1245,7 +1368,7 @@ impl App {
             });
         }
         egui::CentralPanel::default().show(ui, |ui| {
-            if self.no_token_ui(ui) {
+            if !anilist::is_manga(id) && self.no_token_ui(ui) {
                 return;
             }
             if issues.is_empty() {
@@ -1310,7 +1433,7 @@ impl App {
                         };
                         ui.add_sized([70.0, row_h - 4.0], egui::Label::new(egui::RichText::new(chip).color(color)));
                         let selected = self.pulls.selected_issue == Some(is.id);
-                        if ui.add_sized([90.0, 24.0], egui::Button::selectable(selected, format!("#{}", is.number))).on_hover_text("Details and credits").clicked() {
+                        if ui.add_sized([90.0, 24.0], egui::Button::selectable(selected, is.short())).on_hover_text("Details and credits").clicked() {
                             acts.push(Act::SelectIssue(if selected { None } else { Some(is.id) }));
                         }
                         ui.weak(&is.store_date);
@@ -1345,6 +1468,68 @@ impl App {
         self.apply(&ctx, acts);
     }
 
+    // ---- Manga downloads -------------------------------------------------------------------
+
+    /// Cache a fetched manga: series, volumes (newly downloadable ones dated today) and their chapters.
+    fn cache_manga(&mut self, m: anilist::Manga) {
+        let id = m.series.id;
+        let seen_before = self.db.series_info(id).is_some_and(|(_, t)| t > 0);
+        let today = Date::today().to_string();
+        let start = if m.series.year_began > 0 { format!("{}-01-01", m.series.year_began) } else { "1900-01-01".into() };
+        let mut volumes = m.volumes;
+        for v in &mut volumes {
+            let was_available = !self.db.manga_chapters(v.issue.id).is_empty();
+            let cached = self.db.issue(v.issue.id).map(|i| i.store_date).filter(|d| !d.is_empty());
+            // A volume that just became downloadable counts as this week's release; otherwise keep its date.
+            v.issue.store_date = if seen_before && !v.chapters.is_empty() && !was_available { today.clone() } else { cached.unwrap_or_else(|| start.clone()) };
+        }
+        let issues: Vec<MIssue> = volumes.iter().map(|v| v.issue.clone()).collect();
+        self.db.cache_series(&m.series, &issues);
+        self.db.set_manga_chapters(&volumes);
+        self.pulls.manga_loose.insert(id, m.loose);
+    }
+
+    /// Library series info for a manga download (grouped under the AniList title).
+    fn manga_series_info(&self, series_id: i64, cover: &str) -> SeriesInfo {
+        let s = self.db.series_info(series_id).map(|s| s.0).unwrap_or_default();
+        SeriesInfo {
+            source: "weebcentral".into(),
+            title: s.name,
+            cover: cover.into(),
+            description: s.description,
+            genres: s.genres.split(", ").filter(|g| !g.is_empty()).map(String::from).collect(),
+            writers: vec![s.publisher],
+            year: if s.year_began > 0 { s.year_began.to_string() } else { String::new() },
+            ..Default::default()
+        }
+    }
+
+    /// Queue a manga volume: its weebcentral chapters, saved as one CBZ.
+    fn download_volume(&mut self, is: &MIssue, auto: bool) {
+        let chapters = self.db.manga_chapters(is.id);
+        if chapters.is_empty() {
+            if !auto {
+                self.status = format!("{} isn't on weebcentral yet.", is.label());
+            }
+            return;
+        }
+        let info = self.manga_series_info(is.series_id, &is.image);
+        let issue = Issue { id: is.id.to_string(), title: is.label(), number: is.number.clone(), url: format!("weebcentral:{}", chapters.join(",")), ..Default::default() };
+        self.queue_download_linked(&info, &issue, Some((is.series_id, is.id)));
+        self.status = format!("{} {}", if auto { "Auto-downloading" } else { "Downloading" }, is.label());
+    }
+
+    /// Chapters past the last known volume: one CBZ each, not linked to a volume.
+    fn download_chapters(&mut self, series_id: i64, chapters: Vec<(String, String)>) {
+        let image = self.db.series_issues(series_id).first().map(|i| i.image.clone()).unwrap_or_default();
+        let info = self.manga_series_info(series_id, &image);
+        for (n, chapter_id) in chapters {
+            let issue = Issue { id: format!("ch-{chapter_id}"), title: format!("{} Ch. {n}", info.title), url: format!("weebcentral:{chapter_id}"), ..Default::default() };
+            self.queue_download_linked(&info, &issue, None);
+        }
+        self.status = "Downloading chapters from weebcentral…".into();
+    }
+
     /// "Link to Metron" dialog for a library series, opened from the library details panel.
     pub fn link_dialog(&mut self, ctx: &egui::Context) {
         let Some((local, name)) = self.pulls.linking.clone() else { return };
@@ -1355,7 +1540,9 @@ impl App {
                 return;
             }
             ui.horizontal(|ui| {
-                let edit = ui.add(egui::TextEdit::singleline(&mut self.pulls.search).desired_width(280.0));
+                ui.selectable_value(&mut self.pulls.manga, false, "Comics");
+                ui.selectable_value(&mut self.pulls.manga, true, "Manga");
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.pulls.search).desired_width(220.0));
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.button("Search").clicked() || enter {
                     self.search_metron(ctx, self.pulls.search.clone());
@@ -1371,6 +1558,37 @@ impl App {
             self.pulls.linking = None;
         }
         self.apply(ctx, acts);
+    }
+
+    /// Tracker series a Browse series (by URL) was pulled as, and whether it is pulled now.
+    pub fn source_pull_state(&self, url: &str) -> (bool, bool) {
+        let on = self.db.source_link(url).is_some_and(|id| self.db.pulls().iter().any(|p| p.0 == id));
+        (on, self.pulls.resolving.contains(url))
+    }
+
+    /// Pull/unpull a Browse series. The first pull looks it up on Metron (comics) or AniList (manga) in the
+    /// background; the match is remembered by URL.
+    pub fn toggle_source_pull(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool) {
+        if let Some(id) = self.db.source_link(url) {
+            let on = self.db.pulls().iter().any(|p| p.0 == id);
+            self.db.set_pull(id, !on);
+            if !on {
+                self.ensure_series(ctx, id, false);
+            }
+            return;
+        }
+        if !manga && self.metron_token.trim().is_empty() {
+            self.status = "Add your Metron API token in Settings to pull comics.".into();
+            return;
+        }
+        if !self.pulls.resolving.insert(url.to_string()) {
+            return;
+        }
+        let (url, name, year, token) = (url.to_string(), crate::sources::series_name(title), crate::sources::title_year(title), self.token());
+        self.spawn(ctx, move || {
+            let res = if manga { anilist::search_series(&name) } else { metron::search_series(&token, &name) };
+            Msg::PullFound(url, res.map(|r| pick_series(&r, &name, year, manga)))
+        });
     }
 
     /// Start linking a library series: prefill and run the search.
@@ -1415,6 +1633,16 @@ mod tests {
         assert_eq!(ids(&SeriesFilter { publisher: "Image".into(), ..Default::default() }), [4]);
         assert_eq!(ids(&SeriesFilter { year_min: 2000, year_max: 2019, ..Default::default() }), [1]);
         assert_eq!(ids(&SeriesFilter { min_issues: 100, text: "bat".into(), ..Default::default() }), [1, 2]);
+    }
+
+    #[test]
+    fn browse_series_pick_the_right_run() {
+        let s = |id, name: &str, year| (MSeries { id, name: name.into(), year_began: year, ..Default::default() }, String::new());
+        let all = vec![s(1, "Batman", 1940), s(2, "Batman", 2016), s(3, "Batman", 2025), s(4, "Batman Beyond", 2016)];
+        assert_eq!(pick_series(&all, "Batman", Some(2024), false).map(|s| s.id), Some(2), "run that started before the post's year");
+        assert_eq!(pick_series(&all, "Batman", None, false).map(|s| s.id), Some(3), "newest run without a year");
+        assert_eq!(pick_series(&all, "Robin", None, false), None, "comics need a name match");
+        assert_eq!(pick_series(&[s(-9, "Sousou no Frieren", 2020)], "Frieren - Beyond Journey's End", None, true).map(|s| s.id), Some(-9), "manga fall back to the best match");
     }
 
     #[test]

@@ -1,10 +1,11 @@
 [package]
 name = "ComicReader"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
-eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "x11", "wayland", "clipboard", "links"] }
+cpal = "0.18.2"
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "x11", "wayland", "clipboard", "links", "persistence"] }
 egui = "0.37.0"
 image = "0.25.10"
 pdfium-render = "0.9.6"

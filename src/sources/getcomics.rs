@@ -66,7 +66,7 @@ impl GetComics {
     fn list(&self, url: &str) -> Result<ListPage, String> {
         let (body, total) = get_text_and_header(url, self.referer(), "x-wp-totalpages")?;
         let items = parse_posts(&body)?.iter().map(to_listing).collect();
-        Ok(ListPage { items, total_pages: total.and_then(|t| t.parse().ok()).unwrap_or(1) })
+        Ok(ListPage { items, total_pages: total.and_then(|t| t.parse().ok()).unwrap_or(1), open_ended: false })
     }
 }
 
@@ -82,7 +82,7 @@ fn order_params(sort: ListSort) -> &'static str {
 }
 
 /// Series name folded for comparison: lowercase, punctuation/dashes to spaces, "&" = "and", no leading "the".
-fn norm_series(s: &str) -> String {
+pub(crate) fn norm_series(s: &str) -> String {
     let s = s.to_lowercase().replace('&', " and ");
     let s: String = s.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     let words: Vec<&str> = s.split_whitespace().collect();
@@ -143,7 +143,7 @@ fn to_listing(p: &Post) -> Listing {
 }
 
 /// "Batman – Bad Seeds #2 (2026)" -> ("Batman – Bad Seeds", "2"). Packs keep their whole title.
-fn split_title(title: &str) -> (String, String) {
+pub(super) fn split_title(title: &str) -> (String, String) {
     if let Some((series, rest)) = title.rsplit_once(" #") {
         let number: String = rest.chars().take_while(|c| !c.is_whitespace() && *c != '(').collect();
         return (series.trim().to_string(), number);

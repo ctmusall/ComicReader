@@ -254,15 +254,15 @@ impl App {
                     ctx.open_url(egui::OpenUrl::new_tab(self.browse.source().home()));
                 }
                 ui.separator();
-                let total = match &self.browse.listing {
-                    Some(Ok(l)) => l.total_pages.max(1),
-                    _ => 1,
+                let (total, open_ended) = match &self.browse.listing {
+                    Some(Ok(l)) => (l.total_pages.max(1), l.open_ended),
+                    _ => (1, false),
                 };
                 if ui.add_enabled(self.browse.page > 1, egui::Button::new("‹ Prev")).clicked() {
                     self.browse.page -= 1;
                     self.browse.load(&self.tx, &ctx);
                 }
-                ui.label(format!("Page {} / {}", self.browse.page, total));
+                ui.label(if open_ended { format!("Page {}", self.browse.page) } else { format!("Page {} / {}", self.browse.page, total) });
                 if ui.add_enabled(self.browse.page < total, egui::Button::new("Next ›")).clicked() {
                     self.browse.page += 1;
                     self.browse.load(&self.tx, &ctx);
@@ -274,6 +274,8 @@ impl App {
         });
 
         let mut open = None;
+        let mut pull: Option<(String, String)> = None;
+        let manga = self.browse.source().id() == "weebcentral";
         egui::CentralPanel::default().show(ui, |ui| {
             let f = self.browse.filter.to_lowercase();
             let items = match &self.browse.listing {
@@ -307,6 +309,10 @@ impl App {
                             p.galley(text.min, g, Color32::WHITE);
                             let g2 = p.layout(item.subtitle.clone(), egui::FontId::proportional(11.0), ui.visuals().weak_text_color(), CARD.x);
                             p.galley(text.min + vec2(0.0, h + 2.0), g2, Color32::WHITE);
+                            let (on, busy) = self.source_pull_state(&item.url);
+                            if crate::pulls::pull_pill(ui, cover, ("browse_pull", &item.url), on, busy) {
+                                pull = Some((item.url.clone(), item.title.clone()));
+                            }
                             if resp.on_hover_text(&item.title).clicked() {
                                 open = Some(item.url.clone());
                             }
@@ -319,25 +325,38 @@ impl App {
             self.browse.open_series(url, &self.tx, &ctx);
             self.view = View::Series;
         }
+        if let Some((url, title)) = pull {
+            self.toggle_source_pull(&ctx, &url, &title, manga);
+        }
     }
 
     pub fn series_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let mut pull = None;
         egui::Panel::top("series_tools").show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("‹ Back to results").clicked() {
                     self.view = View::Browse;
                 }
-                if let Some(s) = &self.browse.series
-                    && ui.button("Open page in browser").clicked()
-                {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(&s.url));
+                if let Some(s) = &self.browse.series {
+                    if ui.button("Open page in browser").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(&s.url));
+                    }
+                    let (on, busy) = self.source_pull_state(&s.url);
+                    if busy {
+                        ui.add_enabled(false, egui::Button::new("Finding…"));
+                    } else if crate::pulls::pull_button(ui, on).clicked() {
+                        pull = Some((s.url.clone(), s.title.clone(), s.source == "weebcentral"));
+                    }
                 }
                 if self.browse.series_loading {
                     ui.spinner();
                 }
             });
         });
+        if let Some((url, title, manga)) = pull {
+            self.toggle_source_pull(&ctx, &url, &title, manga);
+        }
         let Some(series) = self.browse.series.clone() else {
             egui::CentralPanel::default().show(ui, |ui| {
                 if let Some(e) = &self.browse.series_err {
