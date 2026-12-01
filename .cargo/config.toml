@@ -1,0 +1,7 @@
+[env]
+# Same minimum as ios/Info.plist; cc otherwise builds the C/C++ deps for the SDK's newest iOS.
+IPHONEOS_DEPLOYMENT_TARGET = "15.0"
+
+# unrar_sys links libc++ only on macOS.
+[target.aarch64-apple-ios]
+rustflags = ["-C", "link-arg=-lc++"]

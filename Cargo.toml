@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 cpal = "0.18.2"
-eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "links", "persistence"] }
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "links", "persistence"] }
 egui = "0.37.0"
 image = "0.25.10"
 pdfium-render = "0.9.6"
@@ -19,6 +19,10 @@ zip = "9.9.0"
 
 [lib]
 name = "comicreader"
+
+# eframe's accesskit on Android needs GameActivity (Java); this app uses NativeActivity.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["accesskit"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 # Clipboard (arboard) and the Linux windowing backends don't build for Android or iOS.
