@@ -300,16 +300,28 @@ pub fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
 pub fn info_panel(ui: &egui::Ui, id: &str, wide: f32) -> egui::Panel {
     if crate::compact(ui.ctx()) {
         // Own id: a shared one would hand the full-width top strip's size to the left panel after rotating.
-        let h = ui.ctx().content_rect().height() * 0.35;
+        let h = ui.ctx().content_rect().height() * 0.25;
         egui::Panel::top(format!("{id}_top")).resizable(false).default_size(h).max_size(h)
     } else {
         egui::Panel::left(id).default_size(wide).max_size(ui.ctx().content_rect().width() * 0.4)
     }
 }
 
-/// Cover size for a detail page: `wide` on wide windows, half size on phones.
-pub fn info_cover(ui: &egui::Ui, wide: egui::Vec2) -> egui::Vec2 {
-    if crate::compact(ui.ctx()) { wide * 0.5 } else { wide }
+/// A detail page's cover with `rest` (title, facts, buttons) under it on wide windows; on phones a small
+/// cover with `rest` beside it, so the info strip stays short. Returns the cover's rect to paint into.
+pub fn info_head(ui: &mut egui::Ui, wide: egui::Vec2, rest: impl FnOnce(&mut egui::Ui)) -> egui::Rect {
+    if crate::compact(ui.ctx()) {
+        ui.horizontal_top(|ui| {
+            let (rect, _) = ui.allocate_exact_size(wide * 0.4, egui::Sense::hover());
+            ui.vertical(rest);
+            rect
+        })
+        .inner
+    } else {
+        let (rect, _) = ui.allocate_exact_size(wide, egui::Sense::hover());
+        rest(ui);
+        rect
+    }
 }
 
 /// Label/control rows: a two-column grid on wide windows; on phones each label sits above its control.

@@ -527,7 +527,7 @@ impl App {
 
     /// Every few hours: refresh this and last week, then queue pulled issues not owned yet.
     pub fn auto_tick(&mut self, ctx: &egui::Context) {
-        if !self.auto_download || self.metron_token.trim().is_empty() {
+        if !self.auto_download {
             return;
         }
         let t = ctx.input(|i| i.time);
@@ -629,22 +629,24 @@ impl App {
         }
     }
 
-    fn no_token_ui(&mut self, ui: &mut egui::Ui) -> bool {
+    /// Comics come from Metron, which needs a free account; manga (AniList) don't. Without a token,
+    /// say so in a line and let everything else work. Returns whether the token is missing.
+    fn metron_banner(&mut self, ui: &mut egui::Ui) -> bool {
         if !self.metron_token.trim().is_empty() {
             return false;
         }
-        ui.add_space(20.0);
-        ui.heading("Connect Metron");
-        ui.label("Pull lists, weekly releases and series pages use the free Metron comic database.");
-        ui.label("Create an account at metron.cloud, copy your API token from your account page, and paste it in Settings.");
-        ui.horizontal(|ui| {
-            if ui.button("Open metron.cloud").clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab("https://metron.cloud/"));
-            }
-            if ui.button("Open Settings").clicked() {
-                self.view = View::Settings;
-            }
+        crate::sortbar::card(ui, |ui| {
+            ui.label("Manga work without an account. For comics, create a free account at metron.cloud and paste your API token in Settings.");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Open metron.cloud").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://metron.cloud/"));
+                }
+                if ui.button("Open Settings").clicked() {
+                    self.view = View::Settings;
+                }
+            });
         });
+        ui.add_space(6.0);
         true
     }
 
@@ -716,9 +718,7 @@ impl App {
             self.pulls.search_loading = false;
         }
         egui::CentralPanel::default().show(ui, |ui| {
-            if self.no_token_ui(ui) {
-                return;
-            }
+            self.metron_banner(ui);
             if (self.pulls.search_results.is_some() || self.pulls.search_loading) && self.pulls.linking.is_none() {
                 ui.horizontal(|ui| {
                     if ui.button("‹ Back").clicked() {
@@ -1367,24 +1367,25 @@ impl App {
         });
         crate::sortbar::info_panel(ui, "mseries_info", 300.0).frame(crate::sortbar::toolbar_frame(ui).inner_margin(12)).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                let (rect, _) = ui.allocate_exact_size(crate::sortbar::info_cover(ui, vec2(220.0, 330.0)), Sense::hover());
+                let released: Vec<&MIssue> = issues.iter().filter(|i| !i.store_date.is_empty() && i.store_date <= today).collect();
+                let owned = released.iter().filter(|i| self.owned.get(i).is_some()).count();
+                let rect = crate::sortbar::info_head(ui, vec2(220.0, 330.0), |ui| {
+                    if let Some(s) = &info {
+                        let years = match (s.year_began, s.year_end) {
+                            (0, _) => String::new(),
+                            (b, 0) => format!("{b}–present"),
+                            (b, e) => format!("{b}–{e}"),
+                        };
+                        ui.label([s.publisher.as_str(), years.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · "));
+                        if !s.genres.is_empty() {
+                            ui.weak(&s.genres);
+                        }
+                    }
+                    ui.strong(format!("{owned} of {} released issues owned", released.len()));
+                });
                 if let Some(first) = issues.first() {
                     self.paint_cover(ui, &first.image, rect);
                 }
-                if let Some(s) = &info {
-                    let years = match (s.year_began, s.year_end) {
-                        (0, _) => String::new(),
-                        (b, 0) => format!("{b}–present"),
-                        (b, e) => format!("{b}–{e}"),
-                    };
-                    ui.label([s.publisher.as_str(), years.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · "));
-                    if !s.genres.is_empty() {
-                        ui.weak(&s.genres);
-                    }
-                }
-                let released: Vec<&MIssue> = issues.iter().filter(|i| !i.store_date.is_empty() && i.store_date <= today).collect();
-                let owned = released.iter().filter(|i| self.owned.get(i).is_some()).count();
-                ui.strong(format!("{owned} of {} released issues owned", released.len()));
                 let missing: Vec<MIssue> = released
                     .iter()
                     .filter(|i| self.owned.get(i).is_none() && !self.pulls.finding.contains(&i.id))
@@ -1437,7 +1438,7 @@ impl App {
             });
         });
         egui::CentralPanel::default().show(ui, |ui| {
-            if !anilist::is_manga(id) && self.no_token_ui(ui) {
+            if !anilist::is_manga(id) && self.metron_banner(ui) {
                 return;
             }
             if issues.is_empty() {
@@ -1690,9 +1691,7 @@ impl App {
                 });
             });
             ui.add_space(4.0);
-            if self.no_token_ui(ui) {
-                return;
-            }
+            self.metron_banner(ui);
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.pulls.manga, false, "Comics");
                 ui.selectable_value(&mut self.pulls.manga, true, "Manga");
@@ -1750,7 +1749,7 @@ impl App {
         self.pulls.linking = Some((local_series_id, name.to_string()));
         self.pulls.search = name.to_string();
         self.pulls.search_results = None;
-        if !self.metron_token.trim().is_empty() {
+        if self.pulls.manga || !self.metron_token.trim().is_empty() {
             self.search_metron(ctx, name.to_string());
         }
     }

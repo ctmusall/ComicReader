@@ -375,10 +375,10 @@ impl Reader {
         }
         let Some(other) = self.spread_toward(fold_left) else { return false };
         let ((s, n), (o, m)) = (self.spread_at(self.page), self.spread_at(other));
-        // The leaf and the page under it are drawn in the current page's rect: a differently shaped
-        // page (a two-page spread among single pages) would be squashed, then jump when the turn ends.
+        // Single pages each draw in their own rect (`draw_turn`). Facing pages share the current spread's
+        // rects, so a differently shaped page would be squashed, then jump when the turn ends.
         let same_shape = (s..s + n).zip(o..o + m).all(|(a, b)| similar_aspect(self.aspect(a), self.aspect(b)));
-        same_shape && (self.settings.mode == Mode::Single || (n == 2 && m == 2))
+        self.settings.mode == Mode::Single || (same_shape && n == 2 && m == 2)
     }
 
     /// Start of the spread a turn reveals. Turns work in book terms, the same both reading directions:
@@ -606,20 +606,27 @@ impl Reader {
     }
 
     fn draw_turn(&self, painter: &egui::Painter, avail: Rect, turn: &Turn) {
-        let leaf = self.leaf_rect(avail);
+        let mut leaf = self.leaf_rect(avail);
+        let (mut corner, mut pointer) = (turn.corner, turn.pointer);
         // Reading order: [1] is the leaf, [0] the page beside it (mirrored on screen right-to-left).
         let cur = self.layout(avail, self.page);
         let (base_pages, leaf_front, leaf_back): (Vec<(usize, Rect)>, usize, Option<usize>) = if turn.fold_left {
             let next = self.layout(avail, self.spread_toward(true).unwrap_or(self.page));
             match self.settings.mode {
-                Mode::Single => (vec![(next[0].0, leaf)], cur[0].0, None),
+                Mode::Single => (vec![next[0]], cur[0].0, None),
                 _ => (vec![(cur[0].0, cur[0].1), (next[1].0, leaf)], cur[1].0, Some(next[0].0)),
             }
         } else {
             let prev_start = self.spread_toward(false).unwrap_or(self.page);
             let prev = self.layout(avail, prev_start);
             match self.settings.mode {
-                Mode::Single => (vec![(cur[0].0, leaf)], prev[0].0, None),
+                Mode::Single => {
+                    // The returning page curls in at its own size (a wide spread among single pages):
+                    // the turn runs in the current page's units, so scale it onto that page's rect.
+                    let s = prev[0].1.size() / leaf.size();
+                    (corner, pointer, leaf) = (corner * s, pointer * s, prev[0].1);
+                    (vec![cur[0]], prev[0].0, None)
+                }
                 _ => (vec![(prev[0].0, cur[0].1), (cur[1].0, leaf)], prev[1].0, Some(cur[0].0)),
             }
         };
@@ -630,7 +637,7 @@ impl Reader {
             return;
         };
         let leaf_spec = curl::Leaf { rect: leaf, front: front.id(), back: back.map(|t| t.id()), mirror: self.settings.rtl };
-        curl::paint(painter, &leaf_spec, turn.corner, turn.pointer);
+        curl::paint(painter, &leaf_spec, corner, pointer);
     }
 
     fn handle_input(&mut self, ctx: &egui::Context, resp: &egui::Response, avail: Rect, now: f64) {

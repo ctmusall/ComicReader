@@ -106,10 +106,10 @@ pub fn fetch(series_id: i64) -> Result<Manga, String> {
     let q = format!("query($id: Int) {{ Media(id: $id, type: MANGA) {{ {FIELDS} }} }}");
     let v = post(&q, json!({ "id": al }))?;
     let (series, cover, names) = parse_media(&v["data"]["Media"]);
-    let chapters = match weebcentral::find_series(&names)? {
-        Some(id) => weebcentral::chapters(&id)?,
-        None => vec![],
-    };
+    // A down or blocked chapter source must not hide the series; volumes just show as not downloadable.
+    let chapters = weebcentral::find_series(&names)
+        .and_then(|id| id.map_or(Ok(vec![]), |id| weebcentral::chapters(&id)))
+        .unwrap_or_default();
     // Without a volume map every chapter is "loose"; the series still shows.
     let map = mangadex::find(al, &names).ok().flatten().and_then(|id| mangadex::volume_map(&id).ok()).unwrap_or_default();
     let (by_volume, loose) = assign(&map, &chapters);

@@ -9,7 +9,7 @@ use std::sync::mpsc::{channel, Sender};
 
 #[derive(Default)]
 pub struct BrowseState {
-    source: usize,
+    pub(crate) source: usize,
     query: String,
     /// `None` = latest updates, `Some(q)` = search results.
     active_query: Option<String>,
@@ -199,6 +199,7 @@ impl App {
             }
         });
         if before != self.browse.source {
+            self.db.set_setting("browse_source", self.browse.source().id());
             self.browse.active_query = None;
             self.browse.page = 1;
             self.browse.load(&self.tx, ctx);
@@ -459,19 +460,20 @@ impl App {
 
         crate::sortbar::info_panel(ui, "series_info", 320.0).frame(crate::sortbar::toolbar_frame(ui).inner_margin(12)).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                let (rect, _) = ui.allocate_exact_size(crate::sortbar::info_cover(ui, vec2(260.0, 390.0)), Sense::hover());
+                let rect = crate::sortbar::info_head(ui, vec2(260.0, 390.0), |ui| {
+                    ui.heading(&series.title);
+                    let line: Vec<&str> = [series.publisher.as_str(), series.year.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
+                    if !line.is_empty() {
+                        ui.label(line.join(" · "));
+                    }
+                    if !series.writers.is_empty() {
+                        ui.label(format!("Writer: {}", series.writers.join(", ")));
+                    }
+                    if !series.genres.is_empty() {
+                        ui.weak(series.genres.join(", "));
+                    }
+                });
                 self.paint_cover(ui, &series.cover, rect);
-                ui.heading(&series.title);
-                let line: Vec<&str> = [series.publisher.as_str(), series.year.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
-                if !line.is_empty() {
-                    ui.label(line.join(" · "));
-                }
-                if !series.writers.is_empty() {
-                    ui.label(format!("Writer: {}", series.writers.join(", ")));
-                }
-                if !series.genres.is_empty() {
-                    ui.weak(series.genres.join(", "));
-                }
                 ui.add_space(6.0);
                 ui.label(&series.description);
             });

@@ -314,6 +314,14 @@ impl App {
             dl_view: Default::default(),
         };
         app.metron_token = app.db.setting("metron_token").unwrap_or_default();
+        // Browse opens on the source picked last time.
+        if let Some(id) = app.db.setting("browse_source")
+            && let Some(i) = sources::all().iter().position(|s| s.id() == id)
+        {
+            app.browse.source = i;
+        }
+        // Without a Metron account only manga search works: start there.
+        app.pulls.manga = app.metron_token.trim().is_empty();
         app.auto_download = app.db.setting("auto_download").as_deref() != Some("false");
         app.auto_wanted = app.db.setting("auto_wanted").as_deref() != Some("false");
         app.nav_collapsed = app.db.setting("nav_collapsed").as_deref() == Some("true");
