@@ -66,8 +66,11 @@ fn trim_zeros(d: &[u8]) -> &[u8] {
     &d[n.min(d.len().saturating_sub(1))..]
 }
 
+/// A CBZ/EPUB's bytes: a local file or a file on a network folder.
+pub type ZipSrc = zip::ZipArchive<Box<dyn crate::remote::ReadSeek>>;
+
 pub enum Book {
-    Zip { zip: zip::ZipArchive<File>, pages: Vec<String> },
+    Zip { zip: ZipSrc, pages: Vec<String> },
     /// CBR pages held in memory: RAR is often solid, so random access means re-decompressing.
     // ponytail: whole CBR in RAM (~50-300 MB per book); stream to a temp dir if that hurts.
     Mem(Vec<Vec<u8>>),
@@ -77,15 +80,18 @@ pub enum Book {
 
 impl Book {
     pub fn open(path: &Path) -> Result<Book, String> {
+        if let Some(url) = path.to_str().filter(|p| crate::remote::is_remote(p)) {
+            return open_remote(url);
+        }
         if path.is_dir() {
             return open_folder(path);
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         let book = match ext.as_str() {
-            "cbz" | "zip" => open_zip(path).or_else(|e| open_rar(path).map_err(|_| e)),
+            "cbz" | "zip" => open_zip(local(path)?).or_else(|e| open_rar(path).map_err(|_| e)),
             // Mislabelled files are common: a .cbr that is really a zip.
-            "cbr" | "rar" => open_rar(path).or_else(|e| open_zip(path).map_err(|_| e)),
-            "epub" => epub::open(path),
+            "cbr" | "rar" => open_rar(path).or_else(|e| local(path).and_then(open_zip).map_err(|_| e)),
+            "epub" => epub::open(local(path)?),
             "pdf" => pdf::Pdf::open(path).map(Book::Pdf),
             _ => Err(format!("unsupported file type: .{ext}")),
         }?;
@@ -93,6 +99,15 @@ impl Book {
             return Err("no pages found".into());
         }
         Ok(book)
+    }
+
+    /// ComicInfo.xml of a CBZ, if it has one.
+    pub fn comic_info(&mut self) -> Option<crate::meta::ComicInfo> {
+        let Book::Zip { zip, .. } = self else { return None };
+        let name = zip.file_names().filter_map(Result::ok).find(|n| n.eq_ignore_ascii_case("ComicInfo.xml"))?.into_owned();
+        let mut s = String::new();
+        zip.by_name(&name).ok()?.read_to_string(&mut s).ok()?;
+        Some(crate::meta::ComicInfo::from_xml(&s))
     }
 
     pub fn page_count(&self) -> usize {
@@ -142,8 +157,28 @@ fn fit(img: image::DynamicImage, max_h: u32) -> image::DynamicImage {
     img.resize_exact(nw, nh, image::imageops::FilterType::Triangle)
 }
 
-fn open_zip(path: &Path) -> Result<Book, String> {
-    let zip = zip::ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+fn local(path: &Path) -> Result<Box<dyn crate::remote::ReadSeek>, String> {
+    Ok(Box::new(File::open(path).map_err(|e| e.to_string())?))
+}
+
+/// CBZ/EPUB over SMB or WebDAV are read in place. Anything else, or a server that can't send parts of files,
+/// is read from a cached copy (fetched here if the caller hasn't already).
+fn open_remote(url: &str) -> Result<Book, String> {
+    if crate::remote::streamable(url) {
+        let epub = url.to_ascii_lowercase().ends_with(".epub");
+        if let Ok(book) = crate::remote::open(url).and_then(|src| if epub { epub::open(src) } else { open_zip(src) }).and_then(non_empty) {
+            return Ok(book);
+        }
+    }
+    Book::open(&crate::remote::cached(url, &mut |_, _| true)?)
+}
+
+fn non_empty(book: Book) -> Result<Book, String> {
+    if book.page_count() == 0 { Err("no pages found".into()) } else { Ok(book) }
+}
+
+fn open_zip(src: Box<dyn crate::remote::ReadSeek>) -> Result<Book, String> {
+    let zip = zip::ZipArchive::new(src).map_err(|e| e.to_string())?;
     let mut pages: Vec<String> = zip.file_names().filter_map(Result::ok).filter(|n| is_image(n)).map(|n| n.into_owned()).collect();
     pages.sort_by(|a, b| natural_cmp(a, b));
     Ok(Book::Zip { zip, pages })

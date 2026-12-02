@@ -1,7 +1,7 @@
 //! ComicInfo.xml (the ComicRack schema) and file-name fallback parsing.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -104,7 +104,9 @@ impl ComicInfo {
 }
 
 /// Read ComicInfo.xml from a CBZ, if it has one.
+#[cfg(test)]
 pub fn read_from_zip(path: &Path) -> Option<ComicInfo> {
+    use std::io::Read;
     let mut zip = zip::ZipArchive::new(File::open(path).ok()?).ok()?;
     let name = zip.file_names().filter_map(Result::ok).find(|n| n.eq_ignore_ascii_case("ComicInfo.xml"))?.into_owned();
     let mut s = String::new();
