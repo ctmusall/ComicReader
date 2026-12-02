@@ -61,6 +61,7 @@ jobs:
           path: ComicReader-${{ matrix.name }}*
 
   android:
+    if: false # temporarily disabled: mobile builds aren't release-ready yet
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -106,6 +107,7 @@ jobs:
 
   # Unsigned IPA for sideloading: AltStore or Sideloadly sign it with your Apple ID on install.
   ios:
+    if: false # temporarily disabled: mobile builds aren't release-ready yet
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -129,7 +131,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, android, ios]
+    needs: [build] # add android, ios back when they are re-enabled
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
