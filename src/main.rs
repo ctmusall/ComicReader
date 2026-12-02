@@ -15,10 +15,20 @@ fn main() -> eframe::Result {
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
+    // Windows: render through DX12. A Vulkan swapchain can take exclusive control of a full-screen window, and
+    // the touch keyboard (or any overlay) then forces a mode switch that flashes black. DX12's flip model hands
+    // over to desktop composition without that. `WGPU_BACKEND=vulkan` still overrides.
+    #[cfg(windows)]
+    if std::env::var_os("WGPU_BACKEND").is_none()
+        && let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup
+    {
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+    }
     // `ComicReader <file>` (or "Open with") adds the file to the library and opens it.
     let open = if comicreader::MOBILE { None } else { std::env::args_os().nth(1).map(Into::into) };
     comicreader::run(options, open)

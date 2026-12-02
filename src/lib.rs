@@ -191,6 +191,9 @@ pub struct App {
     touch_applied: Option<bool>,
     reader_settings: ReaderSettings,
     fullscreen: bool,
+    /// Nav rail shows icons only (toggled by clicking the app icon).
+    nav_collapsed: bool,
+    app_icon: Option<TextureHandle>,
 
     // library view
     covers: HashMap<i64, Option<TextureHandle>>,
@@ -250,6 +253,8 @@ impl App {
             touch_applied: None,
             reader_settings,
             fullscreen: false,
+            nav_collapsed: false,
+            app_icon: None,
             covers: HashMap::new(),
             lib: Default::default(),
             browse: Default::default(),
@@ -268,6 +273,7 @@ impl App {
         app.metron_token = app.db.setting("metron_token").unwrap_or_default();
         app.auto_download = app.db.setting("auto_download").as_deref() != Some("false");
         app.auto_wanted = app.db.setting("auto_wanted").as_deref() != Some("false");
+        app.nav_collapsed = app.db.setting("nav_collapsed").as_deref() == Some("true");
         app.refresh_lists();
         app.db.repair_escaped_titles();
         app.reload();
@@ -610,45 +616,80 @@ impl App {
                 }
             });
         } else {
-            egui::Panel::left("nav").resizable(false).exact_size(176.0).frame(frame.inner_margin(10)).show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("ComicReader").strong().size(17.0));
+            let collapsed = self.nav_collapsed;
+            let icon = self.app_icon(ui.ctx());
+            egui::Panel::left("nav").resizable(false).exact_size(if collapsed { 64.0 } else { 196.0 }).frame(frame.inner_margin(10)).show(ui, |ui| {
+                // The app icon heads the rail; clicking it collapses the rail to icons (and back).
+                let toggle = ui
+                    .horizontal(|ui| {
+                        let r = ui.add(egui::Button::image(egui::Image::new(&icon).fit_to_exact_size(egui::vec2(32.0, 32.0))).frame(false));
+                        if !collapsed {
+                            ui.label(egui::RichText::new("ComicReader").strong().size(16.0));
+                        }
+                        r
+                    })
+                    .inner
+                    .on_hover_text(if collapsed { "Expand menu" } else { "Collapse menu" });
+                if toggle.clicked() {
+                    self.nav_collapsed = !collapsed;
+                    self.db.set_setting("nav_collapsed", if self.nav_collapsed { "true" } else { "false" });
+                }
                 ui.add_space(10.0);
                 self.nav_items(ui, true);
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    if !self.status.is_empty() {
-                        ui.add(egui::Label::new(egui::RichText::new(&self.status).weak().small()).wrap());
-                    }
-                });
+                if !collapsed {
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                        if !self.status.is_empty() {
+                            ui.add(egui::Label::new(egui::RichText::new(&self.status).weak().small()).wrap());
+                        }
+                    });
+                }
             });
         }
+    }
+
+    /// The app icon as a texture, loaded once.
+    fn app_icon(&mut self, ctx: &egui::Context) -> TextureHandle {
+        self.app_icon
+            .get_or_insert_with(|| {
+                let img = image::load_from_memory(include_bytes!("../assets/icon.png")).map(|i| i.to_rgba8()).unwrap_or_default();
+                let ci = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                ctx.load_texture("app-icon", ci, egui::TextureOptions::LINEAR)
+            })
+            .clone()
     }
 
     fn nav_items(&mut self, ui: &mut egui::Ui, rail: bool) {
         let active = self.downloads.iter().filter(|d| d.state.active()).count();
         let width = if rail { ui.available_width() } else { 0.0 };
-        let item = |ui: &mut egui::Ui, selected: bool, label: &str, badge: String| {
-            let b = egui::Button::selectable(selected, label).right_text(badge).min_size(egui::vec2(width, if rail { 32.0 } else { 0.0 }));
-            ui.add(b).clicked()
+        let icons_only = rail && self.nav_collapsed;
+        // (glyph, label): collapsed rails show the glyph with the label as a tooltip.
+        let item = |ui: &mut egui::Ui, selected: bool, (glyph, label): (&str, &str), badge: String| {
+            let r = if icons_only {
+                let text = if badge.is_empty() { glyph.to_string() } else { format!("{glyph}{badge}") };
+                ui.add(egui::Button::selectable(selected, egui::RichText::new(text).size(18.0)).min_size(egui::vec2(width, 36.0))).on_hover_text(label)
+            } else {
+                ui.add(egui::Button::selectable(selected, format!("{glyph}  {label}")).right_text(badge).min_size(egui::vec2(width, if rail { 32.0 } else { 0.0 })))
+            };
+            r.clicked()
         };
         let v = self.view;
         let before = v;
-        if item(ui, matches!(v, View::Library | View::Comic(_)), "Library", String::new()) {
+        if item(ui, matches!(v, View::Library | View::Comic(_)), ("📚", "Library"), String::new()) {
             self.view = View::Library;
         }
-        if item(ui, matches!(v, View::Browse | View::Series), "Browse", String::new()) {
+        if item(ui, matches!(v, View::Browse | View::Series), ("🔍", "Browse"), String::new()) {
             self.view = if self.browse.series.is_some() && v == View::Browse { View::Series } else { View::Browse };
         }
-        if item(ui, matches!(v, View::Pulls | View::MetronSeries(_)), "Pulls", String::new()) {
+        if item(ui, matches!(v, View::Pulls | View::MetronSeries(_)), ("📅", "Pulls"), String::new()) {
             self.view = View::Pulls;
         }
-        if item(ui, v == View::Lists, "Lists", String::new()) {
+        if item(ui, v == View::Lists, ("☰", "Lists"), String::new()) {
             self.view = View::Lists;
         }
-        if item(ui, v == View::Downloads, "Downloads", if active > 0 { active.to_string() } else { String::new() }) {
+        if item(ui, v == View::Downloads, ("⬇", "Downloads"), if active > 0 { active.to_string() } else { String::new() }) {
             self.view = View::Downloads;
         }
-        if item(ui, v == View::Settings, "Settings", String::new()) {
+        if item(ui, v == View::Settings, ("⚙", "Settings"), String::new()) {
             self.view = View::Settings;
         }
         if rail {
@@ -656,17 +697,19 @@ impl App {
             ui.separator();
             ui.add_space(4.0);
         }
-        if self.reader.is_some() && item(ui, false, "Resume reading", String::new()) {
+        if self.reader.is_some() && item(ui, false, ("▶", "Resume reading"), String::new()) {
             self.view = View::Reader;
         }
         let label = if self.fullscreen { "Exit full screen" } else { "Full screen" };
-        if item(ui, false, label, "F11".into()) {
+        if item(ui, false, ("⛶", label), if icons_only { String::new() } else { "F11".into() }) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!self.fullscreen));
         }
         if active > 0 || self.importing {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.weak(if self.importing { "Importing…" } else { "Downloading…" });
+                if !icons_only {
+                    ui.weak(if self.importing { "Importing…" } else { "Downloading…" });
+                }
             });
         }
         if self.view != before {
