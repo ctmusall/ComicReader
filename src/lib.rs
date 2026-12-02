@@ -174,7 +174,8 @@ enum Msg {
     MSearch(u64, Result<Vec<(metron::MSeries, String)>, String>),
     MIssueDetail(i64, Result<metron::IssueDetail, String>),
     /// Tracker series found for a Browse series being pulled: (Browse URL, match).
-    PullFound(String, Result<Option<metron::MSeries>, String>),
+    /// A Browse series looked up on Metron/AniList: (source URL, open its page instead of pulling it, match).
+    PullFound(String, bool, Result<Option<metron::MSeries>, String>),
     /// AniList series with its volumes and download sources.
     Manga(i64, Result<anilist::Manga, String>),
     /// GetComics lookup for a Metron issue: (issue, automatic?, post found).

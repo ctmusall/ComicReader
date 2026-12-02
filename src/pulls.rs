@@ -501,9 +501,13 @@ impl App {
                     }
                 }
             }
-            Msg::PullFound(url, res) => {
+            Msg::PullFound(url, open, res) => {
                 self.pulls.resolving.remove(&url);
                 match res {
+                    Ok(Some(s)) if open => {
+                        self.db.set_source_link(&url, s.id);
+                        self.open_metron_series(ctx, s.id);
+                    }
                     Ok(Some(s)) => {
                         self.db.set_source_link(&url, s.id);
                         self.db.set_pull(s.id, true);
@@ -1755,8 +1759,22 @@ impl App {
             }
             return;
         }
+        self.find_source_series(ctx, url, title, manga, false);
+    }
+
+    /// Open the Metron/AniList page of a Browse series without pulling it.
+    pub fn open_source_series(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool) {
+        match self.db.source_link(url) {
+            Some(id) => self.open_metron_series(ctx, id),
+            None => self.find_source_series(ctx, url, title, manga, true),
+        }
+    }
+
+    /// Look a Browse series up on Metron (comics) or AniList (manga) in the background; the match is remembered
+    /// by URL, then pulled or opened.
+    fn find_source_series(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool, open: bool) {
         if !manga && self.metron_token.trim().is_empty() {
-            self.status = "Add your Metron API token in Settings to pull comics.".into();
+            self.status = "Add your Metron API token in Settings to see or pull comic series.".into();
             return;
         }
         if !self.pulls.resolving.insert(url.to_string()) {
@@ -1765,7 +1783,7 @@ impl App {
         let (url, name, year, token) = (url.to_string(), crate::sources::series_name(title), crate::sources::title_year(title), self.token());
         self.spawn(ctx, move || {
             if manga {
-                return Msg::PullFound(url, anilist::search_series(&name).map(|r| pick_series(&r, &name, year, true)));
+                return Msg::PullFound(url, open, anilist::search_series(&name).map(|r| pick_series(&r, &name, year, true)));
             }
             let res = metron::search_series(&token, &name).map(|r| pick_series(&r, &name, year, false));
             // Metron's name search is a substring match, so "Tales of X - Coastal Chaos" misses "Tales of X: Coastal Chaos"
@@ -1774,7 +1792,7 @@ impl App {
                 (Ok(None), Some(sub)) => metron::search_series(&token, sub).map(|r| pick_by_subtitle(&r, sub, year)),
                 (res, _) => res,
             };
-            Msg::PullFound(url, res)
+            Msg::PullFound(url, open, res)
         });
     }
 
