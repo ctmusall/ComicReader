@@ -17,22 +17,29 @@ pub fn download_issue(
     // Returns false to cancel.
     progress: &dyn Fn(usize, usize) -> bool,
 ) -> Result<Vec<PathBuf>, String> {
-    if issue.url.is_empty() {
+    let urls = mirrors(issue);
+    if urls.is_empty() {
         return Err("This post has no direct download. Use one of the host buttons to open it in your browser.".into());
     }
     let dir = lib_dir.join(sanitize(&series.title));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
-    let mut resp = super::client()
-        .get(&issue.url)
-        .header(reqwest::header::REFERER, src.referer())
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?;
-    let is_html = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.contains("text/html"));
-    if is_html {
-        return Err("The download host returned a web page instead of a file. Open it in your browser.".into());
+    // First mirror that answers with a file wins; dead hosts (403) and web pages fall through to the next.
+    let mut last_err = String::new();
+    let mut resp = None;
+    for url in &urls {
+        match open_file(url, src.referer()) {
+            Ok(r) => {
+                resp = Some(r);
+                break;
+            }
+            Err(e) => last_err = e,
+        }
     }
+    let Some(mut resp) = resp else {
+        let tried = if urls.len() > 1 { format!("All {} download mirrors failed", urls.len()) } else { "The download failed".into() };
+        return Err(format!("{tried} ({last_err}). Download it in your browser, then use \"Import file for this issue\"."));
+    };
     let remote_name = file_name_from(&resp);
     let total = resp.content_length().unwrap_or(0) as usize;
 
@@ -65,6 +72,43 @@ pub fn download_issue(
         let _ = std::fs::remove_file(&part);
     }
     result
+}
+
+/// Direct link first, then the post's other direct mirrors (a second DOWNLOAD NOW, PIXELDRAIN).
+fn mirrors(issue: &Issue) -> Vec<String> {
+    let extra = issue
+        .links
+        .iter()
+        .filter(|(label, href)| href.contains("/dls/") && ["DOWNLOAD NOW", "PIXELDRAIN"].iter().any(|l| label.eq_ignore_ascii_case(l)))
+        .map(|(_, href)| href.replacen("http://", "https://", 1));
+    let mut out: Vec<String> = std::iter::once(issue.url.clone()).filter(|u| !u.is_empty()).chain(extra).collect();
+    out.dedup();
+    out
+}
+
+/// PixelDrain's viewer page ("/u/{id}") as its direct file URL.
+fn pixeldrain_file(url: &str) -> Option<String> {
+    let id = url.split_once("pixeldrain.com/u/")?.1.split(['/', '?', '#']).next().filter(|s| !s.is_empty())?;
+    Some(format!("https://pixeldrain.com/api/file/{id}?download"))
+}
+
+fn is_html(resp: &reqwest::blocking::Response) -> bool {
+    resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.contains("text/html"))
+}
+
+/// GET a mirror and follow it to the file itself; a web page or HTTP error is an Err.
+fn open_file(url: &str, referer: &str) -> Result<reqwest::blocking::Response, String> {
+    let get = |u: &str| super::client().get(u).header(reqwest::header::REFERER, referer).send().and_then(|r| r.error_for_status()).map_err(|e| e.to_string());
+    let mut resp = get(url)?;
+    if is_html(&resp)
+        && let Some(direct) = pixeldrain_file(resp.url().as_str())
+    {
+        resp = get(&direct)?;
+    }
+    if is_html(&resp) {
+        return Err("the host returned a web page instead of a file".into());
+    }
+    Ok(resp)
 }
 
 /// Move a finished download into place, unpacking packs. Returns the comic files added.
@@ -212,6 +256,32 @@ mod tests {
         assert_eq!(name_from_disposition(r#"attachment; filename="A%27s.cbz""#).as_deref(), Some("A's.cbz"));
         assert_eq!(name_from_disposition("attachment; filename=x.cbz; filename*=UTF-8''Caf%C3%A9.cbz").as_deref(), Some("Café.cbz"));
         assert_eq!(name_from_disposition("inline"), None);
+    }
+
+    #[test]
+    fn mirrors_in_order() {
+        let issue = Issue {
+            url: "https://getcomics.org/dls/hd".into(),
+            links: vec![
+                ("TERABOX".into(), "https://1024terabox.com/s/x".into()),
+                ("DOWNLOAD NOW".into(), "http://getcomics.org/dls/sd".into()),
+                ("MEGA".into(), "https://getcomics.org/dls/mega".into()),
+                ("PIXELDRAIN".into(), "https://getcomics.org/dls/pd".into()),
+                ("READ ONLINE".into(), "https://readcomicsonline.ru/x".into()),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(mirrors(&issue), ["https://getcomics.org/dls/hd", "https://getcomics.org/dls/sd", "https://getcomics.org/dls/pd"]);
+        let no_direct = Issue { links: vec![("PIXELDRAIN".into(), "https://getcomics.org/dls/pd".into())], ..Default::default() };
+        assert_eq!(mirrors(&no_direct), ["https://getcomics.org/dls/pd"]);
+    }
+
+    #[test]
+    fn pixeldrain_direct_url() {
+        assert_eq!(pixeldrain_file("https://pixeldrain.com/u/Lqmg7maj").as_deref(), Some("https://pixeldrain.com/api/file/Lqmg7maj?download"));
+        assert_eq!(pixeldrain_file("https://pixeldrain.com/u/Lqmg7maj?embed").as_deref(), Some("https://pixeldrain.com/api/file/Lqmg7maj?download"));
+        assert_eq!(pixeldrain_file("https://pixeldrain.com/u/"), None);
+        assert_eq!(pixeldrain_file("https://fs2.comicfiles.ru/a.cbr"), None);
     }
 
     #[test]

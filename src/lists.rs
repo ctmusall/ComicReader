@@ -76,7 +76,7 @@ impl App {
     pub fn lists_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut acts = Vec::new();
-        egui::Panel::left("lists_side").default_size(240.0).show(ui, |ui| {
+        egui::Panel::left("lists_side").default_size(240.0).frame(crate::sortbar::toolbar_frame(ui).inner_margin(12)).show(ui, |ui| {
             ui.heading("Lists");
             ui.horizontal(|ui| {
                 let edit = ui.add(egui::TextEdit::singleline(&mut self.lists.new_name).hint_text("New list name").desired_width(150.0));

@@ -189,6 +189,8 @@ enum Act {
     Auto(i64, bool),
     Want(i64, bool),
     Download(MIssue),
+    /// The user has the file already: pick it and link it to this issue.
+    ImportFile(MIssue),
     Read(i64),
     AddToList(ListPick, i64),
     Week(i64),
@@ -587,6 +589,16 @@ impl App {
                     self.db.set_mark("issue", id, &m);
                 }
                 Act::Download(is) => self.find_and_download(ctx, is, false),
+                Act::ImportFile(is) => {
+                    // File under the library series already linked to this Metron series, so it groups with its issues.
+                    let title = self.comics.iter().find(|c| c.series_metron_id == Some(is.series_id)).map(|c| c.series.clone()).unwrap_or_else(|| is.series_name.clone());
+                    let series = SeriesInfo { source: "metron".into(), title, ..Default::default() };
+                    let issue = Issue { id: is.id.to_string(), title: is.label(), number: is.number.clone(), ..Default::default() };
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    self.import_for_issue(ctx, series, issue, Some((is.series_id, is.id)));
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    let _ = (series, issue);
+                }
                 Act::Read(comic) => self.open_comic(ctx, comic),
                 Act::AddToList(pick, issue) => self.add_to_list(pick, "issue", issue),
                 Act::Week(delta) => {
@@ -655,7 +667,7 @@ impl App {
     pub fn pulls_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut acts = Vec::new();
-        egui::Panel::top("pulls_tabs").show(ui, |ui| {
+        egui::Panel::top("pulls_tabs").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.pulls.tab, Tab::Home, "This week");
                 ui.selectable_value(&mut self.pulls.tab, Tab::Week, "Releases");
@@ -1064,6 +1076,10 @@ impl App {
             acts.push(Act::Download(is.clone()));
             ui.close();
         }
+        if owned.is_none() && cfg!(not(any(target_os = "android", target_os = "ios"))) && ui.button("Import file…").clicked() {
+            acts.push(Act::ImportFile(is.clone()));
+            ui.close();
+        }
         if ui.button("Open series").clicked() {
             acts.push(Act::OpenSeries(is.series_id));
             ui.close();
@@ -1237,7 +1253,7 @@ impl App {
         let lists = self.lists.cache.clone();
         let today = Date::today().to_string();
 
-        egui::Panel::top("mseries_top").show(ui, |ui| {
+        egui::Panel::top("mseries_top").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("‹ Back").clicked() {
                     self.view = self.pulls.back.take().unwrap_or(View::Pulls);
@@ -1250,7 +1266,7 @@ impl App {
                 }
             });
         });
-        egui::Panel::left("mseries_info").default_size(300.0).show(ui, |ui| {
+        egui::Panel::left("mseries_info").default_size(300.0).frame(crate::sortbar::toolbar_frame(ui).inner_margin(12)).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(220.0, 330.0), Sense::hover());
                 if let Some(first) = issues.first() {
@@ -1321,52 +1337,6 @@ impl App {
                 }
             });
         });
-        if let Some(sel) = self.pulls.selected_issue.and_then(|s| issues.iter().find(|i| i.id == s).cloned()) {
-            egui::Panel::right("mseries_issue").default_size(320.0).show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.heading(sel.label());
-                        if ui.button("Close").clicked() {
-                            acts.push(Act::SelectIssue(None));
-                        }
-                    });
-                    let (rect, _) = ui.allocate_exact_size(vec2(240.0, 360.0), Sense::hover());
-                    self.paint_cover(ui, &sel.image, rect);
-                    ui.weak(format!("Released {}", if sel.store_date.is_empty() { "TBA" } else { &sel.store_date }));
-                    ui.horizontal_wrapped(|ui| {
-                        let owned = self.owned.get(&sel);
-                        match owned {
-                            Some((comic, _)) => {
-                                if ui.button("Read").clicked() {
-                                    acts.push(Act::Read(comic));
-                                }
-                            }
-                            None if !sel.store_date.is_empty()
-                                && sel.store_date <= today
-                                && ui.add_enabled(!self.pulls.finding.contains(&sel.id), egui::Button::new("Download")).clicked() =>
-                            {
-                                acts.push(Act::Download(sel.clone()));
-                            }
-                            None => {}
-                        }
-                        let w = wanted.contains(&sel.id);
-                        if owned.is_none() && ui.selectable_label(w, "Want").clicked() {
-                            acts.push(Act::Want(sel.id, !w));
-                        }
-                        if let Some(pick) = add_to_list_menu(ui, &lists) {
-                            acts.push(Act::AddToList(pick, sel.id));
-                        }
-                    });
-                    if let Some(r) = stars(ui, self.db.mark("issue", sel.id).rating) {
-                        acts.push(Act::Rate("issue", sel.id, r));
-                    }
-                    ui.separator();
-                    self.credits_ui(ui, sel.id, true);
-                    ui.separator();
-                    self.note_editor(ui, "issue", sel.id);
-                });
-            });
-        }
         egui::CentralPanel::default().show(ui, |ui| {
             if !anilist::is_manga(id) && self.no_token_ui(ui) {
                 return;
@@ -1389,6 +1359,66 @@ impl App {
                 ui.separator();
                 ui.checkbox(&mut self.pulls.issues_newest_first, "Newest first");
             });
+            // Selected issue: an inline card above the list (no side split).
+            if let Some(sel) = self.pulls.selected_issue.and_then(|s| issues.iter().find(|i| i.id == s).cloned()) {
+                crate::sortbar::card(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(120.0, 180.0), Sense::hover());
+                        self.paint_cover(ui, &sel.image, rect);
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(sel.label()).strong().size(16.0));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button("Close").clicked() {
+                                        acts.push(Act::SelectIssue(None));
+                                    }
+                                });
+                            });
+                            ui.weak(format!("Released {}", if sel.store_date.is_empty() { "TBA" } else { &sel.store_date }));
+                            ui.horizontal_wrapped(|ui| {
+                                let owned = self.owned.get(&sel);
+                                match owned {
+                                    Some((comic, _)) => {
+                                        if ui.button("Read").clicked() {
+                                            acts.push(Act::Read(comic));
+                                        }
+                                    }
+                                    None if !sel.store_date.is_empty()
+                                        && sel.store_date <= today
+                                        && ui.add_enabled(!self.pulls.finding.contains(&sel.id), egui::Button::new("Download")).clicked() =>
+                                    {
+                                        acts.push(Act::Download(sel.clone()));
+                                    }
+                                    None => {}
+                                }
+                                if owned.is_none()
+                                    && cfg!(not(any(target_os = "android", target_os = "ios")))
+                                    && ui.button("Import file…").on_hover_text("Have this issue as a file already? Pick it to link it here").clicked()
+                                {
+                                    acts.push(Act::ImportFile(sel.clone()));
+                                }
+                                let w = wanted.contains(&sel.id);
+                                if owned.is_none() && ui.selectable_label(w, "Want").clicked() {
+                                    acts.push(Act::Want(sel.id, !w));
+                                }
+                                if let Some(pick) = add_to_list_menu(ui, &lists) {
+                                    acts.push(Act::AddToList(pick, sel.id));
+                                }
+                            });
+                            if let Some(r) = stars(ui, self.db.mark("issue", sel.id).rating) {
+                                acts.push(Act::Rate("issue", sel.id, r));
+                            }
+                            egui::ScrollArea::vertical().id_salt("sel_issue").max_height(220.0).show(ui, |ui| {
+                                self.credits_ui(ui, sel.id, true);
+                                ui.add_space(4.0);
+                                self.note_editor(ui, "issue", sel.id);
+                            });
+                        });
+                    });
+                });
+                ui.add_space(8.0);
+            }
             let status = self.pulls.issue_status;
             let mut view: Vec<&MIssue> = issues
                 .iter()
@@ -1531,15 +1561,27 @@ impl App {
     }
 
     /// "Link to Metron" dialog for a library series, opened from the library details panel.
-    pub fn link_dialog(&mut self, ctx: &egui::Context) {
+    /// Inline card for linking a library series to Metron/AniList (shown where the link was started).
+    pub fn link_card(&mut self, ui: &mut egui::Ui) {
         let Some((local, name)) = self.pulls.linking.clone() else { return };
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
         let mut open = true;
         let mut acts = Vec::new();
-        egui::Window::new(format!("Link “{name}” to Metron")).open(&mut open).collapsible(false).default_width(460f32.min(ctx.content_rect().width() - 16.0)).show(ctx, |ui| {
+        crate::sortbar::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("Link “{name}” to Metron")).strong().size(egui::TextStyle::Body.resolve(ui.style()).size + 2.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        open = false;
+                    }
+                });
+            });
+            ui.add_space(4.0);
             if self.no_token_ui(ui) {
                 return;
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.pulls.manga, false, "Comics");
                 ui.selectable_value(&mut self.pulls.manga, true, "Manga");
                 let edit = ui.add(egui::TextEdit::singleline(&mut self.pulls.search).desired_width(220.0));

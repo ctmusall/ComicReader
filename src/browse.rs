@@ -22,6 +22,8 @@ pub struct BrowseState {
     pending_per_page: Option<(u32, f64)>,
     listing: Option<Result<ListPage, String>>,
     loading: bool,
+    /// The request in flight adds the next page to `listing` (sites without a total: infinite scroll).
+    appending: bool,
     req: u64,
     started: bool,
     pub series: Option<SeriesInfo>,
@@ -32,10 +34,37 @@ pub struct BrowseState {
 
 impl BrowseState {
     pub fn on_listing(&mut self, req: u64, res: Result<ListPage, String>) {
-        if req == self.req {
-            self.loading = false;
-            self.listing = Some(res);
+        if req != self.req {
+            return;
         }
+        self.loading = false;
+        match (self.appending, res, &mut self.listing) {
+            (true, Ok(more), Some(Ok(cur))) => {
+                for item in more.items {
+                    if !cur.items.iter().any(|i| i.url == item.url) {
+                        cur.items.push(item);
+                    }
+                }
+                cur.total_pages = more.total_pages;
+            }
+            // A failed "load more" keeps what is shown; stop asking for further pages.
+            (true, Err(_), Some(Ok(cur))) => cur.total_pages = self.page,
+            (_, res, _) => self.listing = Some(res),
+        }
+    }
+
+    /// Infinite scroll: the listing has no total and the last page came back full.
+    fn has_more(&self) -> bool {
+        matches!(&self.listing, Some(Ok(l)) if l.open_ended && l.total_pages > self.page)
+    }
+
+    fn open_ended(&self) -> bool {
+        matches!(&self.listing, Some(Ok(l)) if l.open_ended)
+    }
+
+    fn load_more(&mut self, tx: &Sender<Msg>, ctx: &egui::Context) {
+        self.page += 1;
+        self.fetch(tx, ctx, true);
     }
 
     pub fn on_series(&mut self, req: u64, res: Result<SeriesInfo, String>) {
@@ -54,6 +83,15 @@ impl BrowseState {
     }
 
     fn load(&mut self, tx: &Sender<Msg>, ctx: &egui::Context) {
+        // Open-ended listings start over from the top; paged ones load the current page.
+        if self.open_ended() {
+            self.page = 1;
+        }
+        self.fetch(tx, ctx, false);
+    }
+
+    fn fetch(&mut self, tx: &Sender<Msg>, ctx: &egui::Context, append: bool) {
+        self.appending = append;
         self.req += 1;
         self.loading = true;
         self.started = true;
@@ -166,7 +204,7 @@ impl App {
             self.browse.page = 1;
             self.browse.per_page = fits;
             self.browse.load(&self.tx, &ctx);
-        } else if fits != self.browse.per_page {
+        } else if fits != self.browse.per_page && !self.browse.open_ended() {
             // Reload once the resize has settled, keeping the first visible item on screen.
             let now = ctx.input(|i| i.time);
             match self.browse.pending_per_page {
@@ -186,7 +224,7 @@ impl App {
         } else {
             self.browse.pending_per_page = None;
         }
-        egui::Panel::top("browse_tools").show(ui, |ui| {
+        egui::Panel::top("browse_tools").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let all = sources::all();
                 let before = self.browse.source;
@@ -258,14 +296,22 @@ impl App {
                     Some(Ok(l)) => (l.total_pages.max(1), l.open_ended),
                     _ => (1, false),
                 };
-                if ui.add_enabled(self.browse.page > 1, egui::Button::new("‹ Prev")).clicked() {
-                    self.browse.page -= 1;
-                    self.browse.load(&self.tx, &ctx);
-                }
-                ui.label(if open_ended { format!("Page {}", self.browse.page) } else { format!("Page {} / {}", self.browse.page, total) });
-                if ui.add_enabled(self.browse.page < total, egui::Button::new("Next ›")).clicked() {
-                    self.browse.page += 1;
-                    self.browse.load(&self.tx, &ctx);
+                if open_ended {
+                    let n = match &self.browse.listing {
+                        Some(Ok(l)) => l.items.len(),
+                        _ => 0,
+                    };
+                    ui.weak(if self.browse.has_more() { format!("{n} loaded, scroll for more") } else { format!("{n} titles") });
+                } else {
+                    if ui.add_enabled(self.browse.page > 1, egui::Button::new("‹ Prev")).clicked() {
+                        self.browse.page -= 1;
+                        self.browse.load(&self.tx, &ctx);
+                    }
+                    ui.label(format!("Page {} / {}", self.browse.page, total));
+                    if ui.add_enabled(self.browse.page < total, egui::Button::new("Next ›")).clicked() {
+                        self.browse.page += 1;
+                        self.browse.load(&self.tx, &ctx);
+                    }
                 }
                 if self.browse.loading {
                     ui.spinner();
@@ -275,6 +321,7 @@ impl App {
 
         let mut open = None;
         let mut pull: Option<(String, String)> = None;
+        let mut want_more = false;
         let manga = self.browse.source().id() == "weebcentral";
         egui::CentralPanel::default().show(ui, |ui| {
             let f = self.browse.filter.to_lowercase();
@@ -293,6 +340,8 @@ impl App {
             let cols = ((ui.available_width() + 8.0) / (CARD.x + 8.0)).floor().max(1.0) as usize;
             let rows = items.len().div_ceil(cols);
             egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, CARD.y + 8.0, rows, |ui, range| {
+                // Last row on screen (or the page doesn't fill the view yet): fetch the next page.
+                want_more = range.end + 1 >= rows;
                 for row in range {
                     ui.horizontal(|ui| {
                         for item in items.iter().skip(row * cols).take(cols) {
@@ -321,6 +370,10 @@ impl App {
                 }
             });
         });
+        // Not while filtering: a narrow filter would keep the last row in view and pull every page.
+        if want_more && self.browse.filter.is_empty() && self.browse.has_more() && !self.browse.loading {
+            self.browse.load_more(&self.tx, &ctx);
+        }
         if let Some(url) = open {
             self.browse.open_series(url, &self.tx, &ctx);
             self.view = View::Series;
@@ -333,7 +386,7 @@ impl App {
     pub fn series_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut pull = None;
-        egui::Panel::top("series_tools").show(ui, |ui| {
+        egui::Panel::top("series_tools").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("‹ Back to results").clicked() {
                     self.view = View::Browse;
@@ -376,7 +429,7 @@ impl App {
         let mut queue = Vec::new();
         let mut cancels = Vec::new();
 
-        egui::Panel::left("series_info").default_size(320.0).show(ui, |ui| {
+        egui::Panel::left("series_info").default_size(320.0).frame(crate::sortbar::toolbar_frame(ui).inner_margin(12)).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(260.0, 390.0), Sense::hover());
                 self.paint_cover(ui, &series.cover, rect);
@@ -495,5 +548,39 @@ mod tests {
         assert_eq!(per_page_for(vec2(1280.0, 800.0)), 8 * 3);
         assert_eq!(per_page_for(vec2(1920.0, 1100.0)), 12 * 4);
         assert_eq!(per_page_for(vec2(100.0, 50.0)), 1);
+    }
+
+    #[test]
+    fn open_ended_pages_append() {
+        let item = |u: &str| sources::Listing { url: u.into(), ..Default::default() };
+        let page = |urls: &[&str], total| Ok(ListPage { items: urls.iter().map(|u| item(u)).collect(), total_pages: total, open_ended: true });
+        let mut b = BrowseState { page: 1, req: 1, ..Default::default() };
+        b.on_listing(1, page(&["a", "b"], 2));
+        assert!(b.has_more());
+
+        // Next page: appended, duplicates dropped; a short page ends the list.
+        b.page = 2;
+        b.appending = true;
+        b.req = 2;
+        b.on_listing(2, page(&["b", "c"], 2));
+        let urls = |b: &BrowseState| b.listing.as_ref().unwrap().as_ref().unwrap().items.iter().map(|i| i.url.clone()).collect::<Vec<_>>();
+        assert_eq!(urls(&b), ["a", "b", "c"]);
+        assert!(!b.has_more());
+
+        // A stale reply is ignored; a failed "load more" keeps the list and stops paging.
+        b.on_listing(1, page(&["x"], 9));
+        assert_eq!(urls(&b), ["a", "b", "c"]);
+        b.listing.as_mut().unwrap().as_mut().unwrap().total_pages = 3;
+        b.page = 3;
+        b.req = 3;
+        b.on_listing(3, Err("timeout".into()));
+        assert_eq!(urls(&b), ["a", "b", "c"]);
+        assert!(!b.has_more());
+
+        // A fresh (non-appending) load replaces.
+        b.appending = false;
+        b.req = 4;
+        b.on_listing(4, page(&["z"], 1));
+        assert_eq!(urls(&b), ["z"]);
     }
 }

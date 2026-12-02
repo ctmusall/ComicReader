@@ -35,25 +35,30 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --release --locked
 
-      - name: Package (Windows)
+      - name: Package (Windows) - installer and portable zip
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          ./build-windows.ps1
+          Copy-Item dist/windows/ComicReader-setup-x64.exe ComicReader-${{ matrix.name }}-setup.exe
           New-Item -ItemType Directory pkg | Out-Null
-          Copy-Item target/release/ComicReader.exe, README.md pkg/
+          Copy-Item dist/windows/app/*, README.md pkg/
           Compress-Archive -Path pkg/* -DestinationPath ComicReader-${{ matrix.name }}.zip
 
-      - name: Package (Linux)
+      - name: Package (Linux) - binary, pdfium, install.sh
         if: runner.os == 'Linux'
         run: |
-          mkdir pkg
-          cp target/release/ComicReader README.md pkg/
-          tar -czf ComicReader-${{ matrix.name }}.tar.gz -C pkg .
+          mkdir -p pkg/ComicReader pdfium
+          curl -sSfL https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-linux-x64.tgz | tar -xz -C pdfium
+          cp target/release/ComicReader README.md assets/icon.png installer/linux/install.sh installer/linux/comicreader.desktop pdfium/lib/libpdfium.so pkg/ComicReader/
+          chmod +x pkg/ComicReader/ComicReader pkg/ComicReader/install.sh
+          tar -czf ComicReader-${{ matrix.name }}.tar.gz -C pkg ComicReader
 
       - uses: actions/upload-artifact@v4
         with:
           name: ComicReader-${{ matrix.name }}
-          path: ComicReader-${{ matrix.name }}.*
+          path: ComicReader-${{ matrix.name }}*
 
   android:
     runs-on: ubuntu-latest

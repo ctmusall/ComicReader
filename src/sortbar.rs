@@ -28,6 +28,40 @@ pub fn filter_box(ui: &mut egui::Ui, text: &mut String, hint: &str) -> bool {
     changed
 }
 
+/// Card fill: one step up from the window background, so grouped content reads as a surface.
+pub fn card_fill(ui: &egui::Ui) -> egui::Color32 {
+    if ui.visuals().dark_mode { egui::Color32::from_gray(36) } else { egui::Color32::WHITE }
+}
+
+/// A raised, rounded surface that groups related controls or information. Fills the available width.
+pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::NONE
+        .fill(card_fill(ui))
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(8)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// A card with a heading line.
+pub fn titled_card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    card(ui, |ui| {
+        let size = egui::TextStyle::Body.resolve(ui.style()).size + 2.0;
+        ui.label(egui::RichText::new(title).strong().size(size));
+        ui.add_space(4.0);
+        add(ui)
+    })
+}
+
+/// Frame for a view's toolbar panel: card-colored strip with even padding.
+pub fn toolbar_frame(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::NONE.fill(card_fill(ui)).inner_margin(egui::Margin::symmetric(12, 8))
+}
+
 /// Apply a descending flag to an ascending comparison.
 pub fn dir(o: Ordering, desc: bool) -> Ordering {
     if desc { o.reverse() } else { o }

@@ -326,33 +326,44 @@ impl Db {
         let _ = self.0.execute("UPDATE comics SET page_count=? WHERE id=?", params![n as i64, id]);
     }
 
-    /// Save edited metadata. Series fields go to the comic's series (created/renamed as needed).
+    /// Save edited metadata. The comic joins the series with that title (a Metron-linked one first);
+    /// only a series this comic has to itself is renamed. Renaming a whole series is `update_series`.
     pub fn update_comic(&self, c: &Comic) -> rusqlite::Result<()> {
-        let series_id = if c.series.trim().is_empty() {
+        let title = c.series.trim();
+        let series_id = if title.is_empty() {
             None
         } else {
-            match c.series_id {
-                Some(id) => {
-                    self.0.execute(
-                        "UPDATE series SET title=?2, publisher=?3, year=?4, genres=?5 WHERE id=?1",
-                        params![id, c.series, c.publisher, c.year, c.genres],
-                    )?;
-                    Some(id)
+            let existing: Option<i64> = self
+                .0
+                .query_row("SELECT id FROM series WHERE title=? COLLATE NOCASE ORDER BY metron_id IS NULL, id LIMIT 1", [title], |r| r.get(0))
+                .optional()?;
+            let alone = |id: i64| -> rusqlite::Result<bool> {
+                self.0.query_row("SELECT COUNT(*) = 0 FROM comics WHERE series_id=?1 AND id<>?2", params![id, c.id], |r| r.get(0))
+            };
+            let id = match (existing, c.series_id) {
+                (Some(id), _) => id,
+                (None, Some(own)) if alone(own)? => {
+                    self.0.execute("UPDATE series SET title=?2 WHERE id=?1", params![own, title])?;
+                    own
                 }
-                None => Some(self.upsert_series(&SeriesMeta {
-                    title: c.series.clone(),
-                    publisher: c.publisher.clone(),
-                    year: c.year.clone(),
-                    genres: c.genres.clone(),
-                    ..Default::default()
-                })?),
-            }
+                (None, _) => {
+                    self.0.execute("INSERT INTO series(title) VALUES (?)", [title])?;
+                    self.0.last_insert_rowid()
+                }
+            };
+            self.0.execute("UPDATE series SET publisher=?2, year=?3, genres=?4 WHERE id=?1", params![id, c.publisher, c.year, c.genres])?;
+            Some(id)
         };
         self.0.execute(
             "UPDATE comics SET series_id=?2, number=?3, title=?4, writer=?5, penciller=?6, summary=?7 WHERE id=?1",
             params![c.id, series_id, c.number, c.title, c.writer, c.penciller, c.summary],
         )?;
+        self.drop_empty_series();
         Ok(())
+    }
+
+    fn drop_empty_series(&self) {
+        let _ = self.0.execute("DELETE FROM series WHERE id NOT IN (SELECT DISTINCT series_id FROM comics WHERE series_id IS NOT NULL)", []);
     }
 
     /// Series-level fields of a library series.
@@ -389,7 +400,7 @@ impl Db {
 
     pub fn remove_comic(&self, id: i64) {
         let _ = self.0.execute("DELETE FROM comics WHERE id=?", [id]);
-        let _ = self.0.execute("DELETE FROM series WHERE id NOT IN (SELECT DISTINCT series_id FROM comics WHERE series_id IS NOT NULL)", []);
+        self.drop_empty_series();
     }
 
     /// Library comic downloaded from a source issue (key "source:issue id"), if any.
@@ -456,6 +467,44 @@ mod tests {
         assert_eq!(db.series_meta(sid).unwrap().description, "Space opera.");
         db.fill_series_creators(sid, "BKV", "", false).unwrap();
         assert_eq!(db.comics().unwrap().iter().filter(|c| c.writer == "BKV").count(), 2, "overwrite when asked");
+    }
+
+    #[test]
+    fn editing_series_joins_the_linked_series() {
+        let db = Db::memory().unwrap();
+        let linked = db.upsert_series(&SeriesMeta { title: "Teenage Mutant Ninja Turtles".into(), source: "getcomics".into(), ..Default::default() }).unwrap();
+        db.link_series(linked, 42);
+        db.add_comic(Some(linked), &ComicInfo { number: "2".into(), title: "TMNT #2".into(), ..Default::default() }, "C:/t2.cbz", "cbz", None).unwrap();
+        // A file imported from disk lands in its own series, whatever its file name said.
+        let own = db.upsert_series(&SeriesMeta { title: "TMNT".into(), ..Default::default() }).unwrap();
+        let id = db.add_comic(Some(own), &ComicInfo { number: "1".into(), title: "TMNT 001".into(), ..Default::default() }, "C:/t1.cbr", "cbr", None).unwrap();
+
+        let mut c = db.comics().unwrap().into_iter().find(|c| c.id == id).unwrap();
+        c.series = "teenage mutant ninja turtles".into();
+        db.update_comic(&c).unwrap();
+
+        let c = db.comics().unwrap().into_iter().find(|c| c.id == id).unwrap();
+        assert_eq!((c.series_id, c.series_metron_id), (Some(linked), Some(42)), "moved into the linked series");
+        assert!(db.series_meta(own).is_none(), "the emptied series is removed");
+    }
+
+    #[test]
+    fn editing_series_of_a_shared_series_moves_only_that_comic() {
+        let db = Db::memory().unwrap();
+        let sid = db.upsert_series(&SeriesMeta { title: "Saga".into(), ..Default::default() }).unwrap();
+        let a = db.add_comic(Some(sid), &ComicInfo { title: "Saga #1".into(), ..Default::default() }, "C:/a.cbz", "cbz", None).unwrap();
+        db.add_comic(Some(sid), &ComicInfo { title: "Saga #2".into(), ..Default::default() }, "C:/b.cbz", "cbz", None).unwrap();
+        let mut c = db.comics().unwrap().into_iter().find(|c| c.id == a).unwrap();
+        c.series = "Paper Girls".into();
+        db.update_comic(&c).unwrap();
+        let series: Vec<String> = db.comics().unwrap().into_iter().map(|c| c.series).collect();
+        assert_eq!(series, ["Paper Girls", "Saga"]);
+        // Alone in its series now: a rename keeps the row.
+        let mut c = db.comics().unwrap().into_iter().find(|c| c.id == a).unwrap();
+        let before = c.series_id;
+        c.series = "Paper Girls (2015)".into();
+        db.update_comic(&c).unwrap();
+        assert_eq!(db.comics().unwrap().into_iter().find(|c| c.id == a).unwrap().series_id, before);
     }
 
     #[test]

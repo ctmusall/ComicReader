@@ -26,6 +26,7 @@ enum Action {
     Retry(String),
     Read(String),
     Forget(String),
+    ImportFile(String),
     CancelAll,
     ClearFinished,
 }
@@ -54,6 +55,7 @@ impl App {
         let mut actions = Vec::new();
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("Downloads");
+            ui.add_space(4.0);
             let active = self.downloads.iter().filter(|d| d.state.active()).count();
             ui.horizontal(|ui| {
                 ui.label(format!("{active} active · {} total", self.downloads.len()));
@@ -95,7 +97,7 @@ impl App {
             }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 for e in &rows {
-                    ui.horizontal(|ui| {
+                    crate::sortbar::card(ui, |ui| ui.horizontal(|ui| {
                         let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 60.0), egui::Sense::hover());
                         self.paint_cover(ui, &e.series.cover, rect);
                         ui.vertical(|ui| {
@@ -136,6 +138,10 @@ impl App {
                                     if ui.button("Remove from list").clicked() {
                                         actions.push(Action::Forget(key.clone()));
                                     }
+                                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                    if ui.button("Import file…").on_hover_text("Downloaded it yourself? Pick the file and it counts as this issue").clicked() {
+                                        actions.push(Action::ImportFile(key.clone()));
+                                    }
                                     if ui.button("Retry").clicked() {
                                         actions.push(Action::Retry(key));
                                     }
@@ -145,6 +151,10 @@ impl App {
                                     if ui.button("Remove from list").clicked() {
                                         actions.push(Action::Forget(key.clone()));
                                     }
+                                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                    if ui.button("Import file…").on_hover_text("Downloaded it yourself? Pick the file and it counts as this issue").clicked() {
+                                        actions.push(Action::ImportFile(key.clone()));
+                                    }
                                     if ui.button("Retry").clicked() {
                                         actions.push(Action::Retry(key));
                                     }
@@ -152,8 +162,8 @@ impl App {
                                 }
                             }
                         });
-                    });
-                    ui.separator();
+                    }));
+                    ui.add_space(6.0);
                 }
             });
         });
@@ -177,6 +187,14 @@ impl App {
                     if let Some(id) = self.db.comic_by_source_key(&k) {
                         self.open_comic(&ctx, id);
                     }
+                }
+                Action::ImportFile(k) => {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    if let Some(e) = self.downloads.iter().find(|e| e.key == k).cloned() {
+                        self.import_for_issue(&ctx, e.series, e.issue, e.metron);
+                    }
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    let _ = k;
                 }
                 Action::Forget(k) => self.downloads.retain(|e| e.key != k),
                 Action::ClearFinished => self.downloads.retain(|e| e.state.active()),

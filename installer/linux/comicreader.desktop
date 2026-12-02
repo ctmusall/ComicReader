@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ComicReader
+GenericName=Comic Book Reader
+Comment=Read and manage comics and manga
+Exec=ComicReader %f
+Icon=comicreader
+Terminal=false
+Categories=Graphics;Viewer;
+MimeType=application/vnd.comicbook+zip;application/x-cbz;application/vnd.comicbook-rar;application/x-cbr;application/pdf;application/epub+zip;
+StartupWMClass=comicreader

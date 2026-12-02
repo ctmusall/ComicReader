@@ -93,6 +93,8 @@ enum View {
     Series,
     Pulls,
     MetronSeries(i64),
+    /// Full-page details of one library comic.
+    Comic(i64),
     Lists,
     Downloads,
     Reader,
@@ -281,6 +283,7 @@ impl App {
     fn state_key(&self) -> String {
         let view = match self.view {
             View::MetronSeries(id) => format!("MetronSeries:{id}"),
+            View::Comic(id) => format!("Comic:{id}"),
             View::Series => "Browse".into(), // the browsed series page isn't kept
             v => format!("{v:?}"),
         };
@@ -300,7 +303,11 @@ impl App {
             "Downloads" => View::Downloads,
             "Settings" => View::Settings,
             "Reader" if self.reader.is_some() => View::Reader,
-            v => v.strip_prefix("MetronSeries:").and_then(|id| id.parse().ok()).map_or(View::Library, View::MetronSeries),
+            v => match v.split_once(':') {
+                Some(("MetronSeries", id)) => id.parse().map_or(View::Library, View::MetronSeries),
+                Some(("Comic", id)) => id.parse().map_or(View::Library, View::Comic),
+                _ => View::Library,
+            },
         };
         self.saved_state = self.state_key();
     }
@@ -376,6 +383,16 @@ impl App {
     fn add_imported(&mut self, item: ImportItem, dl: Option<Box<DownloadContext>>) {
         let path = item.path.to_string_lossy().into_owned();
         if self.db.has_path(&path) {
+            // Already in the library (e.g. imported before): just link it to the issue it stands in for.
+            if let Some((ms, mi)) = dl.as_ref().and_then(|d| d.metron)
+                && let Some(c) = self.comics.iter().find(|c| c.path == path)
+            {
+                self.db.link_comic(c.id, mi);
+                if let Some(sid) = c.series_id {
+                    self.db.link_series(sid, ms);
+                }
+                self.comics_dirty = true;
+            }
             return;
         }
         let mut info = item.info.clone();
@@ -496,6 +513,38 @@ impl App {
         self.queue_download_linked(series, issue, metron);
     }
 
+    /// A file the user got elsewhere (browser, another host) stands in for this issue: copied into the
+    /// library and linked exactly like a finished download.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn import_for_issue(&mut self, ctx: &egui::Context, series: SeriesInfo, issue: Issue, metron: Option<(i64, i64)>) {
+        let Some(src) = rfd::FileDialog::new().add_filter("Comics", formats::BOOK_EXTS).set_title(format!("File for {}", issue.title)).pick_file() else {
+            return;
+        };
+        let dir = self.lib_dir.join(sources::download::sanitize(&series.title));
+        let dest = dir.join(src.file_name().unwrap_or_default());
+        let copied = if src.starts_with(&self.lib_dir) {
+            Ok(src.clone())
+        } else {
+            std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(&src, &dest)).map(|_| dest)
+        };
+        let path = match copied {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = format!("Could not copy {}: {e}", src.display());
+                return;
+            }
+        };
+        let key = dl_key(&series, &issue);
+        self.downloads.retain(|e| e.key != key);
+        self.downloads.push(DlEntry { key, series: series.clone(), issue: issue.clone(), metron, state: DlState::Running(0, 0) });
+        self.status = format!("Importing {}…", issue.title);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Imported(import::scan(&path), Some(Box::new(DownloadContext { series, issue, metron }))));
+            ctx.request_repaint();
+        });
+    }
+
     /// Queue a download; `metron` links the resulting comic to a Metron series/issue.
     fn queue_download_linked(&mut self, series: &SeriesInfo, issue: &Issue, metron: Option<(i64, i64)>) {
         let Some(source) = sources::by_id(&series.source) else { return };
@@ -541,46 +590,89 @@ impl App {
                 let d = egui::Style::default();
                 s.spacing = d.spacing.clone();
                 s.text_styles = d.text_styles.clone();
+                s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+                s.spacing.button_padding = egui::vec2(8.0, 4.0);
+                s.spacing.window_margin = egui::Margin::same(12);
+                s.spacing.interact_size.y = 24.0;
             }
         });
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("top").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.view, View::Library, "Library");
-                let browsing = matches!(self.view, View::Browse | View::Series);
-                if ui.selectable_label(browsing, "Browse").clicked() {
-                    self.view = if self.browse.series.is_some() && self.view == View::Browse { View::Series } else { View::Browse };
-                }
-                let tracking = matches!(self.view, View::Pulls | View::MetronSeries(_));
-                if ui.selectable_label(tracking, "Pulls").clicked() {
-                    self.view = View::Pulls;
-                }
-                ui.selectable_value(&mut self.view, View::Lists, "Lists");
-                ui.selectable_value(&mut self.view, View::Settings, "Settings");
-                if self.reader.is_some() && ui.selectable_label(false, "Resume reading").clicked() {
-                    self.view = View::Reader;
-                }
-                let label = if self.fullscreen { "Exit full screen" } else { "Full screen" };
-                if ui.button(label).on_hover_text("F11").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!self.fullscreen));
-                }
-                ui.separator();
-                let active = self.downloads.iter().filter(|d| d.state.active()).count();
-                let label = if active > 0 { format!("Downloads ({active})") } else { "Downloads".into() };
-                ui.selectable_value(&mut self.view, View::Downloads, label);
-                if active > 0 {
-                    ui.spinner();
-                }
-                if self.importing {
-                    ui.spinner();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    /// Main navigation: a left rail on wide windows, a wrapped strip along the top on narrow ones (phones).
+    fn nav(&mut self, ui: &mut egui::Ui) {
+        let narrow = ui.ctx().content_rect().width() < 700.0;
+        let frame = sortbar::toolbar_frame(ui);
+        if narrow {
+            egui::Panel::top("nav").frame(frame).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| self.nav_items(ui, false));
+                if !self.status.is_empty() {
                     ui.add(egui::Label::new(egui::RichText::new(&self.status).weak()).truncate());
+                }
+            });
+        } else {
+            egui::Panel::left("nav").resizable(false).exact_size(176.0).frame(frame.inner_margin(10)).show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("ComicReader").strong().size(17.0));
+                ui.add_space(10.0);
+                self.nav_items(ui, true);
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    if !self.status.is_empty() {
+                        ui.add(egui::Label::new(egui::RichText::new(&self.status).weak().small()).wrap());
+                    }
                 });
             });
-        });
+        }
+    }
+
+    fn nav_items(&mut self, ui: &mut egui::Ui, rail: bool) {
+        let active = self.downloads.iter().filter(|d| d.state.active()).count();
+        let width = if rail { ui.available_width() } else { 0.0 };
+        let item = |ui: &mut egui::Ui, selected: bool, label: &str, badge: String| {
+            let b = egui::Button::selectable(selected, label).right_text(badge).min_size(egui::vec2(width, if rail { 32.0 } else { 0.0 }));
+            ui.add(b).clicked()
+        };
+        let v = self.view;
+        let before = v;
+        if item(ui, matches!(v, View::Library | View::Comic(_)), "Library", String::new()) {
+            self.view = View::Library;
+        }
+        if item(ui, matches!(v, View::Browse | View::Series), "Browse", String::new()) {
+            self.view = if self.browse.series.is_some() && v == View::Browse { View::Series } else { View::Browse };
+        }
+        if item(ui, matches!(v, View::Pulls | View::MetronSeries(_)), "Pulls", String::new()) {
+            self.view = View::Pulls;
+        }
+        if item(ui, v == View::Lists, "Lists", String::new()) {
+            self.view = View::Lists;
+        }
+        if item(ui, v == View::Downloads, "Downloads", if active > 0 { active.to_string() } else { String::new() }) {
+            self.view = View::Downloads;
+        }
+        if item(ui, v == View::Settings, "Settings", String::new()) {
+            self.view = View::Settings;
+        }
+        if rail {
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(4.0);
+        }
+        if self.reader.is_some() && item(ui, false, "Resume reading", String::new()) {
+            self.view = View::Reader;
+        }
+        let label = if self.fullscreen { "Exit full screen" } else { "Full screen" };
+        if item(ui, false, label, "F11".into()) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!self.fullscreen));
+        }
+        if active > 0 || self.importing {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak(if self.importing { "Importing…" } else { "Downloading…" });
+            });
+        }
+        if self.view != before {
+            // A half-finished link search doesn't follow you to other pages.
+            self.pulls.linking = None;
+        }
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -593,128 +685,146 @@ impl App {
         {
             ui.heading("Settings");
             ui.add_space(8.0);
-            egui::Grid::new("settings").num_columns(2).spacing([16.0, 12.0]).show(ui, |ui| {
-                ui.label("Library folder (downloads go here)");
-                ui.horizontal(|ui| {
-                    ui.monospace(self.lib_dir.display().to_string());
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    if ui.button("Change…").clicked()
-                        && let Some(dir) = rfd::FileDialog::new().set_directory(&self.lib_dir).pick_folder()
-                    {
-                        self.lib_dir = dir;
-                        self.db.set_setting("library_dir", &self.lib_dir.to_string_lossy());
-                    }
-                });
-                ui.end_row();
+            sortbar::titled_card(ui, "Library", |ui| {
+                egui::Grid::new("set_library").num_columns(2).spacing([24.0, 10.0]).min_col_width(170.0).show(ui, |ui| {
+                    ui.label("Library folder (downloads go here)");
+                    ui.horizontal(|ui| {
+                        ui.monospace(self.lib_dir.display().to_string());
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        if ui.button("Change…").clicked()
+                            && let Some(dir) = rfd::FileDialog::new().set_directory(&self.lib_dir).pick_folder()
+                        {
+                            self.lib_dir = dir;
+                            self.db.set_setting("library_dir", &self.lib_dir.to_string_lossy());
+                        }
+                    });
+                    ui.end_row();
 
-                #[cfg(target_os = "android")]
-                {
-                    ui.label("Storage access");
-                    if android::has_storage_access() {
-                        ui.label("Granted");
-                    } else if ui.button("Grant \"All files access\"").on_hover_text("Needed to read and download into the Comics folder").clicked()
-                        && let Err(e) = android::request_storage_access()
+                    #[cfg(target_os = "android")]
                     {
-                        self.status = format!("Could not open the permission page: {e}");
+                        ui.label("Storage access");
+                        if android::has_storage_access() {
+                            ui.label("Granted");
+                        } else if ui.button("Grant \"All files access\"").on_hover_text("Needed to read and download into the Comics folder").clicked()
+                            && let Err(e) = android::request_storage_access()
+                        {
+                            self.status = format!("Could not open the permission page: {e}");
+                        }
+                        ui.end_row();
+                    }
+
+                    ui.label("Data folder");
+                    ui.monospace(app_dir().display().to_string());
+                    ui.end_row();
+                });
+            });
+            ui.add_space(10.0);
+            sortbar::titled_card(ui, "Display", |ui| {
+                egui::Grid::new("set_display").num_columns(2).spacing([24.0, 10.0]).min_col_width(170.0).show(ui, |ui| {
+                    ui.label("Touch mode");
+                    ui.horizontal(|ui| {
+                        let before = self.touch_mode;
+                        ui.selectable_value(&mut self.touch_mode, TouchMode::Auto, "Auto");
+                        ui.selectable_value(&mut self.touch_mode, TouchMode::On, "On");
+                        ui.selectable_value(&mut self.touch_mode, TouchMode::Off, "Off");
+                        if before != self.touch_mode {
+                            self.db.set_setting("touch_mode", &format!("{:?}", self.touch_mode));
+                        }
+                    });
+                    ui.end_row();
+
+                });
+            });
+            ui.add_space(10.0);
+            sortbar::titled_card(ui, "Reader", |ui| {
+                egui::Grid::new("set_reader").num_columns(2).spacing([24.0, 10.0]).min_col_width(170.0).show(ui, |ui| {
+                    ui.label("Reader defaults");
+                    ui.horizontal_wrapped(|ui| {
+                        use reader::{Anim, Mode};
+                        let before = self.reader_settings.encode();
+                        let s = &mut self.reader_settings;
+                        ui.selectable_value(&mut s.mode, Mode::Single, "Single");
+                        ui.selectable_value(&mut s.mode, Mode::Dual, "Dual");
+                        ui.selectable_value(&mut s.mode, Mode::DualCover, "Dual + cover");
+                        ui.separator();
+                        ui.checkbox(&mut s.rtl, "Right-to-left");
+                        ui.separator();
+                        ui.selectable_value(&mut s.anim, Anim::Curl, "Curl");
+                        ui.selectable_value(&mut s.anim, Anim::Slide, "Slide");
+                        ui.selectable_value(&mut s.anim, Anim::None, "No animation");
+                        ui.separator();
+                        ui.checkbox(&mut s.shadow, "Spine shadow");
+                        ui.separator();
+                        ui.label("Light:");
+                        ui.selectable_value(&mut s.ambience, reader::Ambience::Off, "Off");
+                        ui.selectable_value(&mut s.ambience, reader::Ambience::Beach, "Beach");
+                        ui.selectable_value(&mut s.ambience, reader::Ambience::Meadow, "Meadow");
+                        ui.selectable_value(&mut s.ambience, reader::Ambience::Woods, "Woods");
+                        ui.checkbox(&mut s.sound, "Ambient sound");
+                        if before != s.encode() {
+                            self.db.set_setting("reader", &s.encode());
+                            // The comic left open ("Resume reading") picks the change up too, keeping its reading direction.
+                            if let Some(r) = &mut self.reader {
+                                r.settings = reader::ReaderSettings { rtl: r.settings.rtl, ..*s };
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("PDF support");
+                    if formats::pdfium_available() {
+                        ui.label(format!("{} found", formats::PDFIUM_LIB));
+                    } else {
+                        ui.label(format!("{0} not found. Put {0} (from github.com/bblanchon/pdfium-binaries) next to the ComicReader executable.", formats::PDFIUM_LIB));
                     }
                     ui.end_row();
-                }
 
-                ui.label("Touch mode");
-                ui.horizontal(|ui| {
-                    let before = self.touch_mode;
-                    ui.selectable_value(&mut self.touch_mode, TouchMode::Auto, "Auto");
-                    ui.selectable_value(&mut self.touch_mode, TouchMode::On, "On");
-                    ui.selectable_value(&mut self.touch_mode, TouchMode::Off, "Off");
-                    if before != self.touch_mode {
-                        self.db.set_setting("touch_mode", &format!("{:?}", self.touch_mode));
-                    }
                 });
-                ui.end_row();
-
-                ui.label("Reader defaults");
-                ui.horizontal_wrapped(|ui| {
-                    use reader::{Anim, Mode};
-                    let before = self.reader_settings.encode();
-                    let s = &mut self.reader_settings;
-                    ui.selectable_value(&mut s.mode, Mode::Single, "Single");
-                    ui.selectable_value(&mut s.mode, Mode::Dual, "Dual");
-                    ui.selectable_value(&mut s.mode, Mode::DualCover, "Dual + cover");
-                    ui.separator();
-                    ui.checkbox(&mut s.rtl, "Right-to-left");
-                    ui.separator();
-                    ui.selectable_value(&mut s.anim, Anim::Curl, "Curl");
-                    ui.selectable_value(&mut s.anim, Anim::Slide, "Slide");
-                    ui.selectable_value(&mut s.anim, Anim::None, "No animation");
-                    ui.separator();
-                    ui.checkbox(&mut s.shadow, "Spine shadow");
-                    ui.separator();
-                    ui.label("Light:");
-                    ui.selectable_value(&mut s.ambience, reader::Ambience::Off, "Off");
-                    ui.selectable_value(&mut s.ambience, reader::Ambience::Beach, "Beach");
-                    ui.selectable_value(&mut s.ambience, reader::Ambience::Meadow, "Meadow");
-                    ui.selectable_value(&mut s.ambience, reader::Ambience::Woods, "Woods");
-                    ui.checkbox(&mut s.sound, "Ambient sound");
-                    if before != s.encode() {
-                        self.db.set_setting("reader", &s.encode());
-                        // The comic left open ("Resume reading") picks the change up too, keeping its reading direction.
-                        if let Some(r) = &mut self.reader {
-                            r.settings = reader::ReaderSettings { rtl: r.settings.rtl, ..*s };
-                        }
-                    }
-                });
-                ui.end_row();
-
-                ui.label("PDF support");
-                if formats::pdfium_available() {
-                    ui.label(format!("{} found", formats::PDFIUM_LIB));
-                } else {
-                    ui.label(format!("{0} not found. Put {0} (from github.com/bblanchon/pdfium-binaries) next to the ComicReader executable.", formats::PDFIUM_LIB));
-                }
-                ui.end_row();
-
-                ui.label("Metron API token");
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        let r = ui.add(egui::TextEdit::singleline(&mut self.metron_token).password(true).desired_width(320.0));
-                        if r.changed() {
-                            self.db.set_setting("metron_token", self.metron_token.trim());
-                        }
-                        // For touch (no Ctrl+V): replace the field with the clipboard contents.
-                        if ui.button("Paste").clicked() {
-                            self.metron_token.clear();
-                            r.request_focus();
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-                        }
-                        if !self.metron_token.is_empty() && ui.button("Clear").clicked() {
-                            self.metron_token.clear();
-                            self.db.set_setting("metron_token", "");
-                        }
-                        if ui.button("Get a token").clicked() {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab("https://metron.cloud/"));
-                        }
-                    });
-                    ui.weak("Free account at metron.cloud; the token is on your account page. Used for Pulls and series pages.");
-                });
-                ui.end_row();
-
-                ui.label("Pull list");
-                ui.vertical(|ui| {
-                    if ui.checkbox(&mut self.auto_download, "Automatically download new issues of pulled series (checked every 6 hours)").changed() {
-                        self.db.set_setting("auto_download", if self.auto_download { "true" } else { "false" });
-                    }
-                    ui.add_enabled_ui(self.auto_download, |ui| {
-                        if ui.checkbox(&mut self.auto_wanted, "Also auto-download issues on your want list").changed() {
-                            self.db.set_setting("auto_wanted", if self.auto_wanted { "true" } else { "false" });
-                        }
-                    });
-                });
-                ui.end_row();
-
-                ui.label("Data folder");
-                ui.monospace(app_dir().display().to_string());
-                ui.end_row();
             });
+            ui.add_space(10.0);
+            sortbar::titled_card(ui, "Tracking", |ui| {
+                egui::Grid::new("set_tracking").num_columns(2).spacing([24.0, 10.0]).min_col_width(170.0).show(ui, |ui| {
+                    ui.label("Metron API token");
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.metron_token).password(true).desired_width(320.0));
+                            if r.changed() {
+                                self.db.set_setting("metron_token", self.metron_token.trim());
+                            }
+                            // For touch (no Ctrl+V): replace the field with the clipboard contents.
+                            if ui.button("Paste").clicked() {
+                                self.metron_token.clear();
+                                r.request_focus();
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                            }
+                            if !self.metron_token.is_empty() && ui.button("Clear").clicked() {
+                                self.metron_token.clear();
+                                self.db.set_setting("metron_token", "");
+                            }
+                            if ui.button("Get a token").clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab("https://metron.cloud/"));
+                            }
+                        });
+                        ui.weak("Free account at metron.cloud; the token is on your account page. Used for Pulls and series pages.");
+                    });
+                    ui.end_row();
+
+                    ui.label("Pull list");
+                    ui.vertical(|ui| {
+                        if ui.checkbox(&mut self.auto_download, "Automatically download new issues of pulled series (checked every 6 hours)").changed() {
+                            self.db.set_setting("auto_download", if self.auto_download { "true" } else { "false" });
+                        }
+                        ui.add_enabled_ui(self.auto_download, |ui| {
+                            if ui.checkbox(&mut self.auto_wanted, "Also auto-download issues on your want list").changed() {
+                                self.db.set_setting("auto_wanted", if self.auto_wanted { "true" } else { "false" });
+                            }
+                        });
+                    });
+                    ui.end_row();
+
+                });
+            });
+            ui.add_space(10.0);
         }
     }
 }
@@ -783,14 +893,14 @@ impl eframe::App for App {
         }
 
         self.auto_tick(&ctx);
-        self.top_bar(ui);
-        self.link_dialog(&ctx);
+        self.nav(ui);
         match self.view {
             View::Library => self.library_ui(ui),
             View::Browse => self.browse_ui(ui),
             View::Series => self.series_ui(ui),
             View::Pulls => self.pulls_ui(ui),
             View::MetronSeries(id) => self.metron_series_ui(ui, id),
+            View::Comic(id) => self.comic_page_ui(ui, id),
             View::Lists => self.lists_ui(ui),
             View::Downloads => self.downloads_ui(ui),
             View::Settings => self.settings_ui(ui),

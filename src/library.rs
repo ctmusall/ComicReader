@@ -2,8 +2,8 @@
 
 use crate::db::Comic;
 use crate::lists::{add_to_list_menu, ListPick};
-use crate::sortbar::{dir, sort_bar};
-use crate::{app_dir, App};
+use crate::sortbar::{self, dir, sort_bar};
+use crate::{app_dir, App, View};
 use egui::{Color32, Rect, Sense, Vec2, pos2, vec2};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -161,7 +161,6 @@ pub struct LibraryState {
     group_by: GroupBy,
     /// Group currently opened (e.g. one series); `None` shows the list of groups.
     group: Option<String>,
-    selected: Option<i64>,
     edit: Option<Comic>,
     series_edit: Option<SeriesEdit>,
     write_to_file: bool,
@@ -217,7 +216,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let mut actions = Vec::new();
 
-        egui::Panel::top("lib_tools").show(ui, |ui| {
+        egui::Panel::top("lib_tools").frame(sortbar::toolbar_frame(ui)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.lib.search).hint_text("Search title, series, publisher, genre…").desired_width(260.0));
                 ui.separator();
@@ -270,88 +269,28 @@ impl App {
                     );
                 }
                 ui.separator();
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                if ui.button("Import files…").clicked()
-                    && let Some(files) = rfd::FileDialog::new()
-                        .add_filter("Comics", crate::formats::BOOK_EXTS)
-                        .pick_files()
-                {
-                    self.import_paths(files, &ctx);
-                }
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                if ui.button("Import folder…").clicked()
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.import_paths(crate::import::find_books(&dir), &ctx);
-                }
-                if ui.button("Rescan library folder").clicked() {
-                    let dir = self.lib_dir.clone();
-                    self.import_paths(crate::import::find_books(&dir), &ctx);
-                }
-            });
-        });
-
-        // Details panel for the selected comic: every context-menu action is also a button here.
-        if let Some(sel) = self.lib.selected.and_then(|id| self.comics.iter().find(|c| c.id == id).cloned()) {
-            egui::Panel::right("details").default_size(300.0).show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.heading(sel.display_title());
-                        if ui.button("Close").clicked() {
-                            self.lib.selected = None;
-                        }
-                    });
-                    if let Some(Some(tex)) = self.covers.get(&sel.id) {
-                        let size = tex.size_vec2() * (260.0 / tex.size_vec2().x).min(1.0);
-                        ui.image((tex.id(), size));
-                    }
-                    action_buttons(ui, &sel, &self.lists.cache, &mut actions);
-                    ui.separator();
-                    if let Some(r) = crate::pulls::stars(ui, self.db.mark("comic", sel.id).rating) {
-                        actions.push(Action::Rate(sel.id, r));
-                    }
-                    self.note_editor(ui, "comic", sel.id);
-                    ui.separator();
-                    egui::Grid::new("meta").num_columns(2).show(ui, |ui| {
-                        for (k, v) in [
-                            ("Series", &sel.series),
-                            ("Number", &sel.number),
-                            ("Publisher", &sel.publisher),
-                            ("Year", &sel.year),
-                            ("Writer", &sel.writer),
-                            ("Artist", &sel.penciller),
-                            ("Genres", &sel.genres),
-                            ("Format", &sel.format),
-                        ] {
-                            if !v.is_empty() {
-                                ui.label(k);
-                                ui.label(v.as_str());
-                                ui.end_row();
-                            }
-                        }
-                        ui.label("Progress");
-                        ui.label(if sel.read { "Read".to_string() } else { format!("Page {} / {}", sel.last_page + 1, sel.page_count) });
-                        ui.end_row();
-                    });
-                    if let Some(local) = sel.series_id
-                        && ui.button("Edit series…").on_hover_text("Publisher, year, genres, description, and writer/artist for every comic in the series").clicked()
+                ui.menu_button("Import", |ui| {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    if ui.button("Files…").clicked()
+                        && let Some(files) = rfd::FileDialog::new()
+                            .add_filter("Comics", crate::formats::BOOK_EXTS)
+                            .pick_files()
                     {
-                        actions.push(Action::EditSeries(local));
+                        self.import_paths(files, &ctx);
                     }
-                    if let Some(issue) = sel.metron_issue_id {
-                        ui.separator();
-                        ui.strong("Creators");
-                        self.credits_ui(ui, issue, sel.summary.is_empty());
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    if ui.button("Folder…").clicked()
+                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.import_paths(crate::import::find_books(&dir), &ctx);
                     }
-                    if !sel.summary.is_empty() {
-                        ui.separator();
-                        ui.label(&sel.summary);
+                    if ui.button("Rescan library folder").clicked() {
+                        let dir = self.lib_dir.clone();
+                        self.import_paths(crate::import::find_books(&dir), &ctx);
                     }
-                    ui.separator();
-                    ui.small(&sel.path);
                 });
             });
-        }
+        });
 
         egui::CentralPanel::default().show(ui, |ui| {
             let q = self.lib.search.to_lowercase();
@@ -397,12 +336,13 @@ impl App {
                             let unread = shown.iter().filter(|&&i| !self.comics[i].read).count();
                             ui.weak(format!("{} comics · {unread} unread", shown.len()));
                             // A series group links straight into the tracker (series page, pull list).
+                            // Same-named series can be several rows; an unlinked one needs the Link button.
                             if self.lib.group_by == GroupBy::Series
-                                && let Some(c) = shown.first().map(|&i| &self.comics[i])
+                                && let Some(c) = shown.iter().map(|&i| &self.comics[i]).min_by_key(|c| c.series_metron_id.is_some())
                             {
                                 ui.separator();
                                 if let Some(local) = c.series_id
-                                    && ui.button("Edit series…").on_hover_text("Publisher, year, genres, description, and writer/artist for its comics").clicked()
+                                    && ui.button("Edit series").on_hover_text("Publisher, year, genres, description, and writer/artist for its comics").clicked()
                                 {
                                     actions.push(Action::EditSeries(local));
                                 }
@@ -417,7 +357,7 @@ impl App {
                                         }
                                     }
                                     (None, Some(local))
-                                        if ui.button("Link to Metron…").on_hover_text("Find this series on Metron to track missing issues and pull it").clicked() =>
+                                        if ui.button("Link to Metron").on_hover_text("Find this series on Metron to track missing issues and pull it").clicked() =>
                                     {
                                         actions.push(Action::Link(local, c.series.clone()));
                                     }
@@ -425,6 +365,16 @@ impl App {
                                 }
                             }
                         });
+                        ui.add_space(4.0);
+                        if self.lib.group_by == GroupBy::Series {
+                            let ids: Vec<Option<i64>> = shown.iter().map(|&i| self.comics[i].series_id).collect();
+                            if self.lib.series_edit.as_ref().is_some_and(|e| ids.contains(&Some(e.id))) {
+                                self.series_edit_card(ui);
+                            }
+                            if self.pulls.linking.as_ref().is_some_and(|l| ids.contains(&Some(l.0))) {
+                                self.link_card(ui);
+                            }
+                        }
                         ui.separator();
                     }
                 }
@@ -478,14 +428,15 @@ impl App {
             });
         });
 
-        self.metadata_editor(&ctx);
-        self.series_editor(&ctx);
-        self.remove_dialog(&ctx);
+        self.lib_apply(&ctx, actions);
+    }
 
+    fn lib_apply(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
+        let ctx = ctx.clone();
         for a in actions {
             match a {
                 Action::Open(id) => self.open_comic(&ctx, id),
-                Action::Select(id) => self.lib.selected = Some(id),
+                Action::Select(id) => self.view = View::Comic(id),
                 Action::SetRead(id, r) => {
                     self.db.set_read(id, r);
                     self.comics_dirty = true;
@@ -493,6 +444,7 @@ impl App {
                 Action::Edit(id) => {
                     self.lib.edit = self.comics.iter().find(|c| c.id == id).cloned();
                     self.lib.write_to_file = false;
+                    self.view = View::Comic(id);
                 }
                 Action::ShowInFolder(id) => {
                     if let Some(c) = self.comics.iter().find(|c| c.id == id) {
@@ -505,11 +457,24 @@ impl App {
                         };
                     }
                 }
-                Action::Remove(id) => self.lib.confirm_remove = Some(id),
+                Action::Remove(id) => {
+                    self.lib.confirm_remove = Some(id);
+                    self.view = View::Comic(id);
+                }
                 Action::EditSeries(id) => self.start_series_edit(id),
                 Action::AddToList(pick, id) => self.add_to_list(pick, "comic", id),
                 Action::SeriesInfo(id) => self.open_metron_series(&ctx, id),
-                Action::Link(local, name) => self.start_link(&ctx, local, &name),
+                Action::Link(local, name) => {
+                    self.start_link(&ctx, local, &name);
+                    // The link card lives on the comic page and the series group page; from the plain grid, go to a comic page.
+                    let on_series_page = self.view == View::Library && self.lib.group_by == GroupBy::Series && self.lib.group.is_some();
+                    if self.view == View::Library
+                        && !on_series_page
+                        && let Some(id) = self.comics.iter().find(|c| c.series_id == Some(local)).map(|c| c.id)
+                    {
+                        self.view = View::Comic(id);
+                    }
+                }
                 Action::Pull(m, on) => {
                     self.db.set_pull(m, on);
                     self.status = if on { "Added to your pull list.".into() } else { "Removed from your pull list.".into() };
@@ -611,7 +576,6 @@ impl App {
         }
         let cover_rect = Rect::from_min_size(rect.min, vec2(CARD.x, COVER_H));
         let painter = ui.painter_at(rect);
-        let selected = self.lib.selected == Some(c.id);
         painter.rect_filled(cover_rect, 4.0, Color32::from_gray(40));
         if let Some(tex) = self.cover(ui.ctx(), c.id, loads) {
             let s = tex.size_vec2();
@@ -630,7 +594,7 @@ impl App {
             painter.rect_filled(bar, 0.0, Color32::from_black_alpha(160));
             painter.rect_filled(Rect::from_min_size(bar.min, vec2(CARD.x * frac, 5.0)), 0.0, Color32::from_rgb(70, 140, 230));
         }
-        if resp.hovered() || selected {
+        if resp.hovered() {
             painter.rect_stroke(cover_rect, 4.0, egui::Stroke::new(2.0, ui.visuals().selection.bg_fill), egui::StrokeKind::Inside);
         }
         let text_rect = Rect::from_min_max(pos2(rect.left(), cover_rect.bottom() + 4.0), rect.max);
@@ -652,13 +616,144 @@ impl App {
         });
     }
 
-    fn metadata_editor(&mut self, ctx: &egui::Context) {
+    /// Full-page details of one comic: cover on the left, cards on the right. Editing happens in place.
+    pub fn comic_page_ui(&mut self, ui: &mut egui::Ui, id: i64) {
+        let ctx = ui.ctx().clone();
+        let Some(c) = self.comics.iter().find(|c| c.id == id).cloned() else {
+            self.view = View::Library;
+            return;
+        };
+        let mut actions = Vec::new();
+        egui::Panel::top("comic_top").frame(sortbar::toolbar_frame(ui)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("‹ Library").clicked() {
+                    self.view = View::Library;
+                    self.lib.edit = None;
+                    self.lib.confirm_remove = None;
+                }
+                ui.add(egui::Label::new(egui::RichText::new(c.display_title()).heading()).truncate());
+            });
+        });
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.add_space(4.0);
+                if ui.available_width() >= 720.0 {
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(260.0);
+                            self.comic_cover_column(ui, &c, &mut actions);
+                        });
+                        ui.add_space(12.0);
+                        ui.vertical(|ui| self.comic_cards(ui, &c, &mut actions));
+                    });
+                } else {
+                    self.comic_cover_column(ui, &c, &mut actions);
+                    ui.add_space(8.0);
+                    self.comic_cards(ui, &c, &mut actions);
+                }
+            });
+        });
+        self.lib_apply(&ctx, actions);
+    }
+
+    fn comic_cover_column(&mut self, ui: &mut egui::Ui, c: &Comic, actions: &mut Vec<Action>) {
+        let w = ui.available_width().min(260.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, w * 1.5), Sense::click());
+        let mut loads = 0;
+        self.paint_comic_cover(ui, c.id, rect, &mut loads);
+        if resp.on_hover_text("Read").clicked() {
+            actions.push(Action::Open(c.id));
+        }
+        ui.add_space(6.0);
+        if c.read {
+            ui.colored_label(Color32::from_rgb(90, 180, 110), "Read");
+        } else if c.page_count > 0 {
+            let frac = if c.last_page > 0 { (c.last_page + 1) as f32 / c.page_count as f32 } else { 0.0 };
+            ui.add(egui::ProgressBar::new(frac).desired_width(w).text(format!("Page {} of {}", c.last_page + 1, c.page_count)));
+        }
+        if let Some(r) = crate::pulls::stars(ui, self.db.mark("comic", c.id).rating) {
+            actions.push(Action::Rate(c.id, r));
+        }
+    }
+
+    fn comic_cards(&mut self, ui: &mut egui::Ui, c: &Comic, actions: &mut Vec<Action>) {
+        let gap = 10.0;
+        if self.lib.confirm_remove == Some(c.id) {
+            self.remove_card(ui, c);
+            ui.add_space(gap);
+        }
+        let lists = self.lists.cache.clone();
+        sortbar::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| action_buttons(ui, c, &lists, actions));
+        });
+        ui.add_space(gap);
+
+        if self.lib.edit.as_ref().is_some_and(|e| e.id == c.id) {
+            self.edit_card(ui);
+        } else {
+            sortbar::titled_card(ui, "Details", |ui| {
+                egui::Grid::new("meta").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                    for (k, v) in [
+                        ("Series", &c.series),
+                        ("Number", &c.number),
+                        ("Title", &c.title),
+                        ("Publisher", &c.publisher),
+                        ("Year", &c.year),
+                        ("Writer", &c.writer),
+                        ("Artist", &c.penciller),
+                        ("Genres", &c.genres),
+                        ("Format", &c.format),
+                    ] {
+                        if !v.is_empty() {
+                            ui.weak(k);
+                            ui.label(v.as_str());
+                            ui.end_row();
+                        }
+                    }
+                });
+                if let Some(local) = c.series_id {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Edit series").on_hover_text("Publisher, year, genres, description, and writer/artist for every comic in the series").clicked() {
+                            actions.push(Action::EditSeries(local));
+                        }
+                    });
+                }
+            });
+        }
+        if c.series_id.is_some() && self.lib.series_edit.as_ref().is_some_and(|e| Some(e.id) == c.series_id) {
+            ui.add_space(gap);
+            self.series_edit_card(ui);
+        }
+        if c.series_id.is_some() && self.pulls.linking.as_ref().is_some_and(|l| Some(l.0) == c.series_id) {
+            ui.add_space(gap);
+            self.link_card(ui);
+        }
+        if !c.summary.is_empty() {
+            ui.add_space(gap);
+            sortbar::titled_card(ui, "Summary", |ui| ui.label(&c.summary));
+        }
+        if let Some(issue) = c.metron_issue_id {
+            ui.add_space(gap);
+            sortbar::titled_card(ui, "Creators", |ui| self.credits_ui(ui, issue, c.summary.is_empty()));
+        }
+        ui.add_space(gap);
+        sortbar::titled_card(ui, "Notes", |ui| self.note_editor(ui, "comic", c.id));
+        ui.add_space(gap);
+        sortbar::titled_card(ui, "File", |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&c.path).small().weak()).wrap());
+        });
+        ui.add_space(gap);
+    }
+
+    /// Metadata of the comic being edited, as fields in place of the Details card.
+    fn edit_card(&mut self, ui: &mut egui::Ui) {
         let Some(edit) = &mut self.lib.edit else { return };
-        let mut open = true;
-        let mut save = false;
+        let (mut save, mut cancel) = (false, false);
         let is_cbz = matches!(edit.format.as_str(), "cbz" | "zip");
-        egui::Window::new("Edit metadata").open(&mut open).collapsible(false).resizable(true).default_width(460f32.min(ctx.content_rect().width() - 16.0)).show(ctx, |ui| {
-            egui::Grid::new("edit").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+        sortbar::titled_card(ui, "Edit details", |ui| {
+            let w = (ui.available_width() - 110.0).clamp(160.0, 520.0);
+            egui::Grid::new("edit").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                 for (k, v) in [
                     ("Series", &mut edit.series),
                     ("Number", &mut edit.number),
@@ -669,17 +764,20 @@ impl App {
                     ("Artist", &mut edit.penciller),
                     ("Genres", &mut edit.genres),
                 ] {
-                    ui.label(k);
-                    ui.add(egui::TextEdit::singleline(v).desired_width(320.0));
+                    ui.weak(k);
+                    ui.add(egui::TextEdit::singleline(v).desired_width(w));
                     ui.end_row();
                 }
-                ui.label("Summary");
-                ui.add(egui::TextEdit::multiline(&mut edit.summary).desired_width(320.0).desired_rows(4));
+                ui.weak("Summary");
+                ui.add(egui::TextEdit::multiline(&mut edit.summary).desired_width(w).desired_rows(4));
                 ui.end_row();
             });
+            ui.weak("Typing the name of a series you already have moves this comic into it.");
             ui.add_enabled(is_cbz, egui::Checkbox::new(&mut self.lib.write_to_file, "Also write ComicInfo.xml into the CBZ file"));
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 save = ui.button("Save").clicked();
+                cancel = ui.button("Cancel").clicked();
             });
         });
         if save {
@@ -695,7 +793,7 @@ impl App {
             }
             self.comics_dirty = true;
             self.lib.edit = None;
-        } else if !open {
+        } else if cancel {
             self.lib.edit = None;
         }
     }
@@ -717,12 +815,13 @@ impl App {
         self.lib.series_edit = Some(SeriesEdit { id, meta, writer, artist, only_empty: true });
     }
 
-    fn series_editor(&mut self, ctx: &egui::Context) {
+    /// Inline series editor (shown on the series group page and the comic page).
+    fn series_edit_card(&mut self, ui: &mut egui::Ui) {
         let Some(edit) = &mut self.lib.series_edit else { return };
-        let mut open = true;
-        let mut save = false;
-        egui::Window::new("Edit series").open(&mut open).collapsible(false).resizable(true).default_width(460f32.min(ctx.content_rect().width() - 16.0)).show(ctx, |ui| {
-            egui::Grid::new("series_edit").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+        let (mut save, mut cancel) = (false, false);
+        sortbar::titled_card(ui, "Edit series", |ui| {
+            let w = (ui.available_width() - 110.0).clamp(160.0, 520.0);
+            egui::Grid::new("series_edit").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                 for (k, v) in [
                     ("Series", &mut edit.meta.title),
                     ("Publisher", &mut edit.meta.publisher),
@@ -731,16 +830,20 @@ impl App {
                     ("Writer", &mut edit.writer),
                     ("Artist", &mut edit.artist),
                 ] {
-                    ui.label(k);
-                    ui.add(egui::TextEdit::singleline(v).desired_width(320.0));
+                    ui.weak(k);
+                    ui.add(egui::TextEdit::singleline(v).desired_width(w));
                     ui.end_row();
                 }
-                ui.label("Description");
-                ui.add(egui::TextEdit::multiline(&mut edit.meta.description).desired_width(320.0).desired_rows(4));
+                ui.weak("Description");
+                ui.add(egui::TextEdit::multiline(&mut edit.meta.description).desired_width(w).desired_rows(4));
                 ui.end_row();
             });
             ui.checkbox(&mut edit.only_empty, "Writer/artist: only fill comics that don't have one yet");
-            save = ui.button("Save").clicked();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                save = ui.button("Save").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
         });
         if save {
             let SeriesEdit { id, meta, writer, artist, only_empty } = self.lib.series_edit.take().unwrap();
@@ -750,34 +853,37 @@ impl App {
                 Err(e) => format!("Save failed: {e}"),
             };
             self.comics_dirty = true;
-        } else if !open {
+        } else if cancel {
             self.lib.series_edit = None;
         }
     }
 
-    fn remove_dialog(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.lib.confirm_remove else { return };
-        let Some(c) = self.comics.iter().find(|c| c.id == id).cloned() else {
-            self.lib.confirm_remove = None;
-            return;
-        };
+    /// Inline remove confirmation at the top of the comic page.
+    fn remove_card(&mut self, ui: &mut egui::Ui, c: &Comic) {
         let mut choice = None;
-        egui::Modal::new(egui::Id::unique("remove")).show(ctx, |ui| {
-            ui.heading(format!("Remove {}?", c.display_title()));
-            ui.label("Removing from the library keeps the file on disk.");
-            ui.label("Deleting the file is permanent and cannot be undone.");
-            ui.horizontal(|ui| {
-                if ui.button("Remove from library").clicked() {
-                    choice = Some(false);
-                }
-                if ui.button(egui::RichText::new("Remove and delete file").color(Color32::from_rgb(230, 90, 80))).clicked() {
-                    choice = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    self.lib.confirm_remove = None;
-                }
+        egui::Frame::NONE
+            .fill(sortbar::card_fill(ui))
+            .stroke(egui::Stroke::new(1.0, Color32::from_rgb(200, 80, 70)))
+            .corner_radius(8)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(egui::RichText::new(format!("Remove {}?", c.display_title())).strong());
+                ui.label("Removing from the library keeps the file on disk.");
+                ui.label("Deleting the file is permanent and cannot be undone.");
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Remove from library").clicked() {
+                        choice = Some(false);
+                    }
+                    if ui.button(egui::RichText::new("Remove and delete file").color(Color32::from_rgb(230, 90, 80))).clicked() {
+                        choice = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.lib.confirm_remove = None;
+                    }
+                });
             });
-        });
         if let Some(delete_file) = choice {
             if delete_file {
                 let p = std::path::Path::new(&c.path);
@@ -786,13 +892,12 @@ impl App {
                     self.status = format!("Could not delete {}: {e}", c.path);
                 }
             }
+            let id = c.id;
             self.db.remove_comic(id);
             let _ = std::fs::remove_file(app_dir().join("covers").join(format!("{id}.jpg")));
             self.covers.remove(&id);
-            if self.lib.selected == Some(id) {
-                self.lib.selected = None;
-            }
             self.lib.confirm_remove = None;
+            self.view = View::Library;
             self.comics_dirty = true;
         }
     }
@@ -811,16 +916,16 @@ fn action_buttons(ui: &mut egui::Ui, c: &Comic, lists: &[(i64, String, i64)], ac
     } else {
         clicked(ui, "Mark as read", Action::SetRead(c.id, true));
     }
-    clicked(ui, "Edit metadata…", Action::Edit(c.id));
+    clicked(ui, "Edit metadata", Action::Edit(c.id));
     match (c.series_metron_id, c.series_id) {
         (Some(m), _) => clicked(ui, "Series info", Action::SeriesInfo(m)),
-        (None, Some(local)) => clicked(ui, "Link series to Metron…", Action::Link(local, c.series.clone())),
+        (None, Some(local)) => clicked(ui, "Link series to Metron", Action::Link(local, c.series.clone())),
         _ => {}
     }
     if !crate::MOBILE {
         clicked(ui, "Show in folder", Action::ShowInFolder(c.id));
     }
-    clicked(ui, "Remove…", Action::Remove(c.id));
+    clicked(ui, "Remove", Action::Remove(c.id));
     if let Some(pick) = add_to_list_menu(ui, lists) {
         actions.push(Action::AddToList(pick, c.id));
     }

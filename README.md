@@ -56,7 +56,9 @@ To use it, create a free account at metron.cloud and paste your API token into S
 
 ## Download
 
-Prebuilt Windows and Linux binaries are on the [Releases](https://github.com/ctmusall/ComicReader/releases) page.
+Prebuilt Windows and Linux binaries are on the [Releases](https://github.com/ctmusall/ComicReader/releases) page. On Windows, `ComicReader-windows-x64-setup.exe` installs it with Start menu and optional desktop shortcuts, PDF support included, and an optional "Open with" entry for comic files. It installs for the current user without asking for admin rights. The `.zip` is the portable version.
+
+On Linux, unpack `ComicReader-linux-x64.tar.gz` and run `ComicReader/install.sh`. It installs for the current user without root: the app (with `libpdfium.so` for PDFs) in `~/.local/share/comicreader-app`, a `ComicReader` command in `~/.local/bin`, and an applications-menu entry with the icon that also offers ComicReader for opening comic files. `install.sh --uninstall` removes it again, and both keep your library. Or skip the installer and run `ComicReader/ComicReader` straight from the folder.
 
 ## Building
 
@@ -67,6 +69,10 @@ cargo build --release
 ```
 
 The binary is `target/release/ComicReader` (`.exe` on Windows).
+
+### Windows installer
+
+`build-windows.ps1` builds the release, downloads `pdfium.dll`, and packages both with [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`) into `dist\windows\ComicReader-setup-x64.exe`. The installer script is `installer/ComicReader.iss`. The app icon is `assets/icon.ico`, embedded into the exe at build time, and `assets/make-icon.ps1` regenerates it.
 
 ### Linux
 
