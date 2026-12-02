@@ -354,6 +354,8 @@ impl App {
                                 let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
                                 let cover = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
                                 self.paint_cover(ui, &item.cover, cover);
+                                // Manga listings are whole series; comic posts are issues unless grouped into a series card.
+                                crate::sortbar::kind_badge(&ui.painter_at(cover), cover, manga || group.is_some());
                                 if resp.hovered() {
                                     ui.painter().rect_stroke(
                                         cover,
