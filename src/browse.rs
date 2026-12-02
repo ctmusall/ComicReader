@@ -320,6 +320,7 @@ impl App {
         let mut open = None;
         let mut open_group = None;
         let mut pull: Option<(String, String)> = None;
+        let mut see_series: Option<(String, String)> = None;
         let mut want_more = false;
         let grouped = self.browse.by_series && !self.browse.series_search && !manga;
         egui::CentralPanel::default().show(ui, |ui| {
@@ -394,7 +395,14 @@ impl App {
                                 ) {
                                     pull = Some((item.url.clone(), pull_title.clone()));
                                 }
-                                if resp.on_hover_text(&item.title).clicked() {
+                                let resp = resp.on_hover_text(&item.title);
+                                // Right-click or long-press (touch).
+                                resp.context_menu(|ui| {
+                                    if ui.button("Go to series").clicked() {
+                                        see_series = Some((item.url.clone(), pull_title.clone()));
+                                    }
+                                });
+                                if resp.clicked() {
                                     match group {
                                         Some(name) => open_group = Some(name.clone()),
                                         None => open = Some(item.url.clone()),
@@ -422,11 +430,15 @@ impl App {
         if let Some((url, title)) = pull {
             self.toggle_source_pull(&ctx, &url, &title, manga);
         }
+        if let Some((url, title)) = see_series {
+            self.open_source_series(&ctx, &url, &title, manga);
+        }
     }
 
     pub fn series_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut pull = None;
+        let mut see_series = None;
         let mut all_issues = None;
         egui::Panel::top("series_tools").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
             let title = self.browse.series.as_ref().map(|s| s.title.clone()).unwrap_or_default();
@@ -449,8 +461,13 @@ impl App {
                         let (on, busy) = self.source_pull_state(&s.url);
                         if busy {
                             ui.add_enabled(false, egui::Button::new("Finding…"));
-                        } else if crate::pulls::pull_button(ui, on).clicked() {
-                            pull = Some((s.url.clone(), s.title.clone(), s.source == "weebcentral"));
+                        } else {
+                            if ui.button("Go to series").on_hover_text("The series page: every issue, owned or missing").clicked() {
+                                see_series = Some((s.url.clone(), s.title.clone(), s.source == "weebcentral"));
+                            }
+                            if crate::pulls::pull_button(ui, on).clicked() {
+                                pull = Some((s.url.clone(), s.title.clone(), s.source == "weebcentral"));
+                            }
                         }
                     }
                     if self.browse.series_loading {
@@ -465,6 +482,9 @@ impl App {
         });
         if let Some((url, title, manga)) = pull {
             self.toggle_source_pull(&ctx, &url, &title, manga);
+        }
+        if let Some((url, title, manga)) = see_series {
+            self.open_source_series(&ctx, &url, &title, manga);
         }
         if let Some(name) = all_issues {
             self.browse_series_issues(&ctx, name);

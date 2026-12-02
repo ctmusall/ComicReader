@@ -275,6 +275,14 @@ fn pick_by_subtitle(results: &[(MSeries, String)], sub: &str, year: Option<i64>)
     pick_run(&same, year)
 }
 
+/// A fixed-width row cell with its content left-aligned and vertically centered.
+fn cell(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui) -> egui::Response) {
+    ui.allocate_ui_with_layout(vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_width(width);
+        add(ui);
+    });
+}
+
 /// Filled five-point star, drawn as a triangle fan (the default font has no star glyph).
 fn paint_star(painter: &egui::Painter, center: egui::Pos2, r: f32, color: Color32) {
     let mut mesh = egui::Mesh::default();
@@ -501,9 +509,13 @@ impl App {
                     }
                 }
             }
-            Msg::PullFound(url, res) => {
+            Msg::PullFound(url, open, res) => {
                 self.pulls.resolving.remove(&url);
                 match res {
+                    Ok(Some(s)) if open => {
+                        self.db.set_source_link(&url, s.id);
+                        self.open_metron_series(ctx, s.id);
+                    }
                     Ok(Some(s)) => {
                         self.db.set_source_link(&url, s.id);
                         self.db.set_pull(s.id, true);
@@ -1586,14 +1598,16 @@ impl App {
                             None if is_wanted => ("Wanted", Color32::from_rgb(230, 160, 70)),
                             None => ("Missing", Color32::from_rgb(230, 120, 100)),
                         };
-                        ui.add_sized([70.0, row_h - 4.0], egui::Label::new(egui::RichText::new(chip).color(color)));
+                        // Left-aligned fixed-width cells (add_sized centers text, so "Read" and "Missing" started at
+                        // different places).
+                        cell(ui, 70.0, row_h, |ui| ui.label(egui::RichText::new(chip).color(color)));
                         let selected = self.pulls.selected_issue == Some(is.id);
                         if ui.add_sized([90.0, 24.0], egui::Button::selectable(selected, is.short())).on_hover_text("Details and credits").clicked() {
                             acts.push(Act::SelectIssue(if selected { None } else { Some(is.id) }));
                         }
                         if !tiny {
                             // Fixed width: an issue without a date would shift the rest of its row.
-                            ui.add_sized([84.0, 24.0], egui::Label::new(egui::RichText::new(&is.store_date).weak()));
+                            cell(ui, 84.0, row_h, |ui| ui.weak(&is.store_date));
                         }
                         if !narrow && let Some(r) = stars(ui, self.db.mark("issue", is.id).rating) {
                             acts.push(Act::Rate("issue", is.id, r));
@@ -1755,8 +1769,22 @@ impl App {
             }
             return;
         }
+        self.find_source_series(ctx, url, title, manga, false);
+    }
+
+    /// Open the Metron/AniList page of a Browse series without pulling it.
+    pub fn open_source_series(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool) {
+        match self.db.source_link(url) {
+            Some(id) => self.open_metron_series(ctx, id),
+            None => self.find_source_series(ctx, url, title, manga, true),
+        }
+    }
+
+    /// Look a Browse series up on Metron (comics) or AniList (manga) in the background; the match is remembered
+    /// by URL, then pulled or opened.
+    fn find_source_series(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool, open: bool) {
         if !manga && self.metron_token.trim().is_empty() {
-            self.status = "Add your Metron API token in Settings to pull comics.".into();
+            self.status = "Add your Metron API token in Settings to see or pull comic series.".into();
             return;
         }
         if !self.pulls.resolving.insert(url.to_string()) {
@@ -1765,7 +1793,7 @@ impl App {
         let (url, name, year, token) = (url.to_string(), crate::sources::series_name(title), crate::sources::title_year(title), self.token());
         self.spawn(ctx, move || {
             if manga {
-                return Msg::PullFound(url, anilist::search_series(&name).map(|r| pick_series(&r, &name, year, true)));
+                return Msg::PullFound(url, open, anilist::search_series(&name).map(|r| pick_series(&r, &name, year, true)));
             }
             let res = metron::search_series(&token, &name).map(|r| pick_series(&r, &name, year, false));
             // Metron's name search is a substring match, so "Tales of X - Coastal Chaos" misses "Tales of X: Coastal Chaos"
@@ -1774,7 +1802,7 @@ impl App {
                 (Ok(None), Some(sub)) => metron::search_series(&token, sub).map(|r| pick_by_subtitle(&r, sub, year)),
                 (res, _) => res,
             };
-            Msg::PullFound(url, res)
+            Msg::PullFound(url, open, res)
         });
     }
 
