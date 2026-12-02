@@ -2,6 +2,15 @@
 
 use std::cmp::Ordering;
 
+/// Bottom-right corner of a cover: an open book for a single comic, a row of books for a series.
+/// Sits above the 5 px progress bar that library cards draw along the bottom edge.
+pub fn kind_badge(painter: &egui::Painter, cover: egui::Rect, series: bool) {
+    let badge = egui::Rect::from_min_size(cover.right_bottom() + egui::vec2(-28.0, -31.0), egui::vec2(22.0, 20.0));
+    painter.rect_filled(badge, 4.0, egui::Color32::from_black_alpha(170));
+    let icon = if series { "📚" } else { "📖" };
+    painter.text(badge.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(13.0), egui::Color32::WHITE);
+}
+
 /// "Sort: <field>" dropdown plus an Ascending/Descending toggle. Returns true when either changed.
 pub fn sort_bar<T: Copy + PartialEq>(ui: &mut egui::Ui, id: &str, options: &[(T, &str)], current: &mut T, desc: &mut bool) -> bool {
     let mut changed = false;

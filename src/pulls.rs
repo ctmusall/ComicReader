@@ -844,6 +844,7 @@ impl App {
                                     Rect::from_min_size(rect.min, vec2(card.x, cover_h));
                                 self.paint_cover(ui, cover, cover_rect);
                                 let painter = ui.painter_at(rect);
+                                crate::sortbar::kind_badge(&painter, cover_rect, true);
                                 let on = pulled.contains(&s.id);
                                 if on {
                                     painter.rect_stroke(
@@ -1116,6 +1117,7 @@ impl App {
         let cover = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
         self.paint_cover(ui, &is.image, cover);
         let painter = ui.painter_at(rect);
+        crate::sortbar::kind_badge(&painter, cover, false);
         let owned = self.owned.get(is);
         let badge = match owned {
             Some((_, true)) => Some(("Read", Color32::from_rgb(40, 140, 70))),

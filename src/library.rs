@@ -620,6 +620,7 @@ impl App {
                                     Color32::WHITE,
                                 );
                             }
+                            crate::sortbar::kind_badge(&painter, cover_rect, true);
                             if resp.hovered() {
                                 painter.rect_stroke(
                                     cover_rect,
@@ -728,6 +729,7 @@ impl App {
                 Color32::WHITE,
             );
         }
+        crate::sortbar::kind_badge(&painter, cover_rect, false);
         // Progress bar / read badge.
         if c.read {
             let badge =
