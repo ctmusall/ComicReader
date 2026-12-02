@@ -41,13 +41,13 @@ function New-IconBitmap([int]$size) {
     # Cover the tail's join so bubble and tail read as one shape.
     $g.FillEllipse([System.Drawing.Brushes]::White, 70 * $s, 120 * $s, 70 * $s, 50 * $s)
 
-    # "CR" lettering (dropped at tiny sizes, where it would only be noise).
+    # "PP" lettering (dropped at tiny sizes, where it would only be noise).
     if ($size -ge 32) {
         $font = New-Object System.Drawing.Font "Arial Black", (68 * $s), ([System.Drawing.FontStyle]::Bold), ([System.Drawing.GraphicsUnit]::Pixel)
         $fmt = New-Object System.Drawing.StringFormat
         $fmt.Alignment = "Center"; $fmt.LineAlignment = "Center"
         $brush = New-Object System.Drawing.SolidBrush $ink
-        $g.DrawString("CR", $font, $brush, [System.Drawing.RectangleF]::new(36 * $s, 50 * $s, 184 * $s, 130 * $s), $fmt)
+        $g.DrawString("PP", $font, $brush, [System.Drawing.RectangleF]::new(36 * $s, 50 * $s, 184 * $s, 130 * $s), $fmt)
     }
     $g.Dispose()
     return $bmp
@@ -56,7 +56,7 @@ function New-IconBitmap([int]$size) {
 $pngs = @()
 foreach ($size in 16, 24, 32, 48, 64, 128, 256) {
     $bmp = New-IconBitmap $size
-    $file = Join-Path $env:TEMP "comicreader-icon-$size.png"
+    $file = Join-Path $env:TEMP "panelpeeper-icon-$size.png"
     $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
     if ($size -eq 256) { Copy-Item $file (Join-Path $dir "icon.png") }
     $pngs += $file

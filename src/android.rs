@@ -10,12 +10,12 @@ use winit::platform::android::activity::AndroidApp;
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static APP: OnceLock<AndroidApp> = OnceLock::new();
 
-/// Sends `log` output (ours, eframe's, wgpu's) and panics to logcat under the tag "ComicReader".
+/// Sends `log` output (ours, eframe's, wgpu's) and panics to logcat under the tag "PanelPeeper".
 pub fn init_logging() {
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)
-            .with_tag("ComicReader"),
+            .with_tag("PanelPeeper"),
     );
     std::panic::set_hook(Box::new(|info| {
         log::error!(
@@ -175,7 +175,7 @@ pub fn set_reading(reading: bool) {
                     &[(&name).into()],
                 )?
                 .l()?;
-            let tag = env.new_string("ComicReader:reading")?;
+            let tag = env.new_string("PanelPeeper:reading")?;
             // SCREEN_BRIGHT_WAKE_LOCK | ON_AFTER_RELEASE
             let lock = env
                 .call_method(

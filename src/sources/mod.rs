@@ -102,7 +102,7 @@ pub(crate) fn client() -> &'static reqwest::blocking::Client {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         let builder = reqwest::blocking::Client::builder()
-            .user_agent(concat!("ComicReader/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("PanelPeeper/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15))
             .timeout(None);
         #[cfg(target_os = "android")]

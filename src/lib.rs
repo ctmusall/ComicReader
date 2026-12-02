@@ -42,7 +42,7 @@ pub fn run(mut options: eframe::NativeOptions, open: Option<PathBuf>) -> eframe:
         options.persistence_path = Some(app_dir().join("app.ron"));
     }
     eframe::run_native(
-        "ComicReader",
+        "Panel Peeper",
         options,
         Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, open)))),
     )
@@ -58,12 +58,12 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         ..Default::default()
     };
     if let Err(e) = run(options, None) {
-        eprintln!("ComicReader: {e}");
+        eprintln!("Panel Peeper: {e}");
     }
 }
 
-/// Per-user data folder: %APPDATA%\ComicReader on Windows, $XDG_DATA_HOME (or ~/.local/share)/ComicReader on Linux,
-/// Library/Application Support/ComicReader in the iOS app container, and the app's internal storage on Android.
+/// Per-user data folder: %APPDATA%\PanelPeeper on Windows, $XDG_DATA_HOME (or ~/.local/share)/PanelPeeper on Linux,
+/// Library/Application Support/PanelPeeper in the iOS app container, and the app's internal storage on Android.
 pub fn app_dir() -> PathBuf {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let base = if cfg!(windows) {
@@ -75,7 +75,13 @@ pub fn app_dir() -> PathBuf {
     } else {
         env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share")))
     };
-    let dir = base.unwrap_or_else(|| PathBuf::from(".")).join("ComicReader");
+    let base = base.unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("PanelPeeper");
+    // The app was called ComicReader before 0.7: carry its library over on first start.
+    let old = base.join("ComicReader");
+    if !dir.exists() && old.is_dir() {
+        let _ = std::fs::rename(&old, &dir);
+    }
     let _ = std::fs::create_dir_all(dir.join("covers"));
     let _ = std::fs::create_dir_all(dir.join("webcache"));
     dir
@@ -91,7 +97,7 @@ fn android_data_dir() -> Option<PathBuf> {
     None
 }
 
-/// iOS: the app's Documents folder, which the Files app shows under "On My iPhone > ComicReader".
+/// iOS: the app's Documents folder, which the Files app shows under "On My iPhone > Panel Peeper".
 /// Android: shared storage, so files copied there from a PC or file manager can be imported with "Rescan".
 fn default_library_dir() -> PathBuf {
     if cfg!(target_os = "android") {
@@ -171,8 +177,8 @@ impl DlState {
 fn friendly_error(e: &str, lib_dir: &std::path::Path) -> String {
     let l = e.to_lowercase();
     if l.contains("os error 13") || l.contains("permission denied") || l.contains("access is denied") {
-        let fix = if MOBILE { " Allow \"All files access\" for ComicReader in Android Settings, then retry." } else { " Pick another download folder in Settings, or check that folder's permissions." };
-        format!("Couldn't save the file: ComicReader isn't allowed to write to {}.{fix}", lib_dir.display())
+        let fix = if MOBILE { " Allow \"All files access\" for Panel Peeper in Android Settings, then retry." } else { " Pick another download folder in Settings, or check that folder's permissions." };
+        format!("Couldn't save the file: Panel Peeper isn't allowed to write to {}.{fix}", lib_dir.display())
     } else if l.contains("os error 28") || l.contains("no space") || l.contains("not enough space") {
         "Couldn't save the file: the device is out of storage space. Free some up and retry.".into()
     } else if l.contains("dns") || l.contains("failed to lookup") || l.contains("connection refused") || l.contains("error sending request") || l.contains("network is unreachable") {
@@ -637,10 +643,10 @@ impl App {
             ui.heading("Allow file access");
             ui.add_space(4.0);
             ui.label(format!(
-                "ComicReader saves downloads to {}, where your file manager and PC can see them. Android only lets apps write there with \"All files access\".",
+                "Panel Peeper saves downloads to {}, where your file manager and PC can see them. Android only lets apps write there with \"All files access\".",
                 self.lib_dir.display()
             ));
-            ui.label("Turn it on for ComicReader, come back, and start the download again.");
+            ui.label("Turn it on for Panel Peeper, come back, and start the download again.");
             ui.add_space(8.0);
             ui.horizontal(|ui| (ui.button("Open settings").clicked(), ui.button("Not now").clicked())).inner
         });
@@ -732,7 +738,7 @@ impl App {
                                     .sense(egui::Sense::click()),
                             );
                             if !collapsed {
-                                ui.label(egui::RichText::new("ComicReader").strong().size(16.0));
+                                ui.label(egui::RichText::new("Panel Peeper").strong().size(16.0));
                             }
                             r
                     };
@@ -1125,7 +1131,7 @@ impl App {
                     if formats::pdfium_available() {
                         ui.label(format!("{} found", formats::PDFIUM_LIB));
                     } else {
-                        ui.label(format!("{0} not found. Put {0} (from github.com/bblanchon/pdfium-binaries) next to the ComicReader executable.", formats::PDFIUM_LIB));
+                        ui.label(format!("{0} not found. Put {0} (from github.com/bblanchon/pdfium-binaries) next to the Panel Peeper executable.", formats::PDFIUM_LIB));
                     }
                     ui.end_row();
                 });

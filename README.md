@@ -1,4 +1,4 @@
-# ComicReader
+# Panel Peeper
 
 A comic book reader and library manager for Windows, Linux, Android and iOS, written in Rust with [egui](https://github.com/emilk/egui).
 
@@ -56,11 +56,11 @@ To use it, create a free account at metron.cloud and paste your API token into S
 
 ## Download
 
-Prebuilt Windows, Linux and Android builds are on the [Releases](https://github.com/ctmusall/ComicReader/releases) page. On Windows, `ComicReader-windows-x64-setup.exe` installs it with Start menu and optional desktop shortcuts, PDF support included, and an optional "Open with" entry for comic files. It installs for the current user without asking for admin rights. The `.zip` is the portable version.
+Prebuilt Windows, Linux and Android builds are on the [Releases](https://github.com/ctmusall/ComicReader/releases) page. On Windows, `PanelPeeper-windows-x64-setup.exe` installs it with Start menu and optional desktop shortcuts, PDF support included, and an optional "Open with" entry for comic files. It installs for the current user without asking for admin rights. The `.zip` is the portable version.
 
-On Linux, unpack `ComicReader-linux-x64.tar.gz` and run `ComicReader/install.sh`. It installs for the current user without root: the app (with `libpdfium.so` for PDFs) in `~/.local/share/comicreader-app`, a `ComicReader` command in `~/.local/bin`, and an applications-menu entry with the icon that also offers ComicReader for opening comic files. `install.sh --uninstall` removes it again, and both keep your library. Or skip the installer and run `ComicReader/ComicReader` straight from the folder.
+On Linux, unpack `PanelPeeper-linux-x64.tar.gz` and run `PanelPeeper/install.sh`. It installs for the current user without root: the app (with `libpdfium.so` for PDFs) in `~/.local/share/panelpeeper-app`, a `PanelPeeper` command in `~/.local/bin`, and an applications-menu entry with the icon that also offers Panel Peeper for opening comic files. `install.sh --uninstall` removes it again, and both keep your library. Or skip the installer and run `PanelPeeper/PanelPeeper` straight from the folder.
 
-On Android (11 or newer, arm64), install `ComicReader-android-arm64.apk` after allowing installs from your browser or file manager. Phones and upright tablets get a bottom tab bar; landscape tablets get the side menu.
+On Android (11 or newer, arm64), install `PanelPeeper-android-arm64.apk` after allowing installs from your browser or file manager. Phones and upright tablets get a bottom tab bar; landscape tablets get the side menu.
 
 ## Building
 
@@ -70,11 +70,11 @@ Requires Rust 1.88 or newer (edition 2024, let-chains) and a C/C++ compiler. SQL
 cargo build --release
 ```
 
-The binary is `target/release/ComicReader` (`.exe` on Windows).
+The binary is `target/release/PanelPeeper` (`.exe` on Windows).
 
 ### Windows installer
 
-`build-windows.ps1` builds the release, downloads `pdfium.dll`, and packages both with [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`) into `dist\windows\ComicReader-setup-x64.exe`. The installer script is `installer/ComicReader.iss`. The app icon is `assets/icon.ico`, embedded into the exe at build time, and `assets/make-icon.ps1` regenerates it.
+`build-windows.ps1` builds the release, downloads `pdfium.dll`, and packages both with [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`) into `dist\windows\PanelPeeper-setup-x64.exe`. The installer script is `installer/PanelPeeper.iss`. The app icon is `assets/icon.ico`, embedded into the exe at build time, and `assets/make-icon.ps1` regenerates it.
 
 ### Linux
 
@@ -87,7 +87,7 @@ On Windows you can build the Linux binary through WSL:
 .\build-linux.ps1 -Distro Ubuntu
 ```
 
-The output goes to `dist/linux/ComicReader`.
+The output goes to `dist/linux/PanelPeeper`.
 
 ### Android
 
@@ -97,11 +97,11 @@ cargo install cargo-ndk
 .\build-android.ps1
 ```
 
-Needs the Android NDK (`ANDROID_NDK_HOME`), the Android SDK with platform 35 (`ANDROID_HOME`), JDK 17+ and Gradle 8.9+ on `PATH`. The output is `dist/android/ComicReader.apk` (arm64, Android 11+). The script also downloads `libpdfium.so` for PDF support. `-Abis x86_64` builds for the Android emulator instead. On Windows the Rust part builds in WSL (`-Distro`, default Debian), which needs the Android targets, cargo-ndk and a Linux NDK there. Without `ANDROID_KEYSTORE` (plus `ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS`) the APK is signed with the debug key.
+Needs the Android NDK (`ANDROID_NDK_HOME`), the Android SDK with platform 35 (`ANDROID_HOME`), JDK 17+ and Gradle 8.9+ on `PATH`. The output is `dist/android/PanelPeeper.apk` (arm64, Android 11+). The script also downloads `libpdfium.so` for PDF support. `-Abis x86_64` builds for the Android emulator instead. On Windows the Rust part builds in WSL (`-Distro`, default Debian), which needs the Android targets, cargo-ndk and a Linux NDK there. Without `ANDROID_KEYSTORE` (plus `ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS`) the APK is signed with the debug key.
 
 ### iOS
 
-iOS builds need macOS. CI builds an unsigned `ComicReader-ios-arm64.ipa` (iOS 15+); install it with [AltStore](https://altstore.io/) or [Sideloadly](https://sideloadly.io/), which sign it with your Apple ID. PDFs are not supported on iOS yet.
+iOS builds need macOS. CI builds an unsigned `PanelPeeper-ios-arm64.ipa` (iOS 15+); install it with [AltStore](https://altstore.io/) or [Sideloadly](https://sideloadly.io/), which sign it with your Apple ID. PDFs are not supported on iOS yet.
 
 ### PDF support
 
@@ -109,11 +109,11 @@ PDF rendering uses [pdfium](https://pdfium.googlesource.com/pdfium/). Download a
 
 ## Usage
 
-- `ComicReader path/to/comic.cbz` adds the file to the library and opens it. This also works as the target of "Open with".
-- Data (library database and cover cache): `%APPDATA%\ComicReader` on Windows, `$XDG_DATA_HOME/ComicReader` or `~/.local/share/ComicReader` on Linux.
+- `PanelPeeper path/to/comic.cbz` adds the file to the library and opens it. This also works as the target of "Open with".
+- Data (library database and cover cache): `%APPDATA%\PanelPeeper` on Windows, `$XDG_DATA_HOME/PanelPeeper` or `~/.local/share/PanelPeeper` on Linux.
 - Downloads go to `~/Comics` (`%USERPROFILE%\Comics` on Windows). You can change this in Settings.
 - Android: the library is `/storage/emulated/0/Comics`. Grant "All files access" from Settings, copy comics into that folder, then tap "Rescan library folder".
-- iOS: the library is the app's Documents folder (Files app > On My iPhone > ComicReader). Copy comics there, then tap "Rescan library folder".
+- iOS: the library is the app's Documents folder (Files app > On My iPhone > Panel Peeper). Copy comics there, then tap "Rescan library folder".
 - Mobile builds have no file pickers or "Show in folder", and downloads and the 6-hour pull checks run only while the app is open.
 
 ## Development
@@ -143,4 +143,4 @@ To add another site, implement the `Source` trait in `src/sources/` and register
 
 ## Disclaimer
 
-ComicReader is a reader and library tool. You are responsible for making sure you have the right to download and read the content you use with it.
+Panel Peeper is a reader and library tool. You are responsible for making sure you have the right to download and read the content you use with it.

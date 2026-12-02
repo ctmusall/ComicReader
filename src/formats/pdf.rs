@@ -28,7 +28,7 @@ pub struct Pdf(PdfDocument<'static>);
 
 impl Pdf {
     pub fn open(path: &Path) -> Result<Pdf, String> {
-        let pdfium = pdfium().ok_or_else(|| format!("PDF support needs {PDFIUM_LIB} next to the ComicReader executable"))?;
+        let pdfium = pdfium().ok_or_else(|| format!("PDF support needs {PDFIUM_LIB} next to the Panel Peeper executable"))?;
         pdfium.load_pdf_from_file(path, None).map(Pdf).map_err(|e| e.to_string())
     }
 

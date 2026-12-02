@@ -6,10 +6,10 @@ fn main() -> eframe::Result {
         height: i.height(),
         rgba: i.into_raw(),
     });
-    // app_id matches installer/linux/comicreader.desktop, so Wayland docks show the right icon.
+    // app_id matches installer/linux/panelpeeper.desktop, so Wayland docks show the right icon.
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("ComicReader")
-        .with_app_id("comicreader")
+        .with_title("Panel Peeper")
+        .with_app_id("panelpeeper")
         .with_inner_size([1280.0, 860.0])
         .with_min_inner_size([480.0, 400.0]);
     if let Some(icon) = icon {
@@ -29,7 +29,7 @@ fn main() -> eframe::Result {
     {
         setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
     }
-    // `ComicReader <file>` (or "Open with") adds the file to the library and opens it.
+    // `PanelPeeper <file>` (or "Open with") adds the file to the library and opens it.
     let open = if comicreader::MOBILE { None } else { std::env::args_os().nth(1).map(Into::into) };
     comicreader::run(options, open)
 }
