@@ -36,6 +36,26 @@ pub fn compact(ctx: &egui::Context) -> bool {
     r.width() < 600.0 || r.height() < 480.0 || r.height() > r.width()
 }
 
+/// The collapsed side rail has no room for the status line: show a new status over the bottom of the page for a
+/// few seconds instead, so actions like "+ Pull" visibly answer.
+fn status_toast(ctx: &egui::Context, status: &str) {
+    let id = egui::Id::NULL.with("status_toast");
+    let now = ctx.input(|i| i.time);
+    let (shown, since) = ctx.data(|d| d.get_temp::<(String, f64)>(id)).unwrap_or_default();
+    let since = if shown == status { since } else { now };
+    ctx.data_mut(|d| d.insert_temp(id, (status.to_string(), since)));
+    if status.is_empty() || now - since > 5.0 {
+        return;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(5.0 - (now - since)));
+    egui::Area::new(id).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0)).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_max_width(480.0);
+            ui.label(status);
+        });
+    });
+}
+
 /// Runs the app. `open` is a comic file to add to the library and open (desktop "Open with").
 pub fn run(mut options: eframe::NativeOptions, open: Option<PathBuf>) -> eframe::Result {
     if MOBILE {
@@ -760,7 +780,9 @@ impl App {
                     }
                     ui.add_space(10.0);
                     self.nav_items(ui);
-                    if !collapsed {
+                    if collapsed {
+                        status_toast(ui.ctx(), &self.status);
+                    } else {
                         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                             if !self.status.is_empty() {
                                 ui.add(
@@ -1315,14 +1337,14 @@ impl App {
                 (egui::Panel::left("inset_left"), l),
                 (egui::Panel::right("inset_right"), r),
             ] {
-                if size >= 1.0 {
-                    panel
-                        .resizable(false)
-                        .exact_size(size)
-                        .frame(frame)
-                        .show_separator_line(false)
-                        .show(ui, |_| {});
-                }
+                // Always shown, even at zero size: a panel that comes and goes with the keyboard shifts the automatic
+                // ids of everything drawn after it, so the focused field loses focus and the keyboard closes again.
+                panel
+                    .resizable(false)
+                    .exact_size(size.max(0.0))
+                    .frame(frame)
+                    .show_separator_line(false)
+                    .show(ui, |_| {});
             }
         }
         #[cfg(not(target_os = "android"))]
