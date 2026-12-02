@@ -181,7 +181,8 @@ impl Db {
     }
 
     fn init(conn: Connection) -> rusqlite::Result<Db> {
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        // busy_timeout: the downloader thread writes through its own connection.
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
             let tx = conn.unchecked_transaction()?;
@@ -265,6 +266,11 @@ impl Db {
 
     pub fn has_path(&self, path: &str) -> bool {
         self.0.query_row("SELECT 1 FROM comics WHERE path=?", [path], |_| Ok(())).optional().ok().flatten().is_some()
+    }
+
+    /// (comic id, series id) of the comic at `path`.
+    pub fn comic_by_path(&self, path: &str) -> Option<(i64, Option<i64>)> {
+        self.0.query_row("SELECT id, series_id FROM comics WHERE path=?", [path], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten()
     }
 
     /// Find a series by source URL (downloads) or, for local imports, by title among local series.

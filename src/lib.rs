@@ -146,6 +146,8 @@ enum Msg {
     Thumb(String, Option<ColorImage>),
     DlProgress(String, usize, usize),
     DlFailed(String, String),
+    /// A download finished and was added to the library by the downloader thread: (key, issue title).
+    Downloaded(String, String),
     MWeek(metron::Date, Result<Vec<metron::MIssue>, String>),
     MSeries(i64, Result<(metron::MSeries, Vec<metron::MIssue>), String>),
     MSearch(u64, Result<Vec<(metron::MSeries, String)>, String>),
@@ -444,78 +446,9 @@ impl App {
     }
 
     fn add_imported(&mut self, item: ImportItem, dl: Option<Box<DownloadContext>>) {
-        let path = item.path.to_string_lossy().into_owned();
-        if self.db.has_path(&path) {
-            // Already in the library (e.g. imported before): just link it to the issue it stands in for.
-            if let Some((ms, mi)) = dl.as_ref().and_then(|d| d.metron)
-                && let Some(c) = self.comics.iter().find(|c| c.path == path)
-            {
-                self.db.link_comic(c.id, mi);
-                if let Some(sid) = c.series_id {
-                    self.db.link_series(sid, ms);
-                }
-                self.comics_dirty = true;
-            }
-            return;
-        }
-        let mut info = item.info.clone();
-        let key = dl.as_ref().map(|d| dl_key(&d.series, &d.issue));
-        let (series, chapter) = match &dl {
-            Some(d) => (
-                // Grouped by series title (source_url left empty): sites post one issue per page.
-                Some(SeriesMeta {
-                    title: d.series.title.clone(),
-                    source: d.series.source.clone(),
-                    publisher: d.series.publisher.clone(),
-                    year: d.series.year.clone(),
-                    description: d.series.description.clone(),
-                    genres: d.series.genres.join(", "),
-                    cover: d.series.cover.clone(),
-                    source_url: String::new(),
-                }),
-                key.as_deref(),
-            ),
-            None if !info.series.is_empty() => (
-                Some(SeriesMeta {
-                    title: info.series.clone(),
-                    publisher: info.publisher.clone(),
-                    year: info.year.clone(),
-                    genres: info.genre.clone(),
-                    ..Default::default()
-                }),
-                None,
-            ),
-            None => (None, None),
-        };
-        let series_id = match series.map(|s| self.db.upsert_series(&s)).transpose() {
-            Ok(id) => id,
-            Err(e) => {
-                self.status = format!("Database error: {e}");
-                return;
-            }
-        };
-        if let Some(d) = &dl {
-            if info.summary.is_empty() {
-                info.summary = d.series.description.clone();
-            }
-            if info.number.is_empty() {
-                info.number = d.issue.number.clone();
-            }
-        }
-        match self.db.add_comic(series_id, &info, &path, &item.format, chapter) {
-            Ok(id) => {
-                if let Some((metron_series, metron_issue)) = dl.as_ref().and_then(|d| d.metron) {
-                    self.db.link_comic(id, metron_issue);
-                    if let Some(sid) = series_id {
-                        self.db.link_series(sid, metron_series);
-                    }
-                }
-                if let Some(jpg) = &item.cover_jpg {
-                    let _ = std::fs::write(app_dir().join("covers").join(format!("{id}.jpg")), jpg);
-                }
-                self.comics_dirty = true;
-            }
-            Err(e) => self.status = format!("Cannot add {path}: {e}"),
+        match record_import(&self.db, &item, dl.as_deref()) {
+            Ok(()) => self.comics_dirty = true,
+            Err(e) => self.status = e,
         }
     }
 
@@ -553,6 +486,11 @@ impl App {
                     if self.dl_state(&key) != Some(&DlState::Cancelled) {
                         self.set_dl(&key, DlState::Running(done, total));
                     }
+                }
+                Msg::Downloaded(key, title) => {
+                    self.set_dl(&key, DlState::Done);
+                    self.status = format!("Downloaded {title}");
+                    self.comics_dirty = true;
                 }
                 Msg::DlFailed(key, e) => {
                     if e == sources::download::CANCELLED {
@@ -1357,10 +1295,96 @@ fn dl_key(series: &SeriesInfo, issue: &Issue) -> String {
 }
 
 /// One issue at a time: sites throttle bulk downloads, and sequential keeps progress readable.
+/// Add a scanned book to the library, or link the copy already there to the issue it stands in for.
+/// Takes the database rather than the app so the downloader thread can record finished downloads itself.
+fn record_import(db: &Db, item: &ImportItem, dl: Option<&DownloadContext>) -> Result<(), String> {
+    let path = item.path.to_string_lossy().into_owned();
+    if db.has_path(&path) {
+        // Already in the library (e.g. imported before): just link it to the issue it stands in for.
+        if let Some((ms, mi)) = dl.and_then(|d| d.metron)
+            && let Some((id, series_id)) = db.comic_by_path(&path)
+        {
+            db.link_comic(id, mi);
+            if let Some(sid) = series_id {
+                db.link_series(sid, ms);
+            }
+        }
+        return Ok(());
+    }
+    let mut info = item.info.clone();
+    let key = dl.map(|d| dl_key(&d.series, &d.issue));
+    let (series, chapter) = match dl {
+        Some(d) => (
+            // Grouped by series title (source_url left empty): sites post one issue per page.
+            Some(SeriesMeta {
+                title: d.series.title.clone(),
+                source: d.series.source.clone(),
+                publisher: d.series.publisher.clone(),
+                year: d.series.year.clone(),
+                description: d.series.description.clone(),
+                genres: d.series.genres.join(", "),
+                cover: d.series.cover.clone(),
+                source_url: String::new(),
+            }),
+            key.as_deref(),
+        ),
+        None if !info.series.is_empty() => (
+            Some(SeriesMeta {
+                title: info.series.clone(),
+                publisher: info.publisher.clone(),
+                year: info.year.clone(),
+                genres: info.genre.clone(),
+                ..Default::default()
+            }),
+            None,
+        ),
+        None => (None, None),
+    };
+    let series_id = series.map(|s| db.upsert_series(&s)).transpose().map_err(|e| format!("Database error: {e}"))?;
+    if let Some(d) = dl {
+        if info.summary.is_empty() {
+            info.summary = d.series.description.clone();
+        }
+        if info.number.is_empty() {
+            info.number = d.issue.number.clone();
+        }
+    }
+    let id = db.add_comic(series_id, &info, &path, &item.format, chapter).map_err(|e| format!("Cannot add {path}: {e}"))?;
+    if let Some((metron_series, metron_issue)) = dl.and_then(|d| d.metron) {
+        db.link_comic(id, metron_issue);
+        if let Some(sid) = series_id {
+            db.link_series(sid, metron_series);
+        }
+    }
+    if let Some(jpg) = &item.cover_jpg {
+        let _ = std::fs::write(app_dir().join("covers").join(format!("{id}.jpg")), jpg);
+    }
+    Ok(())
+}
+
+
 fn spawn_downloader(tx: Sender<Msg>, ctx: egui::Context, cancelled: Arc<Mutex<HashSet<String>>>) -> Sender<DownloadJob> {
     let (job_tx, job_rx) = channel::<DownloadJob>();
     std::thread::spawn(move || {
-        for job in job_rx {
+        // Its own connection: finished downloads are recorded even while the app is in the background and its
+        // UI loop isn't running (Android may end the process before the app is reopened).
+        let db_path = app_dir().join("library.db");
+        let db = Db::open(&db_path).map_err(|e| format!("cannot open {}: {e}", db_path.display()));
+        loop {
+            let job = match job_rx.try_recv() {
+                Ok(job) => job,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    #[cfg(target_os = "android")]
+                    android::set_downloading(false);
+                    match job_rx.recv() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            };
+            #[cfg(target_os = "android")]
+            android::set_downloading(true);
             let key = dl_key(&job.series, &job.issue);
             if cancelled.lock().unwrap().remove(&key) {
                 continue; // cancelled while queued
@@ -1378,10 +1402,15 @@ fn spawn_downloader(tx: Sender<Msg>, ctx: egui::Context, cancelled: Arc<Mutex<Ha
             };
             match result {
                 Ok(paths) => {
-                    for path in paths {
-                        let ctx_box = Box::new(DownloadContext { series: job.series.clone(), issue: job.issue.clone(), metron: job.metron });
-                        let _ = tx.send(Msg::Imported(import::scan(&path), Some(ctx_box)));
-                    }
+                    let dl = DownloadContext { series: job.series.clone(), issue: job.issue.clone(), metron: job.metron };
+                    let recorded = paths.iter().try_for_each(|path| {
+                        let db = db.as_ref().map_err(Clone::clone)?;
+                        record_import(db, &import::scan(path)?, Some(&dl))
+                    });
+                    let _ = tx.send(match recorded {
+                        Ok(()) => Msg::Downloaded(key, job.issue.title.clone()),
+                        Err(e) => Msg::DlFailed(key, e),
+                    });
                 }
                 Err(e) => {
                     cancelled.lock().unwrap().remove(&key);
@@ -1396,6 +1425,26 @@ fn spawn_downloader(tx: Sender<Msg>, ctx: egui::Context, cancelled: Arc<Mutex<Ha
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn downloads_are_recorded_through_a_second_connection() {
+        let path = std::env::temp_dir().join("panelpeeper_two_connections.db");
+        let _ = std::fs::remove_file(&path);
+        let ui = super::Db::open(&path).unwrap();
+        let worker = super::Db::open(&path).unwrap();
+        let dl = super::DownloadContext {
+            series: super::SeriesInfo { title: "Saga".into(), source: "getcomics".into(), ..Default::default() },
+            issue: super::Issue { id: "7".into(), title: "Saga #7".into(), number: "7".into(), ..Default::default() },
+            metron: None,
+        };
+        let item = super::ImportItem { path: "C:/Comics/Saga/Saga 007.cbz".into(), format: "cbz".into(), info: Default::default(), cover_jpg: None };
+        super::record_import(&worker, &item, Some(&dl)).unwrap();
+        super::record_import(&worker, &item, Some(&dl)).unwrap(); // a repeat links instead of adding twice
+        let comics = ui.comics().unwrap();
+        assert_eq!(comics.len(), 1);
+        assert_eq!((comics[0].series.as_str(), comics[0].number.as_str(), comics[0].downloaded), ("Saga", "7", true));
+        assert_eq!(ui.comic_by_source_key(&super::dl_key(&dl.series, &dl.issue)), Some(comics[0].id));
+    }
+
     #[test]
     fn friendly_error_explains_common_failures() {
         let dir = std::path::Path::new("/storage/emulated/0/Comics");
