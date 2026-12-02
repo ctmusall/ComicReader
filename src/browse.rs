@@ -1,7 +1,6 @@
 //! Browse (online listings/search) and Series (issue list + downloads) views.
 
 use crate::sources::{self, ListPage, ListSort, SeriesInfo};
-use crate::sortbar::{filter_box, has};
 use crate::{app_dir, App, DlState, Msg, View};
 use egui::{Color32, Rect, Sense, vec2};
 use std::hash::{Hash, Hasher};
@@ -15,8 +14,10 @@ pub struct BrowseState {
     active_query: Option<String>,
     page: u32,
     sort: ListSort,
-    /// Narrows the loaded page locally (the site's own search is the Search box).
-    filter: String,
+    /// Comic sites list one issue per post: show a card per series instead (setting "browse_by_series").
+    pub(crate) by_series: bool,
+    /// The current search is one series' issues (opened from a series card or an issue page): list them, ungrouped.
+    series_search: bool,
     /// Items per request, sized to the first window (kept after, so page offsets stay consistent).
     per_page: u32,
     listing: Option<Result<ListPage, String>>,
@@ -215,6 +216,7 @@ impl App {
             self.browse.per_page = fits.max(24);
             self.browse.load(&self.tx, &ctx);
         }
+        let manga = self.browse.source().id() == "weebcentral";
         egui::Panel::top("browse_tools").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
             let mut go_home = false;
             let spec = crate::sortbar::BarSpec { search: true, sheet: true, ..Default::default() };
@@ -234,6 +236,7 @@ impl App {
                                 go_home |= searching; // searching for nothing = back to the latest comics
                             } else {
                                 self.browse.active_query = Some(self.browse.query.trim().to_string());
+                                self.browse.series_search = false;
                                 self.browse.page = 1;
                                 self.browse.load(&self.tx, &ctx);
                             }
@@ -253,6 +256,16 @@ impl App {
                                 .clicked()
                             {
                                 go_home = true;
+                            }
+                            if !manga {
+                                ui.horizontal(|ui| {
+                                    let before = self.browse.by_series;
+                                    ui.selectable_value(&mut self.browse.by_series, false, "Issues");
+                                    ui.selectable_value(&mut self.browse.by_series, true, "Series").on_hover_text("One card per series");
+                                    if before != self.browse.by_series {
+                                        self.db.set_setting("browse_by_series", if self.browse.by_series { "true" } else { "false" });
+                                    }
+                                });
                             }
                             if ui.button("Refresh").clicked() {
                                 self.browse.load(&self.tx, &ctx);
@@ -288,7 +301,6 @@ impl App {
                                 self.browse.page = 1;
                                 self.browse.load(&self.tx, &ctx);
                             }
-                            filter_box(ui, &mut self.browse.filter, "Filter this page…");
                         });
                         crate::sortbar::group(ui, "Results", |ui| self.browse_pager(ui, &ctx));
                     }
@@ -299,19 +311,21 @@ impl App {
             if go_home {
                 self.browse.query.clear();
                 self.browse.active_query = None;
+                self.browse.series_search = false;
                 self.browse.page = 1;
                 self.browse.load(&self.tx, &ctx);
             }
         });
 
         let mut open = None;
+        let mut open_group = None;
         let mut pull: Option<(String, String)> = None;
         let mut want_more = false;
-        let manga = self.browse.source().id() == "weebcentral";
+        let grouped = self.browse.by_series && !self.browse.series_search && !manga;
         egui::CentralPanel::default().show(ui, |ui| {
-            let f = self.browse.filter.to_lowercase();
             let items = match &self.browse.listing {
-                Some(Ok(l)) => l.items.iter().filter(|i| has(&i.title, &f) || has(&i.subtitle, &f)).cloned().collect::<Vec<_>>(),
+                Some(Ok(l)) if grouped => series_cards(&l.items),
+                Some(Ok(l)) => l.items.iter().map(|i| (i.clone(), None, i.title.clone())).collect::<Vec<_>>(),
                 Some(Err(e)) => {
                     ui.colored_label(Color32::from_rgb(230, 120, 100), e);
                     return;
@@ -336,7 +350,7 @@ impl App {
                     want_more = range.end + 1 >= rows;
                     for row in range {
                         ui.horizontal(|ui| {
-                            for item in items.iter().skip(row * cols).take(cols) {
+                            for (item, group, pull_title) in items.iter().skip(row * cols).take(cols) {
                                 let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
                                 let cover = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
                                 self.paint_cover(ui, &item.cover, cover);
@@ -376,10 +390,13 @@ impl App {
                                     on,
                                     busy,
                                 ) {
-                                    pull = Some((item.url.clone(), item.title.clone()));
+                                    pull = Some((item.url.clone(), pull_title.clone()));
                                 }
                                 if resp.on_hover_text(&item.title).clicked() {
-                                    open = Some(item.url.clone());
+                                    match group {
+                                        Some(name) => open_group = Some(name.clone()),
+                                        None => open = Some(item.url.clone()),
+                                    }
                                 }
                             }
                         });
@@ -387,9 +404,7 @@ impl App {
                 },
             );
         });
-        // Not while filtering: a narrow filter would keep the last row in view and pull every page.
         if want_more
-            && self.browse.filter.is_empty()
             && self.browse.has_more()
             && !self.browse.loading
         {
@@ -399,6 +414,9 @@ impl App {
             self.browse.open_series(url, &self.tx, &ctx);
             self.view = View::Series;
         }
+        if let Some(name) = open_group {
+            self.browse_series_issues(&ctx, name);
+        }
         if let Some((url, title)) = pull {
             self.toggle_source_pull(&ctx, &url, &title, manga);
         }
@@ -407,12 +425,19 @@ impl App {
     pub fn series_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut pull = None;
+        let mut all_issues = None;
         egui::Panel::top("series_tools").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
             let title = self.browse.series.as_ref().map(|s| s.title.clone()).unwrap_or_default();
             let spec = crate::sortbar::BarSpec { back: true, ..Default::default() };
             let bar = crate::sortbar::app_bar(ui, "series_tools", spec, |ui, part| match part {
                 crate::sortbar::Part::Title => crate::sortbar::title(ui, &title),
                 crate::sortbar::Part::Actions => {
+                    if let Some(s) = &self.browse.series
+                        && s.source != "weebcentral"
+                        && ui.button("All issues").on_hover_text(format!("Every issue of {} on this site", sources::series_name(&s.title))).clicked()
+                    {
+                        all_issues = Some(sources::series_name(&s.title));
+                    }
                     if let Some(s) = &self.browse.series {
                         crate::sortbar::overflow(ui, |ui| {
                             if ui.button("Open page in browser").clicked() {
@@ -438,6 +463,10 @@ impl App {
         });
         if let Some((url, title, manga)) = pull {
             self.toggle_source_pull(&ctx, &url, &title, manga);
+        }
+        if let Some(name) = all_issues {
+            self.browse_series_issues(&ctx, name);
+            return;
         }
         let Some(series) = self.browse.series.clone() else {
             egui::CentralPanel::default().show(ui, |ui| {
@@ -569,7 +598,38 @@ impl App {
     }
 }
 
+/// One card per series among the loaded posts, in order of first appearance: (card, series name, a post title for
+/// pulling). The card shows the newest post's cover and the number of loaded posts.
+fn series_cards(items: &[sources::Listing]) -> Vec<(sources::Listing, Option<String>, String)> {
+    let mut groups: Vec<(String, Vec<&sources::Listing>)> = Vec::new();
+    for item in items {
+        let name = sources::series_name(&item.title);
+        let key = sources::norm_series(&name);
+        match groups.iter_mut().find(|g| sources::norm_series(&g.0) == key) {
+            Some(g) => g.1.push(item),
+            None => groups.push((name, vec![item])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(name, posts)| {
+            let subtitle = if posts.len() == 1 { posts[0].subtitle.clone() } else { format!("{} posts", posts.len()) };
+            let card = sources::Listing { title: name.clone(), url: posts[0].url.clone(), cover: posts[0].cover.clone(), subtitle };
+            (card, Some(name), posts[0].title.clone())
+        })
+        .collect()
+}
+
 impl App {
+    /// Browse the site's posts for one series (a site search for its name), listed as issues.
+    fn browse_series_issues(&mut self, ctx: &egui::Context, name: String) {
+        self.browse.query = name.clone();
+        self.browse.active_query = Some(name);
+        self.browse.series_search = true;
+        self.browse.load(&self.tx, ctx);
+        self.view = View::Browse;
+    }
+
     /// How many titles are loaded, and whether scrolling down loads more.
     fn browse_pager(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         let n = match &self.browse.listing {
@@ -589,6 +649,18 @@ mod tests {
         assert_eq!(per_page_for(vec2(1280.0, 800.0)), 8 * 3);
         assert_eq!(per_page_for(vec2(1920.0, 1100.0)), 12 * 4);
         assert_eq!(per_page_for(vec2(100.0, 50.0)), 1);
+    }
+
+    #[test]
+    fn posts_group_into_series_cards() {
+        let post = |t: &str, u: &str| sources::Listing { title: t.into(), url: u.into(), cover: format!("{u}.jpg"), subtitle: "Marvel".into() };
+        let items = [post("Batman #3 (2026)", "b3"), post("Saga #1 (2026)", "s1"), post("Batman #2 (2026)", "b2")];
+        let cards = series_cards(&items);
+        let summary: Vec<_> = cards.iter().map(|(c, g, pull)| (c.title.as_str(), g.as_deref(), c.url.as_str(), c.subtitle.as_str(), pull.as_str())).collect();
+        assert_eq!(
+            summary,
+            [("Batman", Some("Batman"), "b3", "2 posts", "Batman #3 (2026)"), ("Saga", Some("Saga"), "s1", "Marvel", "Saga #1 (2026)")]
+        );
     }
 
     #[test]

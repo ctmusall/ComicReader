@@ -326,6 +326,7 @@ impl App {
         {
             app.browse.source = i;
         }
+        app.browse.by_series = app.db.setting("browse_by_series").as_deref() == Some("true");
         // Without a Metron account only manga search works: start there.
         app.pulls.manga = app.metron_token.trim().is_empty();
         app.auto_download = app.db.setting("auto_download").as_deref() != Some("false");
