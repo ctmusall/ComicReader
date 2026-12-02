@@ -56,9 +56,11 @@ To use it, create a free account at metron.cloud and paste your API token into S
 
 ## Download
 
-Prebuilt Windows and Linux binaries are on the [Releases](https://github.com/ctmusall/ComicReader/releases) page. On Windows, `ComicReader-windows-x64-setup.exe` installs it with Start menu and optional desktop shortcuts, PDF support included, and an optional "Open with" entry for comic files. It installs for the current user without asking for admin rights. The `.zip` is the portable version.
+Prebuilt Windows, Linux and Android builds are on the [Releases](https://github.com/ctmusall/ComicReader/releases) page. On Windows, `ComicReader-windows-x64-setup.exe` installs it with Start menu and optional desktop shortcuts, PDF support included, and an optional "Open with" entry for comic files. It installs for the current user without asking for admin rights. The `.zip` is the portable version.
 
 On Linux, unpack `ComicReader-linux-x64.tar.gz` and run `ComicReader/install.sh`. It installs for the current user without root: the app (with `libpdfium.so` for PDFs) in `~/.local/share/comicreader-app`, a `ComicReader` command in `~/.local/bin`, and an applications-menu entry with the icon that also offers ComicReader for opening comic files. `install.sh --uninstall` removes it again, and both keep your library. Or skip the installer and run `ComicReader/ComicReader` straight from the folder.
+
+On Android (11 or newer, arm64), install `ComicReader-android-arm64.apk` after allowing installs from your browser or file manager. Phones and upright tablets get a bottom tab bar; landscape tablets get the side menu.
 
 ## Building
 
@@ -95,7 +97,7 @@ cargo install cargo-ndk
 .\build-android.ps1
 ```
 
-Needs the Android NDK (`ANDROID_NDK_HOME`), the Android SDK with platform 35 (`ANDROID_HOME`), JDK 17+ and Gradle 8.9+ on `PATH`. The output is `dist/android/ComicReader.apk` (arm64, Android 11+). The script also downloads `libpdfium.so` for PDF support. Without `ANDROID_KEYSTORE` (plus `ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS`) the APK is signed with the debug key.
+Needs the Android NDK (`ANDROID_NDK_HOME`), the Android SDK with platform 35 (`ANDROID_HOME`), JDK 17+ and Gradle 8.9+ on `PATH`. The output is `dist/android/ComicReader.apk` (arm64, Android 11+). The script also downloads `libpdfium.so` for PDF support. `-Abis x86_64` builds for the Android emulator instead. On Windows the Rust part builds in WSL (`-Distro`, default Debian), which needs the Android targets, cargo-ndk and a Linux NDK there. Without `ANDROID_KEYSTORE` (plus `ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS`) the APK is signed with the debug key.
 
 ### iOS
 

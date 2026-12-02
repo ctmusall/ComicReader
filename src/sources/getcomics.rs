@@ -66,7 +66,7 @@ impl GetComics {
     fn list(&self, url: &str) -> Result<ListPage, String> {
         let (body, total) = get_text_and_header(url, self.referer(), "x-wp-totalpages")?;
         let items = parse_posts(&body)?.iter().map(to_listing).collect();
-        Ok(ListPage { items, total_pages: total.and_then(|t| t.parse().ok()).unwrap_or(1), open_ended: false })
+        Ok(ListPage { items, total_pages: total.and_then(|t| t.parse().ok()).unwrap_or(1) })
     }
 }
 

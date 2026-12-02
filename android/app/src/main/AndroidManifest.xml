@@ -2,14 +2,17 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Keeps the screen on while reading. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Read and download into /storage/emulated/0/Comics. Granted by the user from Settings > "All files access". -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
     <application
         android:label="ComicReader"
+        android:icon="@mipmap/ic_launcher"
         android:hasCode="false"
         android:extractNativeLibs="false"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@style/AppTheme">
         <activity
             android:name="android.app.NativeActivity"
             android:exported="true"

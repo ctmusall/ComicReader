@@ -57,7 +57,7 @@ impl Source for WeebCentral {
         let items = parse_listings(&html);
         // The site gives no total: a full page means there may be another.
         let total_pages = if items.len() as u32 >= limit { page + 1 } else { page };
-        Ok(ListPage { items, total_pages, open_ended: true })
+        Ok(ListPage { items, total_pages })
     }
 
     fn series(&self, url: &str) -> Result<SeriesInfo, String> {

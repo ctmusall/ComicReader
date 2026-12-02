@@ -17,12 +17,11 @@ pub struct BrowseState {
     sort: ListSort,
     /// Narrows the loaded page locally (the site's own search is the Search box).
     filter: String,
-    /// Items per page, sized to the window; `pending_per_page` waits for a resize to settle.
+    /// Items per request, sized to the first window (kept after, so page offsets stay consistent).
     per_page: u32,
-    pending_per_page: Option<(u32, f64)>,
     listing: Option<Result<ListPage, String>>,
     loading: bool,
-    /// The request in flight adds the next page to `listing` (sites without a total: infinite scroll).
+    /// The request in flight adds the next page to `listing` (infinite scroll).
     appending: bool,
     req: u64,
     started: bool,
@@ -53,13 +52,9 @@ impl BrowseState {
         }
     }
 
-    /// Infinite scroll: the listing has no total and the last page came back full.
+    /// Infinite scroll: more pages than are loaded (for open-ended sites, the last page came back full).
     fn has_more(&self) -> bool {
-        matches!(&self.listing, Some(Ok(l)) if l.open_ended && l.total_pages > self.page)
-    }
-
-    fn open_ended(&self) -> bool {
-        matches!(&self.listing, Some(Ok(l)) if l.open_ended)
+        matches!(&self.listing, Some(Ok(l)) if l.total_pages > self.page)
     }
 
     fn load_more(&mut self, tx: &Sender<Msg>, ctx: &egui::Context) {
@@ -83,10 +78,8 @@ impl BrowseState {
     }
 
     fn load(&mut self, tx: &Sender<Msg>, ctx: &egui::Context) {
-        // Open-ended listings start over from the top; paged ones load the current page.
-        if self.open_ended() {
-            self.page = 1;
-        }
+        // Every load starts over from the top; scrolling appends the following pages.
+        self.page = 1;
         self.fetch(tx, ctx, false);
     }
 
@@ -197,126 +190,117 @@ impl App {
         }
     }
 
+    /// The source picker: the title of the phone app bar, the start of the strip on wide windows.
+    fn source_picker(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let before = self.browse.source;
+        egui::ComboBox::from_id_salt("source").selected_text(self.browse.source().name()).show_ui(ui, |ui| {
+            for (i, s) in sources::all().iter().enumerate() {
+                ui.selectable_value(&mut self.browse.source, i, s.name());
+            }
+        });
+        if before != self.browse.source {
+            self.browse.active_query = None;
+            self.browse.page = 1;
+            self.browse.load(&self.tx, ctx);
+        }
+    }
+
     pub fn browse_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let fits = per_page_for(ui.available_size());
         if !self.browse.started {
             self.browse.page = 1;
-            self.browse.per_page = fits;
+            // At least a couple of screens per request on small windows.
+            self.browse.per_page = fits.max(24);
             self.browse.load(&self.tx, &ctx);
-        } else if fits != self.browse.per_page && !self.browse.open_ended() {
-            // Reload once the resize has settled, keeping the first visible item on screen.
-            let now = ctx.input(|i| i.time);
-            match self.browse.pending_per_page {
-                Some((n, since)) if n == fits && now - since > 0.3 => {
-                    let first = (self.browse.page.max(1) - 1) * self.browse.per_page;
-                    self.browse.per_page = fits;
-                    self.browse.page = first / fits + 1;
-                    self.browse.pending_per_page = None;
-                    self.browse.load(&self.tx, &ctx);
-                }
-                Some((n, _)) if n == fits => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
-                _ => {
-                    self.browse.pending_per_page = Some((fits, now));
-                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                }
-            }
-        } else {
-            self.browse.pending_per_page = None;
         }
         egui::Panel::top("browse_tools").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let all = sources::all();
-                let before = self.browse.source;
-                egui::ComboBox::from_id_salt("source").selected_text(self.browse.source().name()).show_ui(ui, |ui| {
-                    for (i, s) in all.iter().enumerate() {
-                        ui.selectable_value(&mut self.browse.source, i, s.name());
-                    }
-                });
-                if before != self.browse.source {
-                    self.browse.active_query = None;
-                    self.browse.page = 1;
-                    self.browse.load(&self.tx, &ctx);
-                }
-                let edit = ui.add(egui::TextEdit::singleline(&mut self.browse.query).hint_text("Search comics…").desired_width(240.0));
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let escape = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let mut go_home = false;
+            let spec = crate::sortbar::BarSpec { search: true, sheet: true, ..Default::default() };
+            let bar = crate::sortbar::app_bar(ui, "browse_tools", spec, |ui, part| {
                 let searching = self.browse.active_query.is_some();
-                let mut go_home = escape && searching;
-                if ui.button("Search").clicked() || enter {
-                    if self.browse.query.trim().is_empty() {
-                        go_home = searching; // searching for nothing = back to the latest comics
-                    } else {
-                        self.browse.active_query = Some(self.browse.query.trim().to_string());
-                        self.browse.page = 1;
-                        self.browse.load(&self.tx, &ctx);
+                match part {
+                    crate::sortbar::Part::Title => self.source_picker(ui, &ctx),
+                    crate::sortbar::Part::Search => {
+                        if !crate::sortbar::in_narrow_bar(ui) {
+                            self.source_picker(ui, &ctx);
+                        }
+                        let edit = crate::sortbar::search_field(ui, &mut self.browse.query, "Search comics…", 240.0, 40.0);
+                        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        go_home |= edit.has_focus() && searching && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        if ui.button(if crate::sortbar::in_narrow_bar(ui) { "🔍" } else { "Search" }).clicked() || enter {
+                            if self.browse.query.trim().is_empty() {
+                                go_home |= searching; // searching for nothing = back to the latest comics
+                            } else {
+                                self.browse.active_query = Some(self.browse.query.trim().to_string());
+                                self.browse.page = 1;
+                                self.browse.load(&self.tx, &ctx);
+                            }
+                        }
                     }
-                }
-                if searching && ui.button("Clear search").clicked() {
-                    go_home = true;
-                }
-                if ui.selectable_label(!searching, "Home").on_hover_text("Latest comics, no search").clicked() {
-                    go_home = true;
-                }
-                if go_home {
-                    self.browse.query.clear();
-                    self.browse.active_query = None;
-                    self.browse.page = 1;
-                    self.browse.load(&self.tx, &ctx);
-                }
-                if ui.button("Refresh").clicked() {
-                    self.browse.load(&self.tx, &ctx);
-                }
-                let mut options = vec![
-                    (ListSort::Newest, "Newest"),
-                    (ListSort::Oldest, "Oldest"),
-                    (ListSort::TitleAz, "Title A–Z"),
-                    (ListSort::TitleZa, "Title Z–A"),
-                ];
-                if self.browse.active_query.is_some() {
-                    options.insert(0, (ListSort::Relevance, "Best match"));
-                }
-                let before = self.browse.sort;
-                let label = options.iter().find(|o| o.0 == self.browse.sort).map(|o| o.1).unwrap_or("Newest");
-                egui::ComboBox::from_id_salt("browse_sort").selected_text(format!("Sort: {label}")).show_ui(ui, |ui| {
-                    for (v, l) in &options {
-                        ui.selectable_value(&mut self.browse.sort, *v, *l);
+                    crate::sortbar::Part::Actions if self.browse.loading => {
+                        ui.spinner();
                     }
-                });
-                if before != self.browse.sort {
-                    self.browse.page = 1;
-                    self.browse.load(&self.tx, &ctx);
-                }
-                filter_box(ui, &mut self.browse.filter, "Filter this page…");
-                if ui.button("Open site in browser").clicked() {
-                    ctx.open_url(egui::OpenUrl::new_tab(self.browse.source().home()));
-                }
-                ui.separator();
-                let (total, open_ended) = match &self.browse.listing {
-                    Some(Ok(l)) => (l.total_pages.max(1), l.open_ended),
-                    _ => (1, false),
-                };
-                if open_ended {
-                    let n = match &self.browse.listing {
-                        Some(Ok(l)) => l.items.len(),
-                        _ => 0,
-                    };
-                    ui.weak(if self.browse.has_more() { format!("{n} loaded, scroll for more") } else { format!("{n} titles") });
-                } else {
-                    if ui.add_enabled(self.browse.page > 1, egui::Button::new("‹ Prev")).clicked() {
-                        self.browse.page -= 1;
-                        self.browse.load(&self.tx, &ctx);
+                    crate::sortbar::Part::More => {
+                        crate::sortbar::group(ui, "Browse", |ui| {
+                            if searching && ui.button("Clear search").clicked() {
+                                go_home = true;
+                            }
+                            if ui
+                                .selectable_label(!searching, "Home")
+                                .on_hover_text("Latest comics, no search")
+                                .clicked()
+                            {
+                                go_home = true;
+                            }
+                            if ui.button("Refresh").clicked() {
+                                self.browse.load(&self.tx, &ctx);
+                            }
+                            if ui.button("Open site in browser").clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(self.browse.source().home()));
+                            }
+                        });
+                        crate::sortbar::group(ui, "Sort and filter", |ui| {
+                            let mut options = vec![
+                                (ListSort::Newest, "Newest"),
+                                (ListSort::Oldest, "Oldest"),
+                                (ListSort::TitleAz, "Title A–Z"),
+                                (ListSort::TitleZa, "Title Z–A"),
+                            ];
+                            if self.browse.active_query.is_some() {
+                                options.insert(0, (ListSort::Relevance, "Best match"));
+                            }
+                            let before = self.browse.sort;
+                            let label = options
+                                .iter()
+                                .find(|o| o.0 == self.browse.sort)
+                                .map(|o| o.1)
+                                .unwrap_or("Newest");
+                            egui::ComboBox::from_id_salt("browse_sort")
+                                .selected_text(format!("Sort: {label}"))
+                                .show_ui(ui, |ui| {
+                                    for (v, l) in &options {
+                                        ui.selectable_value(&mut self.browse.sort, *v, *l);
+                                    }
+                                });
+                            if before != self.browse.sort {
+                                self.browse.page = 1;
+                                self.browse.load(&self.tx, &ctx);
+                            }
+                            filter_box(ui, &mut self.browse.filter, "Filter this page…");
+                        });
+                        crate::sortbar::group(ui, "Results", |ui| self.browse_pager(ui, &ctx));
                     }
-                    ui.label(format!("Page {} / {}", self.browse.page, total));
-                    if ui.add_enabled(self.browse.page < total, egui::Button::new("Next ›")).clicked() {
-                        self.browse.page += 1;
-                        self.browse.load(&self.tx, &ctx);
-                    }
-                }
-                if self.browse.loading {
-                    ui.spinner();
+                    _ => {}
                 }
             });
+            go_home |= bar.search_closed && self.browse.active_query.is_some();
+            if go_home {
+                self.browse.query.clear();
+                self.browse.active_query = None;
+                self.browse.page = 1;
+                self.browse.load(&self.tx, &ctx);
+            }
         });
 
         let mut open = None;
@@ -337,41 +321,77 @@ impl App {
                 ui.label("No results.");
                 return;
             }
-            let cols = ((ui.available_width() + 8.0) / (CARD.x + 8.0)).floor().max(1.0) as usize;
+            let (card, cover_h) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
+            let cols = ((ui.available_width() + 8.0) / (card.x + 8.0))
+                .floor()
+                .max(1.0) as usize;
             let rows = items.len().div_ceil(cols);
-            egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, CARD.y + 8.0, rows, |ui, range| {
-                // Last row on screen (or the page doesn't fill the view yet): fetch the next page.
-                want_more = range.end + 1 >= rows;
-                for row in range {
-                    ui.horizontal(|ui| {
-                        for item in items.iter().skip(row * cols).take(cols) {
-                            let (rect, resp) = ui.allocate_exact_size(CARD, Sense::click());
-                            let cover = Rect::from_min_size(rect.min, vec2(CARD.x, COVER_H));
-                            self.paint_cover(ui, &item.cover, cover);
-                            if resp.hovered() {
-                                ui.painter().rect_stroke(cover, 4.0, egui::Stroke::new(2.0, ui.visuals().selection.bg_fill), egui::StrokeKind::Inside);
+            egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+                ui,
+                card.y + 8.0,
+                rows,
+                |ui, range| {
+                    // Last row on screen (or the page doesn't fill the view yet): fetch the next page.
+                    want_more = range.end + 1 >= rows;
+                    for row in range {
+                        ui.horizontal(|ui| {
+                            for item in items.iter().skip(row * cols).take(cols) {
+                                let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
+                                let cover = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
+                                self.paint_cover(ui, &item.cover, cover);
+                                if resp.hovered() {
+                                    ui.painter().rect_stroke(
+                                        cover,
+                                        4.0,
+                                        egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                let text = Rect::from_min_max(
+                                    egui::pos2(rect.left(), cover.bottom() + 4.0),
+                                    rect.max,
+                                );
+                                let p = ui.painter_at(text);
+                                let g = p.layout(
+                                    item.title.clone(),
+                                    egui::FontId::proportional(13.0),
+                                    ui.visuals().strong_text_color(),
+                                    card.x,
+                                );
+                                let h = g.size().y;
+                                p.galley(text.min, g, Color32::WHITE);
+                                let g2 = p.layout(
+                                    item.subtitle.clone(),
+                                    egui::FontId::proportional(11.0),
+                                    ui.visuals().weak_text_color(),
+                                    card.x,
+                                );
+                                p.galley(text.min + vec2(0.0, h + 2.0), g2, Color32::WHITE);
+                                let (on, busy) = self.source_pull_state(&item.url);
+                                if crate::pulls::pull_pill(
+                                    ui,
+                                    cover,
+                                    ("browse_pull", &item.url),
+                                    on,
+                                    busy,
+                                ) {
+                                    pull = Some((item.url.clone(), item.title.clone()));
+                                }
+                                if resp.on_hover_text(&item.title).clicked() {
+                                    open = Some(item.url.clone());
+                                }
                             }
-                            let text = Rect::from_min_max(egui::pos2(rect.left(), cover.bottom() + 4.0), rect.max);
-                            let p = ui.painter_at(text);
-                            let g = p.layout(item.title.clone(), egui::FontId::proportional(13.0), ui.visuals().strong_text_color(), CARD.x);
-                            let h = g.size().y;
-                            p.galley(text.min, g, Color32::WHITE);
-                            let g2 = p.layout(item.subtitle.clone(), egui::FontId::proportional(11.0), ui.visuals().weak_text_color(), CARD.x);
-                            p.galley(text.min + vec2(0.0, h + 2.0), g2, Color32::WHITE);
-                            let (on, busy) = self.source_pull_state(&item.url);
-                            if crate::pulls::pull_pill(ui, cover, ("browse_pull", &item.url), on, busy) {
-                                pull = Some((item.url.clone(), item.title.clone()));
-                            }
-                            if resp.on_hover_text(&item.title).clicked() {
-                                open = Some(item.url.clone());
-                            }
-                        }
-                    });
-                }
-            });
+                        });
+                    }
+                },
+            );
         });
         // Not while filtering: a narrow filter would keep the last row in view and pull every page.
-        if want_more && self.browse.filter.is_empty() && self.browse.has_more() && !self.browse.loading {
+        if want_more
+            && self.browse.filter.is_empty()
+            && self.browse.has_more()
+            && !self.browse.loading
+        {
             self.browse.load_more(&self.tx, &ctx);
         }
         if let Some(url) = open {
@@ -387,25 +407,33 @@ impl App {
         let ctx = ui.ctx().clone();
         let mut pull = None;
         egui::Panel::top("series_tools").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("‹ Back to results").clicked() {
-                    self.view = View::Browse;
-                }
-                if let Some(s) = &self.browse.series {
-                    if ui.button("Open page in browser").clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(&s.url));
+            let title = self.browse.series.as_ref().map(|s| s.title.clone()).unwrap_or_default();
+            let spec = crate::sortbar::BarSpec { back: true, ..Default::default() };
+            let bar = crate::sortbar::app_bar(ui, "series_tools", spec, |ui, part| match part {
+                crate::sortbar::Part::Title => crate::sortbar::title(ui, &title),
+                crate::sortbar::Part::Actions => {
+                    if let Some(s) = &self.browse.series {
+                        crate::sortbar::overflow(ui, |ui| {
+                            if ui.button("Open page in browser").clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(&s.url));
+                            }
+                        });
+                        let (on, busy) = self.source_pull_state(&s.url);
+                        if busy {
+                            ui.add_enabled(false, egui::Button::new("Finding…"));
+                        } else if crate::pulls::pull_button(ui, on).clicked() {
+                            pull = Some((s.url.clone(), s.title.clone(), s.source == "weebcentral"));
+                        }
                     }
-                    let (on, busy) = self.source_pull_state(&s.url);
-                    if busy {
-                        ui.add_enabled(false, egui::Button::new("Finding…"));
-                    } else if crate::pulls::pull_button(ui, on).clicked() {
-                        pull = Some((s.url.clone(), s.title.clone(), s.source == "weebcentral"));
+                    if self.browse.series_loading {
+                        ui.spinner();
                     }
                 }
-                if self.browse.series_loading {
-                    ui.spinner();
-                }
+                _ => {}
             });
+            if bar.back {
+                self.view = View::Browse;
+            }
         });
         if let Some((url, title, manga)) = pull {
             self.toggle_source_pull(&ctx, &url, &title, manga);
@@ -429,9 +457,9 @@ impl App {
         let mut queue = Vec::new();
         let mut cancels = Vec::new();
 
-        egui::Panel::left("series_info").default_size(320.0).frame(crate::sortbar::toolbar_frame(ui).inner_margin(12)).show(ui, |ui| {
+        crate::sortbar::info_panel(ui, "series_info", 320.0).frame(crate::sortbar::toolbar_frame(ui).inner_margin(12)).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(260.0, 390.0), Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(crate::sortbar::info_cover(ui, vec2(260.0, 390.0)), Sense::hover());
                 self.paint_cover(ui, &series.cover, rect);
                 ui.heading(&series.title);
                 let line: Vec<&str> = [series.publisher.as_str(), series.year.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
@@ -451,7 +479,7 @@ impl App {
 
         egui::CentralPanel::default().show(ui, |ui| {
             let missing: Vec<_> = series.issues.iter().filter(|i| !downloaded.contains_key(&i.id)).cloned().collect();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.strong(format!("{} issues · {} in library", series.issues.len(), downloaded.len()));
                 if ui.add_enabled(!missing.is_empty(), egui::Button::new("Download all")).clicked() {
                     // Oldest first, so they land in reading order.
@@ -539,6 +567,17 @@ impl App {
     }
 }
 
+impl App {
+    /// How many titles are loaded, and whether scrolling down loads more.
+    fn browse_pager(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        let n = match &self.browse.listing {
+            Some(Ok(l)) => l.items.len(),
+            _ => 0,
+        };
+        ui.weak(if self.browse.has_more() { format!("{n} loaded, scroll for more") } else { format!("{n} titles") });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,9 +590,9 @@ mod tests {
     }
 
     #[test]
-    fn open_ended_pages_append() {
+    fn more_pages_append() {
         let item = |u: &str| sources::Listing { url: u.into(), ..Default::default() };
-        let page = |urls: &[&str], total| Ok(ListPage { items: urls.iter().map(|u| item(u)).collect(), total_pages: total, open_ended: true });
+        let page = |urls: &[&str], total| Ok(ListPage { items: urls.iter().map(|u| item(u)).collect(), total_pages: total });
         let mut b = BrowseState { page: 1, req: 1, ..Default::default() };
         b.on_listing(1, page(&["a", "b"], 2));
         assert!(b.has_more());

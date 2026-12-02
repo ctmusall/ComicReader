@@ -62,49 +62,98 @@ impl App {
         let id = match pick {
             ListPick::Existing(id) => id,
             ListPick::New => {
-                let id = self.db.create_list(&format!("List {}", self.lists.cache.len() + 1));
+                let id = self
+                    .db
+                    .create_list(&format!("List {}", self.lists.cache.len() + 1));
                 self.lists.selected = Some(id);
                 id
             }
         };
         self.db.add_to_list(id, kind, reference);
         self.refresh_lists();
-        let name = self.lists.cache.iter().find(|l| l.0 == id).map(|l| l.1.clone()).unwrap_or_default();
+        let name = self
+            .lists
+            .cache
+            .iter()
+            .find(|l| l.0 == id)
+            .map(|l| l.1.clone())
+            .unwrap_or_default();
         self.status = format!("Added to “{name}”");
     }
 
     pub fn lists_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut acts = Vec::new();
-        egui::Panel::left("lists_side").default_size(240.0).frame(crate::sortbar::toolbar_frame(ui).inner_margin(12)).show(ui, |ui| {
-            ui.heading("Lists");
-            ui.horizontal(|ui| {
-                let edit = ui.add(egui::TextEdit::singleline(&mut self.lists.new_name).hint_text("New list name").desired_width(150.0));
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Create").clicked() || enter) && !self.lists.new_name.trim().is_empty() {
-                    acts.push(Act::Create);
+        // Phones: the list of lists fills the screen until one is opened; the opened list has a back button.
+        let compact = crate::compact(ui.ctx());
+        let open = self
+            .lists
+            .selected
+            .filter(|id| self.lists.cache.iter().any(|l| l.0 == *id));
+        if let Some(id) = open.filter(|_| compact) {
+            let name = self.lists.cache.iter().find(|l| l.0 == id).map(|l| l.1.clone()).unwrap_or_default();
+            egui::Panel::top("lists_back").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
+                let spec = crate::sortbar::BarSpec { back: true, ..Default::default() };
+                if crate::sortbar::app_bar(ui, "lists_back", spec, |ui, part| if part == crate::sortbar::Part::Title { crate::sortbar::title(ui, &name) }).back {
+                    self.lists.selected = None;
                 }
             });
-            ui.separator();
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for (id, name, count) in &self.lists.cache {
-                    if ui.selectable_label(self.lists.selected == Some(*id), format!("{name}  ({count})")).clicked() {
-                        acts.push(Act::Select(*id));
-                    }
-                }
-                if self.lists.cache.is_empty() {
-                    ui.weak("No lists yet. Create one here, or use “Add to list” on any comic.");
-                }
-            });
-        });
+        }
+        let side = if compact && open.is_none() {
+            egui::Panel::left("lists_side")
+                .exact_size(ui.available_width())
+                .resizable(false)
+        } else {
+            egui::Panel::left("lists_side").default_size(240.0)
+        };
+        if !compact || open.is_none() {
+            side.frame(crate::sortbar::toolbar_frame(ui).inner_margin(12))
+                .show(ui, |ui| {
+                    ui.heading("Lists");
+                    ui.horizontal(|ui| {
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.lists.new_name)
+                                .hint_text("New list name")
+                                .desired_width(150.0),
+                        );
+                        let enter =
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (ui.button("Create").clicked() || enter)
+                            && !self.lists.new_name.trim().is_empty()
+                        {
+                            acts.push(Act::Create);
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for (id, name, count) in &self.lists.cache {
+                            if ui
+                                .selectable_label(
+                                    self.lists.selected == Some(*id),
+                                    format!("{name}  ({count})"),
+                                )
+                                .clicked()
+                            {
+                                acts.push(Act::Select(*id));
+                            }
+                        }
+                        if self.lists.cache.is_empty() {
+                            ui.weak(
+                                "No lists yet. Create one here, or use “Add to list” on any comic.",
+                            );
+                        }
+                    });
+                });
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(list) = self.lists.selected.filter(|id| self.lists.cache.iter().any(|l| l.0 == *id)) else {
                 ui.label("Select a list.");
                 return;
             };
-            ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.lists.rename).desired_width(260.0).font(egui::TextStyle::Heading));
+            ui.horizontal_wrapped(|ui| {
+                let w = if compact { ui.available_width() } else { 260.0 };
+                let r = ui.add(egui::TextEdit::singleline(&mut self.lists.rename).desired_width(w).font(egui::TextStyle::Heading));
                 if r.lost_focus() && !self.lists.rename.trim().is_empty() {
                     acts.push(Act::Rename(list));
                 }

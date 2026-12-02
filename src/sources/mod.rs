@@ -20,9 +20,8 @@ pub struct Listing {
 #[derive(Clone, Debug, Default)]
 pub struct ListPage {
     pub items: Vec<Listing>,
+    /// Sites that don't report a total give this page plus one more if this one was full.
     pub total_pages: u32,
-    /// The site doesn't report a total: `total_pages` is only "this page, plus one more if this one was full".
-    pub open_ended: bool,
 }
 
 #[derive(Clone, Debug, Default)]

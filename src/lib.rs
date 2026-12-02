@@ -28,19 +28,35 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 /// True on Android and iOS: no file dialogs, no "show in folder", no command-line file.
 pub const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
+/// Phone layout (narrower than 600 points, a phone on its side: under 480 tall, or any portrait window such as an
+/// upright tablet): bottom tab bar, one-column layouts, filters behind a button. Landscape tablets and desktop
+/// windows get the side rail and wider layouts.
+pub fn compact(ctx: &egui::Context) -> bool {
+    let r = ctx.content_rect();
+    r.width() < 600.0 || r.height() < 480.0 || r.height() > r.width()
+}
+
 /// Runs the app. `open` is a comic file to add to the library and open (desktop "Open with").
 pub fn run(mut options: eframe::NativeOptions, open: Option<PathBuf>) -> eframe::Result {
     if MOBILE {
         options.persistence_path = Some(app_dir().join("app.ron"));
     }
-    eframe::run_native("ComicReader", options, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, open)))))
+    eframe::run_native(
+        "ComicReader",
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, open)))),
+    )
 }
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
+    android::init_logging();
     android::init(&app);
-    let options = eframe::NativeOptions { android_app: Some(app), ..Default::default() };
+    let options = eframe::NativeOptions {
+        android_app: Some(app),
+        ..Default::default()
+    };
     if let Err(e) = run(options, None) {
         eprintln!("ComicReader: {e}");
     }
@@ -174,6 +190,9 @@ pub struct App {
     comics: Vec<Comic>,
     comics_dirty: bool,
     view: View,
+    /// Views left, most recent last, for the Back key (Android Back, mouse back button).
+    history: Vec<View>,
+    last_view: View,
     /// Last view + open comic written to settings, restored on the next launch.
     saved_state: String,
     reader: Option<Reader>,
@@ -239,6 +258,8 @@ impl App {
             comics: Vec::new(),
             comics_dirty: true,
             view: View::Library,
+            history: Vec::new(),
+            last_view: View::Library,
             saved_state: String::new(),
             reader: None,
             tx,
@@ -577,7 +598,8 @@ impl App {
         let touch = match self.touch_mode {
             TouchMode::On => true,
             TouchMode::Off => false,
-            TouchMode::Auto => self.touch_seen,
+            // Phones and tablets start touch-sized, instead of growing on the first tap.
+            TouchMode::Auto => MOBILE || self.touch_seen,
         };
         if self.touch_applied == Some(touch) {
             return;
@@ -604,46 +626,78 @@ impl App {
         });
     }
 
-    /// Main navigation: a left rail on wide windows, a wrapped strip along the top on narrow ones (phones).
+    /// Main navigation: a left rail on wide windows (desktop, tablets), a bottom tab bar on phones.
     fn nav(&mut self, ui: &mut egui::Ui) {
-        let narrow = ui.ctx().content_rect().width() < 700.0;
         let frame = sortbar::toolbar_frame(ui);
-        if narrow {
-            egui::Panel::top("nav").frame(frame).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| self.nav_items(ui, false));
-                if !self.status.is_empty() {
-                    ui.add(egui::Label::new(egui::RichText::new(&self.status).weak()).truncate());
-                }
-            });
+        // The keyboard covers the tab bar, as in other Android apps, instead of pushing it up over the page.
+        let keyboard_up = ui.data(|d| d.get_temp::<bool>(egui::Id::NULL.with("keyboard_up")).unwrap_or(false));
+        if compact(ui.ctx()) {
+            if keyboard_up {
+                return;
+            }
+            egui::Panel::bottom("nav")
+                .frame(frame.inner_margin(egui::Margin::symmetric(4, 2)))
+                .show(ui, |ui| {
+                    if !self.status.is_empty() {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&self.status).weak().small())
+                                .truncate(),
+                        );
+                    }
+                    self.tab_bar(ui);
+                });
         } else {
             let collapsed = self.nav_collapsed;
             let icon = self.app_icon(ui.ctx());
-            egui::Panel::left("nav").resizable(false).exact_size(if collapsed { 64.0 } else { 196.0 }).frame(frame.inner_margin(10)).show(ui, |ui| {
-                // The app icon heads the rail; clicking it collapses the rail to icons (and back).
-                let toggle = ui
-                    .horizontal(|ui| {
-                        let r = ui.add(egui::Button::image(egui::Image::new(&icon).fit_to_exact_size(egui::vec2(32.0, 32.0))).frame(false));
-                        if !collapsed {
-                            ui.label(egui::RichText::new("ComicReader").strong().size(16.0));
-                        }
-                        r
-                    })
-                    .inner
-                    .on_hover_text(if collapsed { "Expand menu" } else { "Collapse menu" });
-                if toggle.clicked() {
-                    self.nav_collapsed = !collapsed;
-                    self.db.set_setting("nav_collapsed", if self.nav_collapsed { "true" } else { "false" });
-                }
-                ui.add_space(10.0);
-                self.nav_items(ui, true);
-                if !collapsed {
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                        if !self.status.is_empty() {
-                            ui.add(egui::Label::new(egui::RichText::new(&self.status).weak().small()).wrap());
-                        }
-                    });
-                }
-            });
+            egui::Panel::left("nav")
+                .resizable(false)
+                .exact_size(if collapsed { 72.0 } else { 196.0 })
+                .frame(frame.inner_margin(10))
+                .show(ui, |ui| {
+                    // The app icon heads the rail; clicking it collapses the rail to icons (and back).
+                    let header = |ui: &mut egui::Ui| {
+                            // A clickable image, not a button: touch-mode button padding would make it wider
+                            // than the collapsed rail.
+                            let r = ui.add(
+                                egui::Image::new(&icon)
+                                    .fit_to_exact_size(egui::vec2(32.0, 32.0))
+                                    .sense(egui::Sense::click()),
+                            );
+                            if !collapsed {
+                                ui.label(egui::RichText::new("ComicReader").strong().size(16.0));
+                            }
+                            r
+                    };
+                    let toggle = if collapsed { ui.vertical_centered(header) } else { ui.horizontal(header) };
+                    let toggle = toggle
+                        .inner
+                        .on_hover_text(if collapsed {
+                            "Expand menu"
+                        } else {
+                            "Collapse menu"
+                        });
+                    if toggle.clicked() {
+                        self.nav_collapsed = !collapsed;
+                        self.db.set_setting(
+                            "nav_collapsed",
+                            if self.nav_collapsed { "true" } else { "false" },
+                        );
+                    }
+                    ui.add_space(10.0);
+                    self.nav_items(ui);
+                    if !collapsed {
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                            if !self.status.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&self.status).weak().small(),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                    }
+                });
         }
     }
 
@@ -658,63 +712,231 @@ impl App {
             .clone()
     }
 
-    fn nav_items(&mut self, ui: &mut egui::Ui, rail: bool) {
+    /// The main destinations: (selected, glyph, label, badge, view to open).
+    fn destinations(&self) -> [(bool, &'static str, &'static str, String, View); 6] {
+        let v = self.view;
         let active = self.downloads.iter().filter(|d| d.state.active()).count();
-        let width = if rail { ui.available_width() } else { 0.0 };
-        let icons_only = rail && self.nav_collapsed;
-        // (glyph, label): collapsed rails show the glyph with the label as a tooltip.
-        let item = |ui: &mut egui::Ui, selected: bool, (glyph, label): (&str, &str), badge: String| {
+        let browse = if self.browse.series.is_some() && v == View::Browse {
+            View::Series
+        } else {
+            View::Browse
+        };
+        [
+            (
+                matches!(v, View::Library | View::Comic(_)),
+                "📚",
+                "Library",
+                String::new(),
+                View::Library,
+            ),
+            (
+                matches!(v, View::Browse | View::Series),
+                "🔍",
+                "Browse",
+                String::new(),
+                browse,
+            ),
+            (
+                matches!(v, View::Pulls | View::MetronSeries(_)),
+                "📅",
+                "Pulls",
+                String::new(),
+                View::Pulls,
+            ),
+            (v == View::Lists, "☰", "Lists", String::new(), View::Lists),
+            (
+                v == View::Downloads,
+                "⬇",
+                "Downloads",
+                if active > 0 {
+                    active.to_string()
+                } else {
+                    String::new()
+                },
+                View::Downloads,
+            ),
+            (
+                v == View::Settings,
+                "⚙",
+                "Settings",
+                String::new(),
+                View::Settings,
+            ),
+        ]
+    }
+
+    fn go_to(&mut self, view: View) {
+        if view != self.view {
+            // A half-finished link search doesn't follow you to other pages.
+            self.pulls.linking = None;
+        }
+        self.view = view;
+    }
+
+    /// Phone tab bar: one equal-width tab per destination, glyph over a small label.
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        // Library, Browse, Pulls, Downloads, then More (Lists, Settings, Resume reading) in a sheet.
+        let [library, browse, pulls, lists, downloads, settings] = self.destinations();
+        let more_id = egui::Id::NULL.with("more_sheet");
+        let more = (lists.0 || settings.0, "☰", "More", String::new(), View::Settings);
+        let dests = [library, browse, pulls, downloads, more];
+        let w = ui.available_width() / dests.len() as f32;
+        let mut go = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (selected, glyph, label, badge, view) in dests {
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(w, 54.0), egui::Sense::click());
+                let v = ui.visuals();
+                let color = if selected {
+                    v.selection.stroke.color
+                } else {
+                    v.weak_text_color()
+                };
+                if selected {
+                    let pill = egui::Rect::from_center_size(
+                        rect.center_top() + egui::vec2(0.0, 18.0),
+                        egui::vec2(52.0, 28.0),
+                    );
+                    ui.painter()
+                        .rect_filled(pill, 14.0, v.selection.bg_fill.gamma_multiply(0.5));
+                }
+                ui.painter().text(
+                    rect.center_top() + egui::vec2(0.0, 18.0),
+                    egui::Align2::CENTER_CENTER,
+                    glyph,
+                    egui::FontId::proportional(20.0),
+                    color,
+                );
+                ui.painter().text(
+                    rect.center_bottom() - egui::vec2(0.0, 9.0),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::proportional(12.0),
+                    color,
+                );
+                if !badge.is_empty() {
+                    let c = rect.center_top() + egui::vec2(16.0, 8.0);
+                    ui.painter()
+                        .circle_filled(c, 8.0, egui::Color32::from_rgb(200, 60, 60));
+                    ui.painter().text(
+                        c,
+                        egui::Align2::CENTER_CENTER,
+                        badge,
+                        egui::FontId::proportional(10.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+                if resp.clicked() {
+                    if label == "More" {
+                        ui.data_mut(|d| d.insert_temp(more_id, true));
+                    } else {
+                        go = Some(view);
+                    }
+                }
+            }
+        });
+        if ui.data(|d| d.get_temp::<bool>(more_id).unwrap_or(false)) {
+            let width = (ui.ctx().content_rect().width() - 48.0).min(480.0);
+            let modal = egui::Modal::new(more_id.with("modal")).show(ui.ctx(), |ui| {
+                ui.set_width(width);
+                let mut item = |ui: &mut egui::Ui, (selected, glyph, label, _, view): (bool, &str, &str, String, View)| {
+                    let text = egui::RichText::new(format!("{glyph}   {label}")).size(18.0);
+                    if ui.add(egui::Button::selectable(selected, text).min_size(egui::vec2(width, 48.0))).clicked() {
+                        go = Some(view);
+                    }
+                };
+                item(ui, lists);
+                item(ui, settings);
+                if self.reader.is_some() {
+                    item(ui, (false, "▶", "Resume reading", String::new(), View::Reader));
+                }
+            });
+            if go.is_some() || modal.should_close() {
+                ui.data_mut(|d| d.remove_temp::<bool>(more_id));
+            }
+        }
+        if let Some(v) = go {
+            self.go_to(v);
+        }
+    }
+
+    /// Rail entries: destinations, then resume reading, full screen and activity.
+    fn nav_items(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        let icons_only = self.nav_collapsed;
+        // Collapsed rails show the glyph with the label as a tooltip.
+        let item = |ui: &mut egui::Ui, selected: bool, glyph: &str, label: &str, badge: String| {
             let r = if icons_only {
-                let text = if badge.is_empty() { glyph.to_string() } else { format!("{glyph}{badge}") };
-                ui.add(egui::Button::selectable(selected, egui::RichText::new(text).size(18.0)).min_size(egui::vec2(width, 36.0))).on_hover_text(label)
+                let text = if badge.is_empty() {
+                    glyph.to_string()
+                } else {
+                    format!("{glyph}{badge}")
+                };
+                // Exact rail width (min_size adds the button padding and overhangs the rail), glyph centred under
+                // the app icon by the grow atoms on both sides; no gap, or the atom gaps overflow the rail.
+                ui.add_sized(
+                    egui::vec2(width, 36.0),
+                    egui::Button::selectable(selected, (egui::Atom::grow(), egui::RichText::new(text).size(18.0), egui::Atom::grow())).gap(0.0),
+                )
+                .on_hover_text(label)
             } else {
-                ui.add(egui::Button::selectable(selected, format!("{glyph}  {label}")).right_text(badge).min_size(egui::vec2(width, if rail { 32.0 } else { 0.0 })))
+                ui.add(
+                    egui::Button::selectable(selected, format!("{glyph}  {label}"))
+                        .right_text(badge)
+                        .min_size(egui::vec2(width, 32.0)),
+                )
             };
             r.clicked()
         };
-        let v = self.view;
-        let before = v;
-        if item(ui, matches!(v, View::Library | View::Comic(_)), ("📚", "Library"), String::new()) {
-            self.view = View::Library;
+        let mut go = None;
+        for (selected, glyph, label, badge, view) in self.destinations() {
+            if item(ui, selected, glyph, label, badge) {
+                go = Some(view);
+            }
         }
-        if item(ui, matches!(v, View::Browse | View::Series), ("🔍", "Browse"), String::new()) {
-            self.view = if self.browse.series.is_some() && v == View::Browse { View::Series } else { View::Browse };
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        if self.reader.is_some() && item(ui, false, "▶", "Resume reading", String::new()) {
+            go = Some(View::Reader);
         }
-        if item(ui, matches!(v, View::Pulls | View::MetronSeries(_)), ("📅", "Pulls"), String::new()) {
-            self.view = View::Pulls;
+        if !MOBILE {
+            let label = if self.fullscreen {
+                "Exit full screen"
+            } else {
+                "Full screen"
+            };
+            if item(
+                ui,
+                false,
+                "⛶",
+                label,
+                if icons_only {
+                    String::new()
+                } else {
+                    "F11".into()
+                },
+            ) {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!self.fullscreen));
+            }
         }
-        if item(ui, v == View::Lists, ("☰", "Lists"), String::new()) {
-            self.view = View::Lists;
-        }
-        if item(ui, v == View::Downloads, ("⬇", "Downloads"), if active > 0 { active.to_string() } else { String::new() }) {
-            self.view = View::Downloads;
-        }
-        if item(ui, v == View::Settings, ("⚙", "Settings"), String::new()) {
-            self.view = View::Settings;
-        }
-        if rail {
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(4.0);
-        }
-        if self.reader.is_some() && item(ui, false, ("▶", "Resume reading"), String::new()) {
-            self.view = View::Reader;
-        }
-        let label = if self.fullscreen { "Exit full screen" } else { "Full screen" };
-        if item(ui, false, ("⛶", label), if icons_only { String::new() } else { "F11".into() }) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!self.fullscreen));
-        }
-        if active > 0 || self.importing {
+        let active = self.downloads.iter().any(|d| d.state.active());
+        if active || self.importing {
             ui.horizontal(|ui| {
                 ui.spinner();
                 if !icons_only {
-                    ui.weak(if self.importing { "Importing…" } else { "Downloading…" });
+                    ui.weak(if self.importing {
+                        "Importing…"
+                    } else {
+                        "Downloading…"
+                    });
                 }
             });
         }
-        if self.view != before {
-            // A half-finished link search doesn't follow you to other pages.
-            self.pulls.linking = None;
+        if let Some(v) = go {
+            self.go_to(v);
         }
     }
 
@@ -729,16 +951,19 @@ impl App {
             ui.heading("Settings");
             ui.add_space(8.0);
             sortbar::titled_card(ui, "Library", |ui| {
-                egui::Grid::new("set_library").num_columns(2).spacing([24.0, 10.0]).min_col_width(170.0).show(ui, |ui| {
+                sortbar::form(ui, "set_library", |ui| {
                     ui.label("Library folder (downloads go here)");
                     ui.horizontal(|ui| {
                         ui.monospace(self.lib_dir.display().to_string());
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         if ui.button("Change…").clicked()
-                            && let Some(dir) = rfd::FileDialog::new().set_directory(&self.lib_dir).pick_folder()
+                            && let Some(dir) = rfd::FileDialog::new()
+                                .set_directory(&self.lib_dir)
+                                .pick_folder()
                         {
                             self.lib_dir = dir;
-                            self.db.set_setting("library_dir", &self.lib_dir.to_string_lossy());
+                            self.db
+                                .set_setting("library_dir", &self.lib_dir.to_string_lossy());
                         }
                     });
                     ui.end_row();
@@ -748,7 +973,10 @@ impl App {
                         ui.label("Storage access");
                         if android::has_storage_access() {
                             ui.label("Granted");
-                        } else if ui.button("Grant \"All files access\"").on_hover_text("Needed to read and download into the Comics folder").clicked()
+                        } else if ui
+                            .button("Grant \"All files access\"")
+                            .on_hover_text("Needed to read and download into the Comics folder")
+                            .clicked()
                             && let Err(e) = android::request_storage_access()
                         {
                             self.status = format!("Could not open the permission page: {e}");
@@ -763,7 +991,7 @@ impl App {
             });
             ui.add_space(10.0);
             sortbar::titled_card(ui, "Display", |ui| {
-                egui::Grid::new("set_display").num_columns(2).spacing([24.0, 10.0]).min_col_width(170.0).show(ui, |ui| {
+                sortbar::form(ui, "set_display", |ui| {
                     ui.label("Touch mode");
                     ui.horizontal(|ui| {
                         let before = self.touch_mode;
@@ -771,44 +999,55 @@ impl App {
                         ui.selectable_value(&mut self.touch_mode, TouchMode::On, "On");
                         ui.selectable_value(&mut self.touch_mode, TouchMode::Off, "Off");
                         if before != self.touch_mode {
-                            self.db.set_setting("touch_mode", &format!("{:?}", self.touch_mode));
+                            self.db
+                                .set_setting("touch_mode", &format!("{:?}", self.touch_mode));
                         }
                     });
                     ui.end_row();
-
                 });
             });
             ui.add_space(10.0);
             sortbar::titled_card(ui, "Reader", |ui| {
-                egui::Grid::new("set_reader").num_columns(2).spacing([24.0, 10.0]).min_col_width(170.0).show(ui, |ui| {
+                sortbar::form(ui, "set_reader", |ui| {
                     ui.label("Reader defaults");
-                    ui.horizontal_wrapped(|ui| {
+                    // One row per option group: a single wrapped strip overlapped the next grid row when it wrapped.
+                    ui.vertical(|ui| {
                         use reader::{Anim, Mode};
                         let before = self.reader_settings.encode();
                         let s = &mut self.reader_settings;
-                        ui.selectable_value(&mut s.mode, Mode::Single, "Single");
-                        ui.selectable_value(&mut s.mode, Mode::Dual, "Dual");
-                        ui.selectable_value(&mut s.mode, Mode::DualCover, "Dual + cover");
-                        ui.separator();
-                        ui.checkbox(&mut s.rtl, "Right-to-left");
-                        ui.separator();
-                        ui.selectable_value(&mut s.anim, Anim::Curl, "Curl");
-                        ui.selectable_value(&mut s.anim, Anim::Slide, "Slide");
-                        ui.selectable_value(&mut s.anim, Anim::None, "No animation");
-                        ui.separator();
-                        ui.checkbox(&mut s.shadow, "Spine shadow");
-                        ui.separator();
-                        ui.label("Light:");
-                        ui.selectable_value(&mut s.ambience, reader::Ambience::Off, "Off");
-                        ui.selectable_value(&mut s.ambience, reader::Ambience::Beach, "Beach");
-                        ui.selectable_value(&mut s.ambience, reader::Ambience::Meadow, "Meadow");
-                        ui.selectable_value(&mut s.ambience, reader::Ambience::Woods, "Woods");
+                        let row = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+                            ui.horizontal_wrapped(|ui| add(ui));
+                        };
+                        row(ui, &mut |ui| {
+                            ui.selectable_value(&mut s.mode, Mode::Single, "Single");
+                            ui.selectable_value(&mut s.mode, Mode::Dual, "Dual");
+                            ui.selectable_value(&mut s.mode, Mode::DualCover, "Dual + cover");
+                        });
+                        row(ui, &mut |ui| {
+                            ui.checkbox(&mut s.rtl, "Right-to-left");
+                            ui.checkbox(&mut s.shadow, "Spine shadow");
+                        });
+                        row(ui, &mut |ui| {
+                            ui.selectable_value(&mut s.anim, Anim::Curl, "Curl");
+                            ui.selectable_value(&mut s.anim, Anim::Slide, "Slide");
+                            ui.selectable_value(&mut s.anim, Anim::None, "No animation");
+                        });
+                        row(ui, &mut |ui| {
+                            ui.label("Light:");
+                            ui.selectable_value(&mut s.ambience, reader::Ambience::Off, "Off");
+                            ui.selectable_value(&mut s.ambience, reader::Ambience::Beach, "Beach");
+                            ui.selectable_value(&mut s.ambience, reader::Ambience::Meadow, "Meadow");
+                            ui.selectable_value(&mut s.ambience, reader::Ambience::Woods, "Woods");
+                        });
                         ui.checkbox(&mut s.sound, "Ambient sound");
                         if before != s.encode() {
                             self.db.set_setting("reader", &s.encode());
                             // The comic left open ("Resume reading") picks the change up too, keeping its reading direction.
                             if let Some(r) = &mut self.reader {
-                                r.settings = reader::ReaderSettings { rtl: r.settings.rtl, ..*s };
+                                r.settings = reader::ReaderSettings {
+                                    rtl: r.settings.rtl,
+                                    ..*s
+                                };
                             }
                         }
                     });
@@ -821,16 +1060,15 @@ impl App {
                         ui.label(format!("{0} not found. Put {0} (from github.com/bblanchon/pdfium-binaries) next to the ComicReader executable.", formats::PDFIUM_LIB));
                     }
                     ui.end_row();
-
                 });
             });
             ui.add_space(10.0);
             sortbar::titled_card(ui, "Tracking", |ui| {
-                egui::Grid::new("set_tracking").num_columns(2).spacing([24.0, 10.0]).min_col_width(170.0).show(ui, |ui| {
+                sortbar::form(ui, "set_tracking", |ui| {
                     ui.label("Metron API token");
                     ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            let r = ui.add(egui::TextEdit::singleline(&mut self.metron_token).password(true).desired_width(320.0));
+                        ui.horizontal_wrapped(|ui| {
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.metron_token).password(true).desired_width(ui.available_width().min(320.0)));
                             if r.changed() {
                                 self.db.set_setting("metron_token", self.metron_token.trim());
                             }
@@ -864,7 +1102,6 @@ impl App {
                         });
                     });
                     ui.end_row();
-
                 });
             });
             ui.add_space(10.0);
@@ -879,6 +1116,16 @@ impl eframe::App for App {
         self.apply_touch_style(&ctx);
         #[cfg(target_os = "android")]
         android::sync_keyboard(&ctx);
+        // Back with a menu or sheet open closes just that, not the page underneath.
+        let popup = egui::Popup::is_any_open(&ctx);
+        if (popup || ctx.memory(|m| m.top_modal_layer().is_some())) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)) {
+            if popup {
+                egui::Popup::close_all(&ctx);
+            } else {
+                // Modals close on Escape.
+                ctx.input_mut(|i| i.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }));
+            }
+        }
         let state = self.state_key();
         if state != self.saved_state {
             self.db.set_setting("last_state", &state);
@@ -895,6 +1142,17 @@ impl eframe::App for App {
             && fs != self.fullscreen
         {
             self.fullscreen = fs;
+        }
+
+        self.safe_area(ui);
+
+        if self.view != self.last_view {
+            self.history.retain(|v| *v != self.view);
+            self.history.push(self.last_view);
+            if self.history.len() > 30 {
+                self.history.remove(0);
+            }
+            self.last_view = self.view;
         }
 
         if self.view == View::Reader
@@ -922,7 +1180,7 @@ impl eframe::App for App {
                     }
                     ReaderEvent::Close => {
                         self.reader = None;
-                        self.view = View::Library;
+                        self.go_back();
                     }
                 }
             }
@@ -933,6 +1191,11 @@ impl eframe::App for App {
         }
         if let Some(r) = &mut self.reader {
             r.pause_sound();
+        }
+
+        if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack)) && !ctx.egui_wants_keyboard_input()
+        {
+            self.go_back();
         }
 
         self.auto_tick(&ctx);
@@ -948,6 +1211,61 @@ impl eframe::App for App {
             View::Downloads => self.downloads_ui(ui),
             View::Settings => self.settings_ui(ui),
             View::Reader => {}
+        }
+    }
+}
+
+impl App {
+    /// Keeps content clear of the status bar, navigation bar, display cutout and soft keyboard (Android draws under them).
+    fn safe_area(&self, ui: &mut egui::Ui) {
+        #[cfg(target_os = "android")]
+        {
+            android::set_reading(self.view == View::Reader);
+            let ppp = ui.ctx().pixels_per_point();
+            let [l, t, r, b] = android::insets().map(|v| v / ppp);
+            // Taller than any navigation bar: the on-screen keyboard is up.
+            ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("keyboard_up"), b > 150.0));
+            let fill = if self.view == View::Reader {
+                egui::Color32::BLACK
+            } else {
+                sortbar::card_fill(ui)
+            };
+            let frame = egui::Frame::NONE.fill(fill);
+            for (panel, size) in [
+                (egui::Panel::top("inset_top"), t),
+                (egui::Panel::bottom("inset_bottom"), b),
+                (egui::Panel::left("inset_left"), l),
+                (egui::Panel::right("inset_right"), r),
+            ] {
+                if size >= 1.0 {
+                    panel
+                        .resizable(false)
+                        .exact_size(size)
+                        .frame(frame)
+                        .show_separator_line(false)
+                        .show(ui, |_| {});
+                }
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = ui;
+    }
+
+    /// Back key outside the reader: previous view, or (Android) leave the app from the library.
+    fn go_back(&mut self) {
+        while let Some(v) = self.history.pop() {
+            if v != self.view && v != View::Reader {
+                self.view = v;
+                self.last_view = v;
+                return;
+            }
+        }
+        if self.view != View::Library {
+            self.view = View::Library;
+            self.last_view = View::Library;
+        } else {
+            #[cfg(target_os = "android")]
+            android::move_to_back();
         }
     }
 }

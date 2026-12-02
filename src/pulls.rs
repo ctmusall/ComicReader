@@ -667,26 +667,54 @@ impl App {
     pub fn pulls_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut acts = Vec::new();
+        let tab_before = self.pulls.tab;
         egui::Panel::top("pulls_tabs").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.pulls.tab, Tab::Home, "This week");
-                ui.selectable_value(&mut self.pulls.tab, Tab::Week, "Releases");
-                ui.selectable_value(&mut self.pulls.tab, Tab::Pulls, "My pulls");
-                ui.selectable_value(&mut self.pulls.tab, Tab::Want, "Want list");
-                ui.separator();
-                ui.selectable_value(&mut self.pulls.manga, false, "Comics");
-                ui.selectable_value(&mut self.pulls.manga, true, "Manga");
-                let hint = if self.pulls.manga { "Find a manga on AniList…" } else { "Find a series on Metron…" };
-                let edit = ui.add(egui::TextEdit::singleline(&mut self.pulls.search).hint_text(hint).desired_width(220.0));
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Find").clicked() || enter) && !self.pulls.search.trim().is_empty() {
-                    self.search_metron(&ctx, self.pulls.search.clone());
+            let compact = crate::sortbar::bar_narrow(ui);
+            let names: [(Tab, &str); 4] = if compact {
+                [(Tab::Home, "This week"), (Tab::Week, "Releases"), (Tab::Pulls, "Pulls"), (Tab::Want, "Wants")]
+            } else {
+                [(Tab::Home, "This week"), (Tab::Week, "Releases"), (Tab::Pulls, "My pulls"), (Tab::Want, "Want list")]
+            };
+            let spec = crate::sortbar::BarSpec { search: true, ..Default::default() };
+            let bar = crate::sortbar::app_bar(ui, "pulls_tools", spec, |ui, part| match part {
+                crate::sortbar::Part::Title => crate::sortbar::title(ui, "Pulls"),
+                crate::sortbar::Part::Search => {
+                    if compact {
+                        // Comics or manga picks what the search finds.
+                        egui::ComboBox::from_id_salt("pulls_kind").width(70.0).selected_text(if self.pulls.manga { "Manga" } else { "Comics" }).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.pulls.manga, false, "Comics");
+                            ui.selectable_value(&mut self.pulls.manga, true, "Manga");
+                        });
+                    } else {
+                        crate::sortbar::tabs(ui, &mut self.pulls.tab, &names);
+                        ui.separator();
+                        ui.selectable_value(&mut self.pulls.manga, false, "Comics");
+                        ui.selectable_value(&mut self.pulls.manga, true, "Manga");
+                    }
+                    let hint = if self.pulls.manga { "Find a manga on AniList…" } else { "Find a series on Metron…" };
+                    let edit = crate::sortbar::search_field(ui, &mut self.pulls.search, hint, 220.0, 50.0);
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Find").clicked() || enter) && !self.pulls.search.trim().is_empty() {
+                        self.search_metron(&ctx, self.pulls.search.clone());
+                    }
                 }
-                if self.pulls.search_loading {
+                crate::sortbar::Part::Actions if self.pulls.search_loading => {
                     ui.spinner();
                 }
+                _ => {}
             });
+            if bar.search_closed {
+                self.pulls.search.clear();
+            }
+            if compact {
+                crate::sortbar::tabs(ui, &mut self.pulls.tab, &names);
+            }
         });
+        // Picking a tab leaves the search results.
+        if self.pulls.tab != tab_before {
+            self.pulls.search_results = None;
+            self.pulls.search_loading = false;
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             if self.no_token_ui(ui) {
                 return;
@@ -760,69 +788,111 @@ impl App {
                 };
                 if let Some(local) = link_to {
                     // Link dialog: compact rows with a small cover.
-                    egui::ScrollArea::vertical().id_salt("series_results").max_height(420.0).show(ui, |ui| {
-                        for (s, cover) in &v {
-                            ui.horizontal(|ui| {
-                                let (rect, _) = ui.allocate_exact_size(vec2(40.0, 60.0), Sense::hover());
-                                self.paint_cover(ui, cover, rect);
-                                ui.vertical(|ui| {
-                                    ui.strong(s.label());
-                                    ui.weak(sub(s));
-                                    if ui.button("Link to this series").clicked() {
-                                        acts.push(Act::Link(local, s.id));
-                                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("series_results")
+                        .max_height(420.0)
+                        .show(ui, |ui| {
+                            for (s, cover) in &v {
+                                ui.horizontal(|ui| {
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(vec2(40.0, 60.0), Sense::hover());
+                                    self.paint_cover(ui, cover, rect);
+                                    ui.vertical(|ui| {
+                                        ui.strong(s.label());
+                                        ui.weak(sub(s));
+                                        if ui.button("Link to this series").clicked() {
+                                            acts.push(Act::Link(local, s.id));
+                                        }
+                                    });
                                 });
-                            });
-                        }
-                    });
+                            }
+                        });
                     return;
                 }
-                egui::ScrollArea::vertical().id_salt("series_results").auto_shrink(false).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for (s, cover) in &v {
-                            let (rect, resp) = ui.allocate_exact_size(CARD, Sense::click());
-                            if !ui.is_rect_visible(rect) {
-                                continue;
-                            }
-                            let cover_rect = Rect::from_min_size(rect.min, vec2(CARD.x, COVER_H));
-                            self.paint_cover(ui, cover, cover_rect);
-                            let painter = ui.painter_at(rect);
-                            let on = pulled.contains(&s.id);
-                            if on {
-                                painter.rect_stroke(cover_rect, 4.0, egui::Stroke::new(3.0, Color32::from_rgb(250, 200, 60)), egui::StrokeKind::Inside);
-                            } else if resp.hovered() {
-                                painter.rect_stroke(cover_rect, 4.0, egui::Stroke::new(2.0, ui.visuals().selection.bg_fill), egui::StrokeKind::Inside);
-                            }
-                            if cover.is_empty() {
-                                painter.text(cover_rect.center(), egui::Align2::CENTER_CENTER, "No cover", egui::FontId::proportional(12.0), Color32::GRAY);
-                            }
-                            let text = Rect::from_min_max(egui::pos2(rect.left(), cover_rect.bottom() + 4.0), rect.max);
-                            let p = painter.with_clip_rect(text);
-                            let g = p.layout(s.label(), egui::FontId::proportional(13.0), ui.visuals().strong_text_color(), CARD.x);
-                            let h = g.size().y;
-                            p.galley(text.min, g, Color32::WHITE);
-                            let g2 = p.layout(sub(s), egui::FontId::proportional(11.0), ui.visuals().weak_text_color(), CARD.x);
-                            p.galley(text.min + vec2(0.0, h + 2.0), g2, Color32::WHITE);
-                            if pull_pill(ui, cover_rect, ("pull", s.id), on, false) {
-                                acts.push(Act::Pull(s.id, !on));
-                            }
-                            let resp = resp.on_hover_text(s.label());
-                            if resp.clicked() {
-                                acts.push(Act::OpenSeries(s.id));
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button("Open series").clicked() {
-                                    acts.push(Act::OpenSeries(s.id));
-                                    ui.close();
+                egui::ScrollArea::vertical()
+                    .id_salt("series_results")
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (s, cover) in &v {
+                                let (card, cover_h) =
+                                    crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
+                                let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
+                                if !ui.is_rect_visible(rect) {
+                                    continue;
                                 }
-                                if ui.button(if on { "Unpull series" } else { "Pull series" }).clicked() {
+                                let cover_rect =
+                                    Rect::from_min_size(rect.min, vec2(card.x, cover_h));
+                                self.paint_cover(ui, cover, cover_rect);
+                                let painter = ui.painter_at(rect);
+                                let on = pulled.contains(&s.id);
+                                if on {
+                                    painter.rect_stroke(
+                                        cover_rect,
+                                        4.0,
+                                        egui::Stroke::new(3.0, Color32::from_rgb(250, 200, 60)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                } else if resp.hovered() {
+                                    painter.rect_stroke(
+                                        cover_rect,
+                                        4.0,
+                                        egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                if cover.is_empty() {
+                                    painter.text(
+                                        cover_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "No cover",
+                                        egui::FontId::proportional(12.0),
+                                        Color32::GRAY,
+                                    );
+                                }
+                                let text = Rect::from_min_max(
+                                    egui::pos2(rect.left(), cover_rect.bottom() + 4.0),
+                                    rect.max,
+                                );
+                                let p = painter.with_clip_rect(text);
+                                let g = p.layout(
+                                    s.label(),
+                                    egui::FontId::proportional(13.0),
+                                    ui.visuals().strong_text_color(),
+                                    card.x,
+                                );
+                                let h = g.size().y;
+                                p.galley(text.min, g, Color32::WHITE);
+                                let g2 = p.layout(
+                                    sub(s),
+                                    egui::FontId::proportional(11.0),
+                                    ui.visuals().weak_text_color(),
+                                    card.x,
+                                );
+                                p.galley(text.min + vec2(0.0, h + 2.0), g2, Color32::WHITE);
+                                if pull_pill(ui, cover_rect, ("pull", s.id), on, false) {
                                     acts.push(Act::Pull(s.id, !on));
-                                    ui.close();
                                 }
-                            });
-                        }
+                                let resp = resp.on_hover_text(s.label());
+                                if resp.clicked() {
+                                    acts.push(Act::OpenSeries(s.id));
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui.button("Open series").clicked() {
+                                        acts.push(Act::OpenSeries(s.id));
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .button(if on { "Unpull series" } else { "Pull series" })
+                                        .clicked()
+                                    {
+                                        acts.push(Act::Pull(s.id, !on));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
                     });
-                });
             }
         }
     }
@@ -1019,34 +1089,58 @@ impl App {
     }
 
     fn issue_card(&mut self, ui: &mut egui::Ui, is: &MIssue, pulled: bool, wanted: bool, lists: &[(i64, String, i64)], acts: &mut Vec<Act>) {
-        let (rect, resp) = ui.allocate_exact_size(CARD, Sense::click());
+        let (card, cover_h) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
+        let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
         if !ui.is_rect_visible(rect) {
             return;
         }
-        let cover = Rect::from_min_size(rect.min, vec2(CARD.x, COVER_H));
+        let cover = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
         self.paint_cover(ui, &is.image, cover);
         let painter = ui.painter_at(rect);
         let owned = self.owned.get(is);
         let badge = match owned {
             Some((_, true)) => Some(("Read", Color32::from_rgb(40, 140, 70))),
             Some((_, false)) => Some(("Owned", Color32::from_rgb(60, 110, 190))),
-            None if self.pulls.finding.contains(&is.id) => Some(("Searching", Color32::from_gray(90))),
+            None if self.pulls.finding.contains(&is.id) => {
+                Some(("Searching", Color32::from_gray(90)))
+            }
             None if wanted => Some(("Wanted", Color32::from_rgb(190, 120, 40))),
             None => None,
         };
         if let Some((text, color)) = badge {
             let b = Rect::from_min_size(cover.left_top() + vec2(6.0, 6.0), vec2(62.0, 20.0));
             painter.rect_filled(b, 4.0, color);
-            painter.text(b.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(12.0), Color32::WHITE);
+            painter.text(
+                b.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                egui::FontId::proportional(12.0),
+                Color32::WHITE,
+            );
         }
         if pulled {
-            painter.rect_stroke(cover, 4.0, egui::Stroke::new(3.0, Color32::from_rgb(250, 200, 60)), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                cover,
+                4.0,
+                egui::Stroke::new(3.0, Color32::from_rgb(250, 200, 60)),
+                egui::StrokeKind::Inside,
+            );
         } else if resp.hovered() {
-            painter.rect_stroke(cover, 4.0, egui::Stroke::new(2.0, ui.visuals().selection.bg_fill), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                cover,
+                4.0,
+                egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
+                egui::StrokeKind::Inside,
+            );
         }
         let text = Rect::from_min_max(egui::pos2(rect.left(), cover.bottom() + 4.0), rect.max);
         let p = painter.with_clip_rect(text);
-        let g = p.layout(is.label(), egui::FontId::proportional(13.0), ui.visuals().strong_text_color(), CARD.x);
+        let g = p.layout(
+            is.label(),
+            egui::FontId::proportional(13.0),
+            ui.visuals().strong_text_color(),
+            card.x,
+        );
         p.galley(text.min, g, Color32::WHITE);
 
         let resp = resp.on_hover_text(format!("{}\nReleased {}", is.label(), is.store_date));
@@ -1254,21 +1348,26 @@ impl App {
         let today = Date::today().to_string();
 
         egui::Panel::top("mseries_top").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("‹ Back").clicked() {
-                    self.view = self.pulls.back.take().unwrap_or(View::Pulls);
+            let title = info.as_ref().map(|s| s.label()).unwrap_or_else(|| "Series".into());
+            let spec = crate::sortbar::BarSpec { back: true, ..Default::default() };
+            let bar = crate::sortbar::app_bar(ui, "mseries_top", spec, |ui, part| match part {
+                crate::sortbar::Part::Title => crate::sortbar::title(ui, &title),
+                crate::sortbar::Part::Actions => {
+                    if self.pulls.loading_series.contains(&id) {
+                        ui.spinner();
+                    } else if ui.button(if crate::sortbar::in_narrow_bar(ui) { "⟳" } else { "Refresh" }).clicked() {
+                        acts.push(Act::RefreshSeries(id));
+                    }
                 }
-                ui.heading(info.as_ref().map(|s| s.label()).unwrap_or_else(|| "Series".into()));
-                if self.pulls.loading_series.contains(&id) {
-                    ui.spinner();
-                } else if ui.button("Refresh").clicked() {
-                    acts.push(Act::RefreshSeries(id));
-                }
+                _ => {}
             });
+            if bar.back {
+                self.view = self.pulls.back.take().unwrap_or(View::Pulls);
+            }
         });
-        egui::Panel::left("mseries_info").default_size(300.0).frame(crate::sortbar::toolbar_frame(ui).inner_margin(12)).show(ui, |ui| {
+        crate::sortbar::info_panel(ui, "mseries_info", 300.0).frame(crate::sortbar::toolbar_frame(ui).inner_margin(12)).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(220.0, 330.0), Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(crate::sortbar::info_cover(ui, vec2(220.0, 330.0)), Sense::hover());
                 if let Some(first) = issues.first() {
                     self.paint_cover(ui, &first.image, rect);
                 }
@@ -1443,6 +1542,10 @@ impl App {
                 return;
             }
             let row_h = 66.0f32.max(ui.spacing().interact_size.y + 4.0);
+            // Rows can't wrap (fixed-height virtual list): narrower panes drop the stars (rating is in the issue
+            // card) and fold Want / Add to list into a "…" menu; phones also drop the date.
+            let narrow = ui.available_width() < 900.0;
+            let tiny = ui.available_width() < 500.0;
             egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, view.len(), |ui, range| {
                 for &is in &view[range] {
                     ui.horizontal(|ui| {
@@ -1466,8 +1569,10 @@ impl App {
                         if ui.add_sized([90.0, 24.0], egui::Button::selectable(selected, is.short())).on_hover_text("Details and credits").clicked() {
                             acts.push(Act::SelectIssue(if selected { None } else { Some(is.id) }));
                         }
-                        ui.weak(&is.store_date);
-                        if let Some(r) = stars(ui, self.db.mark("issue", is.id).rating) {
+                        if !tiny {
+                            ui.weak(&is.store_date);
+                        }
+                        if !narrow && let Some(r) = stars(ui, self.db.mark("issue", is.id).rating) {
                             acts.push(Act::Rate("issue", is.id, r));
                         }
                         let released = !is.store_date.is_empty() && is.store_date <= today;
@@ -1485,11 +1590,18 @@ impl App {
                             }
                             None => {}
                         }
-                        if owned.is_none() && ui.selectable_label(is_wanted, "Want").clicked() {
-                            acts.push(Act::Want(is.id, !is_wanted));
-                        }
-                        if let Some(pick) = add_to_list_menu(ui, &lists) {
-                            acts.push(Act::AddToList(pick, is.id));
+                        let mut more = |ui: &mut egui::Ui| {
+                            if owned.is_none() && ui.selectable_label(is_wanted, "Want").clicked() {
+                                acts.push(Act::Want(is.id, !is_wanted));
+                            }
+                            if let Some(pick) = add_to_list_menu(ui, &lists) {
+                                acts.push(Act::AddToList(pick, is.id));
+                            }
+                        };
+                        if narrow {
+                            ui.menu_button("…", more);
+                        } else {
+                            more(ui);
                         }
                     });
                 }

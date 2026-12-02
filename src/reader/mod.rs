@@ -574,12 +574,18 @@ impl Reader {
         let shown = self.toolbar || now < self.bars_until;
         let y = avail.top() + 8.0 + if shown { self.bar_h.0 } else { 0.0 };
         egui::Area::new(ui.scope_id().with("reader_menu"))
-            .fixed_pos(pos2(avail.right() - 72.0, y))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(pos2(avail.right() - 8.0, y))
             .order(egui::Order::Foreground)
             .show(&ctx, |ui| {
-                let btn = egui::Button::new(egui::RichText::new("Menu").size(16.0).color(Color32::WHITE))
-                    .fill(Color32::from_black_alpha(140))
-                    .min_size(vec2(60.0, 36.0));
+                let btn = egui::Button::new(
+                    egui::RichText::new(if shown { "Hide" } else { "Menu" })
+                        .size(16.0)
+                        .color(Color32::WHITE),
+                )
+                .fill(Color32::from_black_alpha(140))
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .min_size(vec2(60.0, 36.0));
                 if ui.add(btn).clicked() {
                     self.toolbar = !shown;
                     self.bars_until = 0.0;
@@ -642,11 +648,13 @@ impl Reader {
                 i.key_pressed(prev_key) || i.key_pressed(Key::PageUp),
                 i.key_pressed(Key::Home),
                 i.key_pressed(Key::End),
-                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::Escape) || i.key_pressed(Key::BrowserBack),
                 i.viewport().fullscreen.unwrap_or(false),
             )
         });
         let (next, prev, home, end, esc, fullscreen) = keys;
+        // Escape/Back with the options sheet or a menu open closes that, not the reader.
+        let esc = esc && ctx.memory(|m| m.top_modal_layer().is_none()) && !egui::Popup::is_any_open(ctx);
         if next {
             self.turn(true, now, avail);
         }
@@ -786,71 +794,151 @@ impl Reader {
             .fixed_pos(avail.left_top())
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::new().fill(Color32::from_black_alpha(200)).inner_margin(8.0).show(ui, |ui| {
-                    ui.set_width(avail.width() - 16.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("‹ Library").clicked() {
-                            self.events.push(ReaderEvent::Close);
-                        }
-                        ui.label(egui::RichText::new(&self.title).strong().color(Color32::WHITE));
-                        ui.separator();
-                        ui.selectable_value(&mut self.settings.mode, Mode::Single, "Single");
-                        ui.selectable_value(&mut self.settings.mode, Mode::Dual, "Dual");
-                        ui.selectable_value(&mut self.settings.mode, Mode::DualCover, "Dual + cover");
-                        ui.separator();
-                        ui.toggle_value(&mut self.settings.rtl, "Right-to-left");
-                        ui.separator();
-                        if ui.button("Fit page").clicked() {
-                            self.zoom = 1.0;
-                            self.pan = Vec2::ZERO;
-                        }
-                        if ui.button("Fit width").clicked() {
-                            self.fit_width(avail);
-                        }
-                        ui.separator();
-                        egui::ComboBox::from_id_salt("anim")
-                            .selected_text(format!("Turn: {:?}", self.settings.anim))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.settings.anim, Anim::Curl, "Curl");
-                                ui.selectable_value(&mut self.settings.anim, Anim::Slide, "Slide");
-                                ui.selectable_value(&mut self.settings.anim, Anim::None, "None");
+                egui::Frame::new()
+                    .fill(Color32::from_black_alpha(200))
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.set_width(avail.width() - 16.0);
+                        crate::sortbar::toolbar(ui, "reader_tools", |ui, part| {
+                            if part == crate::sortbar::Part::Main {
+                                if ui.button("‹ Back").clicked() {
+                                    self.events.push(ReaderEvent::Close);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&self.title)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .truncate(),
+                                );
+                                return;
+                            }
+                            crate::sortbar::group(ui, "Layout", |ui| {
+                                ui.selectable_value(
+                                    &mut self.settings.mode,
+                                    Mode::Single,
+                                    "Single",
+                                );
+                                ui.selectable_value(&mut self.settings.mode, Mode::Dual, "Dual");
+                                ui.selectable_value(
+                                    &mut self.settings.mode,
+                                    Mode::DualCover,
+                                    "Dual + cover",
+                                );
+                                ui.toggle_value(&mut self.settings.rtl, "Right-to-left");
                             });
-                        ui.toggle_value(&mut self.settings.shadow, "Spine shadow");
-                        egui::ComboBox::from_id_salt("ambience")
-                            .selected_text(format!("Light: {:?}", self.settings.ambience))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.settings.ambience, Ambience::Off, "Off");
-                                ui.selectable_value(&mut self.settings.ambience, Ambience::Beach, "Beach (sun, passing clouds)");
-                                ui.selectable_value(&mut self.settings.ambience, Ambience::Meadow, "Meadow (shade, leaves in the wind)");
-                                ui.selectable_value(&mut self.settings.ambience, Ambience::Woods, "Woods (golden light, sun shafts)");
+                            crate::sortbar::group(ui, "Zoom", |ui| {
+                                if ui.button("Fit page").clicked() {
+                                    self.zoom = 1.0;
+                                    self.pan = Vec2::ZERO;
+                                }
+                                if ui.button("Fit width").clicked() {
+                                    self.fit_width(avail);
+                                }
                             });
-                        if self.settings.ambience != Ambience::Off {
-                            ui.toggle_value(&mut self.settings.sound, "Sound");
-                        }
-                        let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                        if ui.button(if fs { "Exit full screen" } else { "Full screen" }).clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
-                        }
+                            crate::sortbar::group(ui, "Page turn", |ui| {
+                                egui::ComboBox::from_id_salt("anim")
+                                    .selected_text(format!("Turn: {:?}", self.settings.anim))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.settings.anim,
+                                            Anim::Curl,
+                                            "Curl",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.settings.anim,
+                                            Anim::Slide,
+                                            "Slide",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.settings.anim,
+                                            Anim::None,
+                                            "None",
+                                        );
+                                    });
+                                ui.toggle_value(&mut self.settings.shadow, "Spine shadow");
+                            });
+                            crate::sortbar::group(ui, "Reading spot", |ui| {
+                                egui::ComboBox::from_id_salt("ambience")
+                                    .selected_text(format!("Light: {:?}", self.settings.ambience))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.settings.ambience,
+                                            Ambience::Off,
+                                            "Off",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.settings.ambience,
+                                            Ambience::Beach,
+                                            "Beach (sun, passing clouds)",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.settings.ambience,
+                                            Ambience::Meadow,
+                                            "Meadow (shade, leaves in the wind)",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.settings.ambience,
+                                            Ambience::Woods,
+                                            "Woods (golden light, sun shafts)",
+                                        );
+                                    });
+                                if self.settings.ambience != Ambience::Off {
+                                    ui.toggle_value(&mut self.settings.sound, "Sound");
+                                }
+                            });
+                            if !crate::MOBILE {
+                                let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                                crate::sortbar::group(ui, "Window", |ui| {
+                                    if ui
+                                        .button(if fs {
+                                            "Exit full screen"
+                                        } else {
+                                            "Full screen"
+                                        })
+                                        .clicked()
+                                    {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                            !fs,
+                                        ));
+                                    }
+                                });
+                            }
+                        });
                     });
-                });
             });
         let bottom = egui::Area::new(egui::Id::unique("reader_bottom"))
             .fixed_pos(pos2(avail.left(), avail.bottom() - 56.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::new().fill(Color32::from_black_alpha(200)).inner_margin(8.0).show(ui, |ui| {
-                    ui.set_width(avail.width() - 16.0);
-                    ui.horizontal(|ui| {
-                        let (s, n) = self.spread_at(self.page);
-                        let label = if n == 2 { format!("{}-{} / {}", s + 1, s + 2, self.pages) } else { format!("{} / {}", s + 1, self.pages) };
-                        ui.label(egui::RichText::new(label).color(Color32::WHITE));
-                        let mut p = self.page + 1;
-                        ui.spacing_mut().slider_width = (avail.width() - 160.0).max(100.0);
-                        if ui.add(egui::Slider::new(&mut p, 1..=self.pages.max(1)).show_value(false)).changed() {
-                            self.set_page(p - 1);
-                        }
+                egui::Frame::new()
+                    .fill(Color32::from_black_alpha(200))
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.set_width(avail.width() - 16.0);
+                        ui.horizontal(|ui| {
+                            let (s, n) = self.spread_at(self.page);
+                            let label = if n == 2 {
+                                format!("{}-{} / {}", s + 1, s + 2, self.pages)
+                            } else {
+                                format!("{} / {}", s + 1, self.pages)
+                            };
+                            ui.label(egui::RichText::new(label).color(Color32::WHITE));
+                            let mut p = self.page + 1;
+                            ui.spacing_mut().slider_width =
+                                (ui.available_width() - 24.0).max(100.0);
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut p, 1..=self.pages.max(1))
+                                        .show_value(false),
+                                )
+                                .changed()
+                            {
+                                self.set_page(p - 1);
+                            }
+                        });
                     });
-                });
             });
         self.bar_h = (top.response.rect.height(), bottom.response.rect.height());
         if before != self.settings.encode() {

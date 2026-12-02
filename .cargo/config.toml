@@ -3,8 +3,13 @@
 IPHONEOS_DEPLOYMENT_TARGET = "15.0"
 
 # android/link holds an empty libpthread for unrar_sys's -lpthread (bionic has pthread in libc).
+# unrar_sys links no C++ runtime; without one the .so fails to load. Static, so the APK needs no libc++_shared.so.
 [target.aarch64-linux-android]
-rustflags = ["-L", "native=android/link"]
+rustflags = ["-L", "native=android/link", "-C", "link-arg=-lc++_static", "-C", "link-arg=-lc++abi"]
+
+# x86_64: the emulator.
+[target.x86_64-linux-android]
+rustflags = ["-L", "native=android/link", "-C", "link-arg=-lc++_static", "-C", "link-arg=-lc++abi"]
 
 # unrar_sys links libc++ only on macOS.
 [target.aarch64-apple-ios]

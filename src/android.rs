@@ -10,6 +10,22 @@ use winit::platform::android::activity::AndroidApp;
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static APP: OnceLock<AndroidApp> = OnceLock::new();
 
+/// Sends `log` output (ours, eframe's, wgpu's) and panics to logcat under the tag "ComicReader".
+pub fn init_logging() {
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("ComicReader"),
+    );
+    std::panic::set_hook(Box::new(|info| {
+        log::error!(
+            "{info}
+{}",
+            std::backtrace::Backtrace::force_capture()
+        )
+    }));
+}
+
 pub fn init(app: &AndroidApp) {
     if let Some(p) = app.internal_data_path() {
         let _ = DATA_DIR.set(p);
@@ -34,13 +50,16 @@ pub fn data_dir() -> Option<PathBuf> {
 
 /// Runs `f` with a JNI env and the activity. A Java exception is cleared and returned as an error.
 fn with_activity<T>(f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<T>) -> Result<T, String> {
-    let ctx = ndk_context::android_context();
-    // SAFETY: android-activity fills ndk_context with the process JavaVM and the live activity before android_main.
-    let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| e.to_string())?;
-    let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
+    // ndk_context's context is the Application, which has no window and can't start activities without
+    // FLAG_ACTIVITY_NEW_TASK: use the NativeActivity itself.
+    let app = APP.get().ok_or("Android app not initialized")?;
+    // SAFETY: both pointers are valid global references held by android-activity for the life of the process.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.map_err(|e| e.to_string())?;
+    let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
     let r = f(&mut env, &activity);
     if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe(); // stack trace to logcat (System.err); also clears it
         let _ = env.exception_clear();
     }
     r.map_err(|e| e.to_string())
@@ -74,4 +93,110 @@ pub fn root_certs() -> Vec<reqwest::Certificate> {
         .filter_map(|e| std::fs::read(e.path()).ok())
         .filter_map(|pem| reqwest::Certificate::from_pem(&pem).ok())
         .collect()
+}
+
+/// Back from the library: send the app to the background like other Android apps, keeping its state.
+pub fn move_to_back() {
+    if let Err(e) = with_activity(|env, activity| {
+        env.call_method(activity, "moveTaskToBack", "(Z)Z", &[true.into()])
+            .map(|_| ())
+    }) {
+        log::warn!("moveTaskToBack: {e}");
+    }
+}
+
+/// Space taken by the status bar, navigation bar, display cutout and soft keyboard, in physical pixels:
+/// [left, top, right, bottom]. NativeActivity draws under all of them.
+pub fn insets() -> [f32; 4] {
+    with_activity(|env, activity| {
+        let window = env
+            .call_method(activity, "getWindow", "()Landroid/view/Window;", &[])?
+            .l()?;
+        let decor = env
+            .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?
+            .l()?;
+        let wi = env
+            .call_method(
+                &decor,
+                "getRootWindowInsets",
+                "()Landroid/view/WindowInsets;",
+                &[],
+            )?
+            .l()?;
+        if wi.is_null() {
+            return Ok([0.0; 4]);
+        }
+        let ty = |env: &mut JNIEnv, name: &str| {
+            env.call_static_method("android/view/WindowInsets$Type", name, "()I", &[])?
+                .i()
+        };
+        let mask = ty(env, "systemBars")? | ty(env, "displayCutout")? | ty(env, "ime")?;
+        let ins = env
+            .call_method(
+                &wi,
+                "getInsets",
+                "(I)Landroid/graphics/Insets;",
+                &[mask.into()],
+            )?
+            .l()?;
+        let mut side = |f: &str| {
+            env.get_field(&ins, f, "I")
+                .and_then(|v| v.i())
+                .map(|v| v as f32)
+        };
+        Ok([side("left")?, side("top")?, side("right")?, side("bottom")?])
+    })
+    .unwrap_or_else(|e| {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            log::error!("window insets: {e}");
+        }
+        [0.0; 4]
+    })
+}
+
+/// Keeps the screen on while reading. Window flags are out of reach (android-activity's set_window_flags
+/// deadlocks against the running event loop), so this holds a screen wake lock instead. Acts on changes only.
+pub fn set_reading(reading: bool) {
+    static READING: AtomicBool = AtomicBool::new(false);
+    static LOCK: std::sync::Mutex<Option<jni::objects::GlobalRef>> = std::sync::Mutex::new(None);
+    if READING.swap(reading, Ordering::Relaxed) == reading {
+        return;
+    }
+    let r = with_activity(|env, activity| {
+        let mut held = LOCK.lock().unwrap();
+        if held.is_none() {
+            let name = env.new_string("power")?;
+            let pm = env
+                .call_method(
+                    activity,
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[(&name).into()],
+                )?
+                .l()?;
+            let tag = env.new_string("ComicReader:reading")?;
+            // SCREEN_BRIGHT_WAKE_LOCK | ON_AFTER_RELEASE
+            let lock = env
+                .call_method(
+                    &pm,
+                    "newWakeLock",
+                    "(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;",
+                    &[(0x0a | 0x2000_0000).into(), (&tag).into()],
+                )?
+                .l()?;
+            env.call_method(&lock, "setReferenceCounted", "(Z)V", &[false.into()])?;
+            *held = Some(env.new_global_ref(lock)?);
+        }
+        let lock = held.as_ref().unwrap();
+        if reading {
+            env.call_method(lock, "acquire", "()V", &[])?;
+        } else {
+            env.call_method(lock, "release", "()V", &[])?;
+        }
+        Ok(())
+    });
+    if let Err(e) = r {
+        log::warn!("screen wake lock: {e}");
+    }
 }

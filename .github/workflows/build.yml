@@ -61,7 +61,6 @@ jobs:
           path: ComicReader-${{ matrix.name }}*
 
   android:
-    if: false # temporarily disabled: mobile builds aren't release-ready yet
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -131,7 +130,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build] # add android, ios back when they are re-enabled
+    needs: [build, android] # add ios back when it is re-enabled
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

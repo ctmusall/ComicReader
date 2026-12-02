@@ -217,88 +217,31 @@ impl App {
         let mut actions = Vec::new();
 
         egui::Panel::top("lib_tools").frame(sortbar::toolbar_frame(ui)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.lib.search).hint_text("Search title, series, publisher, genre…").desired_width(260.0));
-                ui.separator();
-                for (f, label) in [
-                    (Filter::All, "All"),
-                    (Filter::Unread, "Unread"),
-                    (Filter::Reading, "Reading"),
-                    (Filter::Read, "Read"),
-                    (Filter::Downloaded, "Downloaded"),
-                ] {
-                    ui.selectable_value(&mut self.lib.filter, f, label);
+            let spec = sortbar::BarSpec { search: true, sheet: true, ..Default::default() };
+            let bar = sortbar::app_bar(ui, "lib_tools", spec, |ui, part| match part {
+                sortbar::Part::Title => sortbar::title(ui, "Library"),
+                sortbar::Part::Search => {
+                    sortbar::search_field(ui, &mut self.lib.search, "Search title, series, publisher, genre…", 260.0, 0.0);
                 }
-                ui.separator();
-                for (k, label) in [(Kind::All, "Comics & manga"), (Kind::Comics, "Comics"), (Kind::Manga, "Manga")] {
-                    ui.selectable_value(&mut self.lib.kind, k, label);
-                }
-                ui.separator();
-                let before = self.lib.group_by;
-                egui::ComboBox::from_id_salt("group_by").selected_text(format!("View: {:?}", self.lib.group_by)).show_ui(ui, |ui| {
-                    for g in [GroupBy::Comics, GroupBy::Series, GroupBy::Writers, GroupBy::Artists, GroupBy::Publishers, GroupBy::Genres, GroupBy::Years] {
-                        ui.selectable_value(&mut self.lib.group_by, g, format!("{g:?}"));
-                    }
-                });
-                if before != self.lib.group_by {
-                    self.lib.group = None;
-                }
-                if self.lib.group_by != GroupBy::Comics && self.lib.group.is_none() {
-                    sort_bar(
-                        ui,
-                        "group_sort",
-                        &[(GroupSort::Name, "Name"), (GroupSort::Count, "Comics"), (GroupSort::Unread, "Unread")],
-                        &mut self.lib.group_sort,
-                        &mut self.lib.group_desc,
-                    );
-                } else {
-                    sort_bar(
-                        ui,
-                        "comic_sort",
-                        &[
-                            (ComicSort::Series, "Series & number"),
-                            (ComicSort::Title, "Title"),
-                            (ComicSort::Added, "Date added"),
-                            (ComicSort::LastRead, "Last read"),
-                            (ComicSort::Progress, "Progress"),
-                            (ComicSort::Year, "Year"),
-                            (ComicSort::Publisher, "Publisher"),
-                        ],
-                        &mut self.lib.sort,
-                        &mut self.lib.desc,
-                    );
-                }
-                ui.separator();
-                ui.menu_button("Import", |ui| {
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    if ui.button("Files…").clicked()
-                        && let Some(files) = rfd::FileDialog::new()
-                            .add_filter("Comics", crate::formats::BOOK_EXTS)
-                            .pick_files()
-                    {
-                        self.import_paths(files, &ctx);
-                    }
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    if ui.button("Folder…").clicked()
-                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.import_paths(crate::import::find_books(&dir), &ctx);
-                    }
-                    if ui.button("Rescan library folder").clicked() {
-                        let dir = self.lib_dir.clone();
-                        self.import_paths(crate::import::find_books(&dir), &ctx);
-                    }
-                });
+                sortbar::Part::More => self.library_options(ui, &ctx),
+                _ => {}
             });
+            if bar.search_closed {
+                self.lib.search.clear();
+            }
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
             let q = self.lib.search.to_lowercase();
             let mut shown: Vec<usize> = (0..self.comics.len()).filter(|&i| matches(&self.comics[i], self.lib.filter, self.lib.kind, &q)).collect();
             if self.comics.is_empty() {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Your library is empty.\nImport CBZ / CBR / PDF / EPUB files, or download issues from Browse.");
-                });
+                if crate::MOBILE {
+                    self.empty_library_mobile(ui, &ctx);
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label("Your library is empty.\nImport CBZ / CBR / PDF / EPUB files, or download issues from Browse.");
+                    });
+                }
                 return;
             }
 
@@ -410,12 +353,13 @@ impl App {
                     });
                     ui.separator();
                 }
-                let cols = ((ui.available_width() + 8.0) / (CARD.x + 8.0)).floor().max(1.0) as usize;
+                let (card, _) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
+                let cols = ((ui.available_width() + 8.0) / (card.x + 8.0)).floor().max(1.0) as usize;
                 for row in shown.chunks(cols) {
                     // Off-screen rows only reserve space: big libraries stay fast.
-                    let row_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), CARD.y));
+                    let row_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), card.y));
                     if !ui.is_rect_visible(row_rect) {
-                        ui.allocate_space(vec2(ui.available_width(), CARD.y));
+                        ui.allocate_space(vec2(ui.available_width(), card.y));
                         continue;
                     }
                     ui.horizontal(|ui| {
@@ -429,6 +373,144 @@ impl App {
         });
 
         self.lib_apply(&ctx, actions);
+    }
+
+    /// Library filters, grouping, sort and import: the toolbar strip on wide windows, the options sheet on phones.
+    fn library_options(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        sortbar::group(ui, "Show", |ui| {
+            for (f, label) in [
+                (Filter::All, "All"),
+                (Filter::Unread, "Unread"),
+                (Filter::Reading, "Reading"),
+                (Filter::Read, "Read"),
+                (Filter::Downloaded, "Downloaded"),
+            ] {
+                ui.selectable_value(&mut self.lib.filter, f, label);
+            }
+        });
+        sortbar::group(ui, "Kind", |ui| {
+            for (k, label) in [
+                (Kind::All, "Comics & manga"),
+                (Kind::Comics, "Comics"),
+                (Kind::Manga, "Manga"),
+            ] {
+                ui.selectable_value(&mut self.lib.kind, k, label);
+            }
+        });
+        sortbar::group(ui, "View and sort", |ui| {
+            let before = self.lib.group_by;
+            egui::ComboBox::from_id_salt("group_by")
+                .selected_text(format!("View: {:?}", self.lib.group_by))
+                .show_ui(ui, |ui| {
+                    for g in [
+                        GroupBy::Comics,
+                        GroupBy::Series,
+                        GroupBy::Writers,
+                        GroupBy::Artists,
+                        GroupBy::Publishers,
+                        GroupBy::Genres,
+                        GroupBy::Years,
+                    ] {
+                        ui.selectable_value(
+                            &mut self.lib.group_by,
+                            g,
+                            format!("{g:?}"),
+                        );
+                    }
+                });
+            if before != self.lib.group_by {
+                self.lib.group = None;
+            }
+            if self.lib.group_by != GroupBy::Comics && self.lib.group.is_none() {
+                sort_bar(
+                    ui,
+                    "group_sort",
+                    &[
+                        (GroupSort::Name, "Name"),
+                        (GroupSort::Count, "Comics"),
+                        (GroupSort::Unread, "Unread"),
+                    ],
+                    &mut self.lib.group_sort,
+                    &mut self.lib.group_desc,
+                );
+            } else {
+                sort_bar(
+                    ui,
+                    "comic_sort",
+                    &[
+                        (ComicSort::Series, "Series & number"),
+                        (ComicSort::Title, "Title"),
+                        (ComicSort::Added, "Date added"),
+                        (ComicSort::LastRead, "Last read"),
+                        (ComicSort::Progress, "Progress"),
+                        (ComicSort::Year, "Year"),
+                        (ComicSort::Publisher, "Publisher"),
+                    ],
+                    &mut self.lib.sort,
+                    &mut self.lib.desc,
+                );
+            }
+        });
+        sortbar::group(ui, "Library", |ui| {
+            if crate::MOBILE {
+                if ui.button("⟳ Rescan library folder").clicked() {
+                    let dir = self.lib_dir.clone();
+                    self.import_paths(crate::import::find_books(&dir), ctx);
+                }
+                return;
+            }
+            ui.menu_button("Import", |ui| {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if ui.button("Files…").clicked()
+                    && let Some(files) = rfd::FileDialog::new()
+                        .add_filter("Comics", crate::formats::BOOK_EXTS)
+                        .pick_files()
+                {
+                    self.import_paths(files, ctx);
+                }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if ui.button("Folder…").clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.import_paths(crate::import::find_books(&dir), ctx);
+                }
+                if ui.button("Rescan library folder").clicked() {
+                    let dir = self.lib_dir.clone();
+                    self.import_paths(crate::import::find_books(&dir), ctx);
+                }
+            });
+        });
+    }
+
+    /// Mobile has no file picker: comics come from the library folder (after granting access) or from Browse.
+    fn empty_library_mobile(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.25);
+            ui.heading("Your library is empty");
+            ui.add_space(8.0);
+            ui.label(format!(
+                "Copy comics into {}, or download them from Browse.",
+                self.lib_dir.display()
+            ));
+            ui.add_space(16.0);
+            #[cfg(target_os = "android")]
+            if !crate::android::has_storage_access() {
+                ui.label("First allow ComicReader to read that folder.");
+                if ui.button("Allow file access").clicked()
+                    && let Err(e) = crate::android::request_storage_access()
+                {
+                    self.status = format!("Could not open the permission page: {e}");
+                }
+                ui.add_space(8.0);
+            }
+            if ui.button("⟳ Rescan library folder").clicked() {
+                let dir = self.lib_dir.clone();
+                self.import_paths(crate::import::find_books(&dir), ctx);
+            }
+            if ui.button("🔍 Browse comics").clicked() {
+                self.view = crate::View::Browse;
+            }
+        });
     }
 
     fn lib_apply(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
@@ -489,66 +571,123 @@ impl App {
     }
 
     /// Grid of group cards (cover of the group's first comic, name, counts). Returns the clicked group.
-    fn group_grid(&mut self, ui: &mut egui::Ui, groups: &[(String, Vec<usize>)], loads: &mut usize) -> Option<String> {
+    fn group_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        groups: &[(String, Vec<usize>)],
+        loads: &mut usize,
+    ) -> Option<String> {
         if groups.is_empty() {
             ui.label("Nothing matches.");
             return None;
         }
         let mut clicked = None;
-        let cols = ((ui.available_width() + 8.0) / (CARD.x + 8.0)).floor().max(1.0) as usize;
+        let (card, cover_h) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
+        let cols = ((ui.available_width() + 8.0) / (card.x + 8.0))
+            .floor()
+            .max(1.0) as usize;
         let rows = groups.len().div_ceil(cols);
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, CARD.y + 8.0, rows, |ui, range| {
-            for row in range {
-                ui.horizontal(|ui| {
-                    for (name, members) in groups.iter().skip(row * cols).take(cols) {
-                        let (rect, resp) = ui.allocate_exact_size(CARD, Sense::click());
-                        if !ui.is_rect_visible(rect) {
-                            continue;
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+            ui,
+            card.y + 8.0,
+            rows,
+            |ui, range| {
+                for row in range {
+                    ui.horizontal(|ui| {
+                        for (name, members) in groups.iter().skip(row * cols).take(cols) {
+                            let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
+                            if !ui.is_rect_visible(rect) {
+                                continue;
+                            }
+                            let cover_rect = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
+                            let painter = ui.painter_at(rect.expand2(vec2(0.0, 6.0)));
+                            // Stacked look: a second card edge behind the cover.
+                            painter.rect_filled(
+                                cover_rect.translate(vec2(4.0, -4.0)),
+                                4.0,
+                                Color32::from_gray(60),
+                            );
+                            painter.rect_filled(cover_rect, 4.0, Color32::from_gray(40));
+                            let first = self.comics[members[0]].id;
+                            if let Some(tex) = self.cover(ui.ctx(), first, loads) {
+                                let s = tex.size_vec2();
+                                let scale =
+                                    (cover_rect.width() / s.x).min(cover_rect.height() / s.y);
+                                painter.image(
+                                    tex.id(),
+                                    Rect::from_center_size(cover_rect.center(), s * scale),
+                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                            if resp.hovered() {
+                                painter.rect_stroke(
+                                    cover_rect,
+                                    4.0,
+                                    egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let unread = members.iter().filter(|&&i| !self.comics[i].read).count();
+                            let text_rect = Rect::from_min_max(
+                                pos2(rect.left(), cover_rect.bottom() + 4.0),
+                                rect.max,
+                            );
+                            let title = painter.layout(
+                                name.clone(),
+                                egui::FontId::proportional(13.0),
+                                ui.visuals().strong_text_color(),
+                                card.x,
+                            );
+                            let h = title.size().y;
+                            let p = painter.with_clip_rect(text_rect);
+                            p.galley(text_rect.min, title, Color32::WHITE);
+                            let sub = painter.layout(
+                                format!("{} · {unread} unread", members.len()),
+                                egui::FontId::proportional(11.0),
+                                ui.visuals().weak_text_color(),
+                                card.x,
+                            );
+                            p.galley(text_rect.min + vec2(0.0, h + 2.0), sub, Color32::WHITE);
+                            if resp.on_hover_text(name).clicked() {
+                                clicked = Some(name.clone());
+                            }
                         }
-                        let cover_rect = Rect::from_min_size(rect.min, vec2(CARD.x, COVER_H));
-                        let painter = ui.painter_at(rect.expand2(vec2(0.0, 6.0)));
-                        // Stacked look: a second card edge behind the cover.
-                        painter.rect_filled(cover_rect.translate(vec2(4.0, -4.0)), 4.0, Color32::from_gray(60));
-                        painter.rect_filled(cover_rect, 4.0, Color32::from_gray(40));
-                        let first = self.comics[members[0]].id;
-                        if let Some(tex) = self.cover(ui.ctx(), first, loads) {
-                            let s = tex.size_vec2();
-                            let scale = (cover_rect.width() / s.x).min(cover_rect.height() / s.y);
-                            painter.image(tex.id(), Rect::from_center_size(cover_rect.center(), s * scale), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                        }
-                        if resp.hovered() {
-                            painter.rect_stroke(cover_rect, 4.0, egui::Stroke::new(2.0, ui.visuals().selection.bg_fill), egui::StrokeKind::Inside);
-                        }
-                        let unread = members.iter().filter(|&&i| !self.comics[i].read).count();
-                        let text_rect = Rect::from_min_max(pos2(rect.left(), cover_rect.bottom() + 4.0), rect.max);
-                        let title = painter.layout(name.clone(), egui::FontId::proportional(13.0), ui.visuals().strong_text_color(), CARD.x);
-                        let h = title.size().y;
-                        let p = painter.with_clip_rect(text_rect);
-                        p.galley(text_rect.min, title, Color32::WHITE);
-                        let sub = painter.layout(format!("{} · {unread} unread", members.len()), egui::FontId::proportional(11.0), ui.visuals().weak_text_color(), CARD.x);
-                        p.galley(text_rect.min + vec2(0.0, h + 2.0), sub, Color32::WHITE);
-                        if resp.on_hover_text(name).clicked() {
-                            clicked = Some(name.clone());
-                        }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            },
+        );
         clicked
     }
 
     /// A library comic's cover scaled into `rect` (dark placeholder until it loads).
-    pub(crate) fn paint_comic_cover(&mut self, ui: &egui::Ui, id: i64, rect: Rect, loads: &mut usize) {
+    pub(crate) fn paint_comic_cover(
+        &mut self,
+        ui: &egui::Ui,
+        id: i64,
+        rect: Rect,
+        loads: &mut usize,
+    ) {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 3.0, Color32::from_gray(40));
         if let Some(tex) = self.cover(ui.ctx(), id, loads) {
             let s = tex.size_vec2();
             let scale = (rect.width() / s.x).min(rect.height() / s.y);
-            painter.image(tex.id(), Rect::from_center_size(rect.center(), s * scale), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            painter.image(
+                tex.id(),
+                Rect::from_center_size(rect.center(), s * scale),
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
         }
     }
 
-    fn cover(&mut self, ctx: &egui::Context, id: i64, loads: &mut usize) -> Option<egui::TextureHandle> {
+    fn cover(
+        &mut self,
+        ctx: &egui::Context,
+        id: i64,
+        loads: &mut usize,
+    ) -> Option<egui::TextureHandle> {
         if let Some(t) = self.covers.get(&id) {
             return t.clone();
         }
@@ -570,36 +709,66 @@ impl App {
     }
 
     fn card(&mut self, ui: &mut egui::Ui, c: &Comic, loads: &mut usize, actions: &mut Vec<Action>) {
-        let (rect, resp) = ui.allocate_exact_size(CARD, Sense::click());
+        let (card, cover_h) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
+        let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
         if !ui.is_rect_visible(rect) {
             return;
         }
-        let cover_rect = Rect::from_min_size(rect.min, vec2(CARD.x, COVER_H));
+        let cover_rect = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
         let painter = ui.painter_at(rect);
         painter.rect_filled(cover_rect, 4.0, Color32::from_gray(40));
         if let Some(tex) = self.cover(ui.ctx(), c.id, loads) {
             let s = tex.size_vec2();
             let scale = (cover_rect.width() / s.x).min(cover_rect.height() / s.y);
             let r = Rect::from_center_size(cover_rect.center(), s * scale);
-            painter.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            painter.image(
+                tex.id(),
+                r,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
         }
         // Progress bar / read badge.
         if c.read {
-            let badge = Rect::from_min_size(cover_rect.right_top() + vec2(-46.0, 6.0), vec2(40.0, 20.0));
+            let badge =
+                Rect::from_min_size(cover_rect.right_top() + vec2(-46.0, 6.0), vec2(40.0, 20.0));
             painter.rect_filled(badge, 4.0, Color32::from_rgb(40, 140, 70));
-            painter.text(badge.center(), egui::Align2::CENTER_CENTER, "Read", egui::FontId::proportional(12.0), Color32::WHITE);
+            painter.text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                "Read",
+                egui::FontId::proportional(12.0),
+                Color32::WHITE,
+            );
         } else if c.last_page > 0 && c.page_count > 0 {
             let frac = (c.last_page + 1) as f32 / c.page_count as f32;
-            let bar = Rect::from_min_size(cover_rect.left_bottom() - vec2(0.0, 5.0), vec2(CARD.x, 5.0));
+            let bar =
+                Rect::from_min_size(cover_rect.left_bottom() - vec2(0.0, 5.0), vec2(card.x, 5.0));
             painter.rect_filled(bar, 0.0, Color32::from_black_alpha(160));
-            painter.rect_filled(Rect::from_min_size(bar.min, vec2(CARD.x * frac, 5.0)), 0.0, Color32::from_rgb(70, 140, 230));
+            painter.rect_filled(
+                Rect::from_min_size(bar.min, vec2(card.x * frac, 5.0)),
+                0.0,
+                Color32::from_rgb(70, 140, 230),
+            );
         }
         if resp.hovered() {
-            painter.rect_stroke(cover_rect, 4.0, egui::Stroke::new(2.0, ui.visuals().selection.bg_fill), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                cover_rect,
+                4.0,
+                egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
+                egui::StrokeKind::Inside,
+            );
         }
         let text_rect = Rect::from_min_max(pos2(rect.left(), cover_rect.bottom() + 4.0), rect.max);
-        let galley = painter.layout(c.display_title(), egui::FontId::proportional(13.0), ui.visuals().text_color(), CARD.x);
-        painter.with_clip_rect(text_rect).galley(text_rect.min, galley, Color32::WHITE);
+        let galley = painter.layout(
+            c.display_title(),
+            egui::FontId::proportional(13.0),
+            ui.visuals().text_color(),
+            card.x,
+        );
+        painter
+            .with_clip_rect(text_rect)
+            .galley(text_rect.min, galley, Color32::WHITE);
 
         let resp = resp.on_hover_text(c.display_title());
         if resp.clicked() {
@@ -625,14 +794,13 @@ impl App {
         };
         let mut actions = Vec::new();
         egui::Panel::top("comic_top").frame(sortbar::toolbar_frame(ui)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("‹ Library").clicked() {
-                    self.view = View::Library;
-                    self.lib.edit = None;
-                    self.lib.confirm_remove = None;
-                }
-                ui.add(egui::Label::new(egui::RichText::new(c.display_title()).heading()).truncate());
-            });
+            let spec = sortbar::BarSpec { back: true, ..Default::default() };
+            let title = c.display_title();
+            if sortbar::app_bar(ui, "comic_top", spec, |ui, part| if part == sortbar::Part::Title { sortbar::title(ui, &title) }).back {
+                self.view = View::Library;
+                self.lib.edit = None;
+                self.lib.confirm_remove = None;
+            }
         });
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {

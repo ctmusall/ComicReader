@@ -1,6 +1,6 @@
 //! Downloads page: every queued, running, failed, cancelled and finished download.
 
-use crate::sortbar::{filter_box, has};
+use crate::sortbar::has;
 use crate::{App, DlState};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -53,26 +53,40 @@ impl App {
     pub fn downloads_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut actions = Vec::new();
+        let active = self.downloads.iter().filter(|d| d.state.active()).count();
+        egui::Panel::top("dl_tools").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
+            if !crate::sortbar::bar_narrow(ui) {
+                ui.heading("Downloads");
+                ui.add_space(4.0);
+            }
+            let spec = crate::sortbar::BarSpec { search: true, sheet: true, ..Default::default() };
+            let bar = crate::sortbar::app_bar(ui, "dl_tools", spec, |ui, part| match part {
+                crate::sortbar::Part::Title => crate::sortbar::title(ui, "Downloads"),
+                crate::sortbar::Part::Search => {
+                    crate::sortbar::search_field(ui, &mut self.dl_view.text, "Filter downloads…", 200.0, 0.0);
+                }
+                crate::sortbar::Part::Actions => crate::sortbar::overflow(ui, |ui| {
+                    if ui.add_enabled(active > 0, egui::Button::new("Cancel all")).clicked() {
+                        actions.push(Action::CancelAll);
+                    }
+                    if ui.button("Clear finished").clicked() {
+                        actions.push(Action::ClearFinished);
+                    }
+                }),
+                crate::sortbar::Part::More => crate::sortbar::group(ui, "Show", |ui| {
+                    for (s, label) in [(Show::All, "All"), (Show::Active, "Active"), (Show::Done, "Done"), (Show::Problems, "Failed / cancelled")] {
+                        ui.selectable_value(&mut self.dl_view.show, s, label);
+                    }
+                    ui.checkbox(&mut self.dl_view.newest_first, "Newest first");
+                }),
+                _ => {}
+            });
+            if bar.search_closed {
+                self.dl_view.text.clear();
+            }
+        });
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("Downloads");
-            ui.add_space(4.0);
-            let active = self.downloads.iter().filter(|d| d.state.active()).count();
-            ui.horizontal(|ui| {
-                ui.label(format!("{active} active · {} total", self.downloads.len()));
-                if ui.add_enabled(active > 0, egui::Button::new("Cancel all")).clicked() {
-                    actions.push(Action::CancelAll);
-                }
-                if ui.button("Clear finished").clicked() {
-                    actions.push(Action::ClearFinished);
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                filter_box(ui, &mut self.dl_view.text, "Filter downloads…");
-                for (s, label) in [(Show::All, "All"), (Show::Active, "Active"), (Show::Done, "Done"), (Show::Problems, "Failed / cancelled")] {
-                    ui.selectable_value(&mut self.dl_view.show, s, label);
-                }
-                ui.checkbox(&mut self.dl_view.newest_first, "Newest first");
-            });
+            ui.weak(format!("{active} active · {} total", self.downloads.len()));
             ui.separator();
             if self.downloads.is_empty() {
                 ui.weak("Nothing downloaded yet. Use Download on a comic in Browse or Pulls.");
