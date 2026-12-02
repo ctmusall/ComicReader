@@ -3,6 +3,7 @@
 //! separate meshes so the folded-over back is drawn on top with its own texture.
 //!
 //! Page-local coordinates: x runs from the spine (0) to the free edge (w), y from top (0) to bottom (h).
+//! Right-to-left books mirror that on screen (spine on the right), so the same maths turns the left page.
 
 use egui::{epaint::Vertex, Color32, Mesh, Painter, Pos2, Rect, Shape, TextureId, Vec2, pos2, vec2};
 use std::f32::consts::PI;
@@ -17,6 +18,8 @@ pub struct Leaf {
     /// Texture printed on the back of the leaf (next spread's left page); `None` = blank paper
     /// with the front showing through faintly.
     pub back: Option<TextureId>,
+    /// Right-to-left: the spine is the rect's right edge. Only positions mirror; the pictures don't.
+    pub mirror: bool,
 }
 
 /// Bent position of a local point: (position, z height, normal z).
@@ -69,11 +72,12 @@ pub fn paint(painter: &Painter, leaf: &Leaf, corner: Vec2, pointer: Vec2) {
     let pointer = clamp_pointer(corner, pointer, w, h);
     let pull = (corner - pointer).length();
     let to_screen = |p: Vec2| {
-        let x = leaf.rect.left() + p.x;
+        let x = if leaf.mirror { leaf.rect.right() - p.x } else { leaf.rect.left() + p.x };
         pos2(x, leaf.rect.top() + p.y)
     };
     let uv = |p: Vec2| {
         let u = (p.x / w).clamp(0.0, 1.0);
+        let u = if leaf.mirror { 1.0 - u } else { u };
         pos2(u, (p.y / h).clamp(0.0, 1.0))
     };
     if pull < 0.5 {
@@ -152,8 +156,10 @@ pub fn ease(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-pub fn local_of(rect: Rect, pos: Pos2) -> Vec2 {
-    pos - rect.left_top()
+/// Screen position to page-local coordinates (see the module docs; `mirror` for right-to-left).
+pub fn local_of(rect: Rect, pos: Pos2, mirror: bool) -> Vec2 {
+    let x = if mirror { rect.right() - pos.x } else { pos.x - rect.left() };
+    vec2(x, pos.y - rect.top())
 }
 
 #[cfg(test)]
@@ -173,6 +179,14 @@ mod tests {
             let (q, _, _) = bend(corner, line, n, r);
             assert!((q - pointer).length() < 1.0, "corner at {q:?}, pointer {pointer:?}");
         }
+    }
+
+    #[test]
+    fn mirrored_leaf_has_its_spine_on_the_right() {
+        let rect = Rect::from_min_size(pos2(100.0, 0.0), vec2(400.0, 600.0));
+        assert_eq!(local_of(rect, pos2(500.0, 10.0), true), vec2(0.0, 10.0));
+        assert_eq!(local_of(rect, pos2(100.0, 10.0), true), vec2(400.0, 10.0));
+        assert_eq!(local_of(rect, pos2(100.0, 10.0), false), vec2(0.0, 10.0));
     }
 
     #[test]

@@ -126,9 +126,9 @@ struct TurnAnim {
     lift: bool,
 }
 
-/// A page turn in progress, in screen terms like a printed book: the right page folds over to the
-/// left (`fold_left`), or the left spread's page falls back onto the right. Folding left is the next
-/// page left-to-right and the previous page right-to-left.
+/// A page turn in progress, in book terms like a printed book: the leaf folds over toward the spine
+/// (`fold_left`, the next page), or the previous spread's leaf falls back. Right-to-left mirrors it on
+/// screen, so there the left page lifts and turns to the right.
 struct Turn {
     fold_left: bool,
     corner: Vec2,
@@ -381,22 +381,17 @@ impl Reader {
         same_shape && (self.settings.mode == Mode::Single || (n == 2 && m == 2))
     }
 
-    /// Start of the spread a turn reveals: folding left goes forward left-to-right, back right-to-left.
+    /// Start of the spread a turn reveals. Turns work in book terms, the same both reading directions:
+    /// `fold_left` folds the leaf over toward the spine (forward), which is leftward on screen left-to-right
+    /// and rightward right-to-left (`curl::Leaf::mirror`).
     fn spread_toward(&self, fold_left: bool) -> Option<usize> {
-        if fold_left != self.settings.rtl { self.next_start() } else { self.prev_start() }
+        if fold_left { self.next_start() } else { self.prev_start() }
     }
 
-    /// Rect of the turning leaf: the page on the right of the screen.
+    /// Rect of the turning leaf: the spread's second page in reading order (right on screen left-to-right,
+    /// left right-to-left).
     fn leaf_rect(&self, avail: Rect) -> Rect {
-        self.screen_order(self.layout(avail, self.page)).last().map_or(avail, |r| r.1)
-    }
-
-    /// A spread's pages left to right on screen (`layout` gives them in reading order).
-    fn screen_order(&self, mut pages: Vec<(usize, Rect)>) -> Vec<(usize, Rect)> {
-        if self.settings.rtl {
-            pages.reverse();
-        }
-        pages
+        self.layout(avail, self.page).last().map_or(avail, |r| r.1)
     }
 
     pub fn turn(&mut self, forward: bool, now: f64, avail: Rect) {
@@ -404,7 +399,7 @@ impl Reader {
             return;
         }
         let Some(target) = (if forward { self.next_start() } else { self.prev_start() }) else { return };
-        let fold_left = forward != self.settings.rtl;
+        let fold_left = forward;
         if self.curl_ok(fold_left) {
             let leaf = self.leaf_rect(avail);
             let (w, h) = (leaf.width(), leaf.height());
@@ -612,17 +607,17 @@ impl Reader {
 
     fn draw_turn(&self, painter: &egui::Painter, avail: Rect, turn: &Turn) {
         let leaf = self.leaf_rect(avail);
-        // Screen order: [0] is the left page, [1] the right (the leaf), whatever the reading direction.
-        let cur = self.screen_order(self.layout(avail, self.page));
+        // Reading order: [1] is the leaf, [0] the page beside it (mirrored on screen right-to-left).
+        let cur = self.layout(avail, self.page);
         let (base_pages, leaf_front, leaf_back): (Vec<(usize, Rect)>, usize, Option<usize>) = if turn.fold_left {
-            let next = self.screen_order(self.layout(avail, self.spread_toward(true).unwrap_or(self.page)));
+            let next = self.layout(avail, self.spread_toward(true).unwrap_or(self.page));
             match self.settings.mode {
                 Mode::Single => (vec![(next[0].0, leaf)], cur[0].0, None),
                 _ => (vec![(cur[0].0, cur[0].1), (next[1].0, leaf)], cur[1].0, Some(next[0].0)),
             }
         } else {
             let prev_start = self.spread_toward(false).unwrap_or(self.page);
-            let prev = self.screen_order(self.layout(avail, prev_start));
+            let prev = self.layout(avail, prev_start);
             match self.settings.mode {
                 Mode::Single => (vec![(cur[0].0, leaf)], prev[0].0, None),
                 _ => (vec![(prev[0].0, cur[0].1), (cur[1].0, leaf)], prev[1].0, Some(cur[0].0)),
@@ -634,7 +629,7 @@ impl Reader {
         let (Some(front), back) = (self.textures.get(&leaf_front), leaf_back.and_then(|b| self.textures.get(&b))) else {
             return;
         };
-        let leaf_spec = curl::Leaf { rect: leaf, front: front.id(), back: back.map(|t| t.id()) };
+        let leaf_spec = curl::Leaf { rect: leaf, front: front.id(), back: back.map(|t| t.id()), mirror: self.settings.rtl };
         curl::paint(painter, &leaf_spec, turn.corner, turn.pointer);
     }
 
@@ -750,10 +745,10 @@ impl Reader {
         if resp.drag_started()
             && let Some(pos) = press
         {
-            let local = curl::local_of(leaf, pos);
+            let local = curl::local_of(leaf, pos, rtl);
             // Like a printed book: drag left folds the right page over, drag right brings the left one back
             // (next/previous left-to-right, the other way round right-to-left). The whole drag so far decides.
-            let fold_left = resp.total_drag_delta().map_or(local.x > 0.0, |d| d.x < 0.0);
+            let fold_left = resp.total_drag_delta().map_or(local.x > 0.0, |d| (d.x < 0.0) != rtl);
             // The curl follows the finger when the grabbed page is the one that folds; other drags turn on release.
             if fold_left == (local.x > 0.0) && self.curl_ok(fold_left) {
                 // Near a corner: curl that corner. Elsewhere on the edge: turn the whole edge.
@@ -768,7 +763,7 @@ impl Reader {
             && turn.anim.is_none()
         {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let local = curl::local_of(leaf, pos);
+                let local = curl::local_of(leaf, pos, rtl);
                 let corner_grab = turn.corner.y == 0.0 || turn.corner.y == leaf.height();
                 // Edge grabs follow the finger vertically only a little, keeping the fold upright.
                 let y = if corner_grab && turn.fold_left { local.y } else { turn.corner.y + (local.y - turn.corner.y) * 0.3 };

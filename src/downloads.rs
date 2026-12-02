@@ -117,6 +117,10 @@ impl App {
                         ui.vertical(|ui| {
                             ui.label(&e.issue.title);
                             ui.weak(&e.series.title);
+                            // Shown, not a tooltip: touch screens can't hover.
+                            if let DlState::Failed(err) = &e.state {
+                                ui.add(egui::Label::new(egui::RichText::new(err).small().color(Color32::from_rgb(230, 120, 100))).wrap());
+                            }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let key = e.key.clone();

@@ -167,6 +167,25 @@ impl DlState {
     }
 }
 
+/// A download or import error in words people use. Unrecognised errors pass through unchanged.
+fn friendly_error(e: &str, lib_dir: &std::path::Path) -> String {
+    let l = e.to_lowercase();
+    if l.contains("os error 13") || l.contains("permission denied") || l.contains("access is denied") {
+        let fix = if MOBILE { " Allow \"All files access\" for ComicReader in Android Settings, then retry." } else { " Pick another download folder in Settings, or check that folder's permissions." };
+        format!("Couldn't save the file: ComicReader isn't allowed to write to {}.{fix}", lib_dir.display())
+    } else if l.contains("os error 28") || l.contains("no space") || l.contains("not enough space") {
+        "Couldn't save the file: the device is out of storage space. Free some up and retry.".into()
+    } else if l.contains("dns") || l.contains("failed to lookup") || l.contains("connection refused") || l.contains("error sending request") || l.contains("network is unreachable") {
+        "Couldn't reach the download site. Check your internet connection and retry.".into()
+    } else if l.contains("timed out") || l.contains("timeout") {
+        "The download site took too long to answer. Retry in a moment.".into()
+    } else if l.contains("404") {
+        "The file isn't on the download site anymore (404).".into()
+    } else {
+        e.to_string()
+    }
+}
+
 /// One row of the download manager.
 #[derive(Clone)]
 struct DlEntry {
@@ -212,6 +231,8 @@ pub struct App {
     fullscreen: bool,
     /// Nav rail shows icons only (toggled by clicking the app icon).
     nav_collapsed: bool,
+    /// Android: a download needs "All files access"; ask for it.
+    need_storage: bool,
     app_icon: Option<TextureHandle>,
 
     // library view
@@ -275,6 +296,7 @@ impl App {
             reader_settings,
             fullscreen: false,
             nav_collapsed: false,
+            need_storage: false,
             app_icon: None,
             covers: HashMap::new(),
             lib: Default::default(),
@@ -494,6 +516,7 @@ impl App {
                     self.add_imported(item, dl);
                 }
                 Msg::Imported(Err(e), dl) => {
+                    let e = friendly_error(&e, &self.lib_dir);
                     if let Some(d) = dl {
                         self.set_dl(&dl_key(&d.series, &d.issue), DlState::Failed(e.clone()));
                     }
@@ -521,6 +544,7 @@ impl App {
                     if e == sources::download::CANCELLED {
                         self.set_dl(&key, DlState::Cancelled);
                     } else {
+                        let e = friendly_error(&e, &self.lib_dir);
                         self.status = format!("Download failed: {e}");
                         self.set_dl(&key, DlState::Failed(e));
                     }
@@ -575,6 +599,12 @@ impl App {
     /// Queue a download; `metron` links the resulting comic to a Metron series/issue.
     fn queue_download_linked(&mut self, series: &SeriesInfo, issue: &Issue, metron: Option<(i64, i64)>) {
         let Some(source) = sources::by_id(&series.source) else { return };
+        // Without it the download fails at the very end with "permission denied"; ask first instead.
+        #[cfg(target_os = "android")]
+        if !android::has_storage_access() {
+            self.need_storage = true;
+            return;
+        }
         let key = dl_key(series, issue);
         if self.dl_state(&key).is_some_and(DlState::active) {
             return;
@@ -589,6 +619,33 @@ impl App {
         }
         let job = DownloadJob { source, series: series.clone(), issue: issue.clone(), metron, lib_dir: self.lib_dir.clone() };
         let _ = self.dl_tx.send(job);
+    }
+
+    /// Android: explains why downloads need "All files access" and opens the setting.
+    fn storage_prompt(&mut self, ctx: &egui::Context) {
+        let width = (ctx.content_rect().width() - 48.0).min(420.0);
+        let modal = egui::Modal::new(egui::Id::NULL.with("need_storage")).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.heading("Allow file access");
+            ui.add_space(4.0);
+            ui.label(format!(
+                "ComicReader saves downloads to {}, where your file manager and PC can see them. Android only lets apps write there with \"All files access\".",
+                self.lib_dir.display()
+            ));
+            ui.label("Turn it on for ComicReader, come back, and start the download again.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| (ui.button("Open settings").clicked(), ui.button("Not now").clicked())).inner
+        });
+        let (open, later) = modal.inner;
+        if open {
+            #[cfg(target_os = "android")]
+            if let Err(e) = android::request_storage_access() {
+                self.status = format!("Could not open the permission page: {e}");
+            }
+        }
+        if open || later || modal.should_close() {
+            self.need_storage = false;
+        }
     }
 
     fn apply_touch_style(&mut self, ctx: &egui::Context) {
@@ -632,7 +689,10 @@ impl App {
         // The keyboard covers the tab bar, as in other Android apps, instead of pushing it up over the page.
         let keyboard_up = ui.data(|d| d.get_temp::<bool>(egui::Id::NULL.with("keyboard_up")).unwrap_or(false));
         if compact(ui.ctx()) {
+            // Hidden by showing it empty, not by skipping it: skipping a panel shifts the automatic ids of
+            // everything drawn after it, so the focused search field loses focus and the keyboard closes.
             if keyboard_up {
+                egui::Panel::bottom("nav").frame(egui::Frame::NONE).exact_size(0.0).show_separator_line(false).show(ui, |_| {});
                 return;
             }
             egui::Panel::bottom("nav")
@@ -1126,6 +1186,9 @@ impl eframe::App for App {
                 ctx.input_mut(|i| i.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }));
             }
         }
+        if self.need_storage {
+            self.storage_prompt(&ctx);
+        }
         let state = self.state_key();
         if state != self.saved_state {
             self.db.set_setting("last_state", &state);
@@ -1315,4 +1378,17 @@ fn spawn_downloader(tx: Sender<Msg>, ctx: egui::Context, cancelled: Arc<Mutex<Ha
         }
     });
     job_tx
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn friendly_error_explains_common_failures() {
+        let dir = std::path::Path::new("/storage/emulated/0/Comics");
+        let denied = super::friendly_error("Permission denied (os error 13)", dir);
+        assert!(denied.contains("isn't allowed to write to /storage/emulated/0/Comics"), "{denied}");
+        assert!(super::friendly_error("No space left on device (os error 28)", dir).contains("out of storage space"));
+        assert!(super::friendly_error("error sending request for url (https://x): dns error", dir).contains("internet connection"));
+        assert_eq!(super::friendly_error("Site said no", dir), "Site said no");
+    }
 }
