@@ -510,7 +510,7 @@ impl App {
                         self.ensure_series(ctx, s.id, false);
                         self.status = format!("Pulled {}", s.label());
                     }
-                    Ok(None) => self.status = "Couldn't find that series on Metron/AniList. Try Pulls → Find.".into(),
+                    Ok(None) => self.status = "Couldn't find that series on Metron/AniList. Try Pulls > Find.".into(),
                     Err(e) => self.status = e,
                 }
             }
