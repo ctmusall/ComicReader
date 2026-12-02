@@ -1571,26 +1571,30 @@ impl App {
                             acts.push(Act::SelectIssue(if selected { None } else { Some(is.id) }));
                         }
                         if !tiny {
-                            ui.weak(&is.store_date);
+                            // Fixed width: an issue without a date would shift the rest of its row.
+                            ui.add_sized([84.0, 24.0], egui::Label::new(egui::RichText::new(&is.store_date).weak()));
                         }
                         if !narrow && let Some(r) = stars(ui, self.db.mark("issue", is.id).rating) {
                             acts.push(Act::Rate("issue", is.id, r));
                         }
                         let released = !is.store_date.is_empty() && is.store_date <= today;
-                        match owned {
-                            Some((comic, _)) => {
-                                if ui.button("Read").clicked() {
-                                    acts.push(Act::Read(comic));
+                        ui.allocate_ui_with_layout(vec2(100.0, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_min_width(100.0);
+                            match owned {
+                                Some((comic, _)) => {
+                                    if ui.button("Read").clicked() {
+                                        acts.push(Act::Read(comic));
+                                    }
                                 }
-                            }
-                            None if released => {
-                                let busy = self.pulls.finding.contains(&is.id);
-                                if ui.add_enabled(!busy, egui::Button::new(if busy { "Searching…" } else { "Download" })).clicked() {
-                                    acts.push(Act::Download(is.clone()));
+                                None if released => {
+                                    let busy = self.pulls.finding.contains(&is.id);
+                                    if ui.add_enabled(!busy, egui::Button::new(if busy { "Searching…" } else { "Download" })).clicked() {
+                                        acts.push(Act::Download(is.clone()));
+                                    }
                                 }
+                                None => {}
                             }
-                            None => {}
-                        }
+                        });
                         let mut more = |ui: &mut egui::Ui| {
                             if owned.is_none() && ui.selectable_label(is_wanted, "Want").clicked() {
                                 acts.push(Act::Want(is.id, !is_wanted));

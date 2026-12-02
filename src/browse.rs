@@ -528,51 +528,56 @@ impl App {
             });
             ui.separator();
             let row_h = ui.spacing().interact_size.y.max(28.0);
+            let action_w = if ui.available_width() < 600.0 { 160.0 } else { 230.0 };
             egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, series.issues.len(), |ui, range| {
                 for issue in &series.issues[range] {
                     ui.horizontal(|ui| {
                         ui.set_min_height(row_h);
                         let key = format!("{}:{}", series.source, issue.id);
-                        if let Some(&comic_id) = downloaded.get(&issue.id) {
-                            if ui.button("Read").clicked() {
-                                open = Some(comic_id);
-                            }
-                            ui.label(egui::RichText::new("In library").color(Color32::from_rgb(90, 180, 110)));
-                        } else {
-                            let mut cancel = false;
-                            match self.dl_state(&key) {
-                                Some(DlState::Queued) => {
-                                    ui.spinner();
-                                    ui.label("Queued");
-                                    cancel = ui.small_button("Cancel").clicked();
+                        // Fixed-width status column, so the titles line up whatever each row shows.
+                        ui.allocate_ui_with_layout(vec2(action_w, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_min_width(action_w);
+                            if let Some(&comic_id) = downloaded.get(&issue.id) {
+                                if ui.button("Read").clicked() {
+                                    open = Some(comic_id);
                                 }
-                                Some(DlState::Running(d, t)) => {
-                                    let mb = |b: usize| b as f32 / 1_048_576.0;
-                                    let (frac, text) = if *t > 0 {
-                                        (*d as f32 / *t as f32, format!("{:.0} / {:.0} MB", mb(*d), mb(*t)))
-                                    } else {
-                                        (0.0, format!("{:.0} MB", mb(*d)))
-                                    };
-                                    ui.add(egui::ProgressBar::new(frac).desired_width(140.0).text(text));
-                                    cancel = ui.small_button("Cancel").clicked();
-                                }
-                                Some(DlState::Failed(e)) => {
-                                    if ui.button("Retry").on_hover_text(e).clicked() {
-                                        queue.push(issue.clone());
+                                ui.label(egui::RichText::new("In library").color(Color32::from_rgb(90, 180, 110)));
+                            } else {
+                                let mut cancel = false;
+                                match self.dl_state(&key) {
+                                    Some(DlState::Queued) => {
+                                        ui.spinner();
+                                        ui.label("Queued");
+                                        cancel = ui.small_button("Cancel").clicked();
                                     }
-                                    ui.colored_label(Color32::from_rgb(230, 120, 100), "Failed");
-                                }
-                                // Done but no longer in the library (removed), cancelled, or never tried.
-                                _ => {
-                                    if ui.button("Download").clicked() {
-                                        queue.push(issue.clone());
+                                    Some(DlState::Running(d, t)) => {
+                                        let mb = |b: usize| b as f32 / 1_048_576.0;
+                                        let (frac, text) = if *t > 0 {
+                                            (*d as f32 / *t as f32, format!("{:.0} / {:.0} MB", mb(*d), mb(*t)))
+                                        } else {
+                                            (0.0, format!("{:.0} MB", mb(*d)))
+                                        };
+                                        ui.add(egui::ProgressBar::new(frac).desired_width(action_w - 80.0).text(text));
+                                        cancel = ui.small_button("Cancel").clicked();
+                                    }
+                                    Some(DlState::Failed(e)) => {
+                                        if ui.button("Retry").on_hover_text(e).clicked() {
+                                            queue.push(issue.clone());
+                                        }
+                                        ui.colored_label(Color32::from_rgb(230, 120, 100), "Failed");
+                                    }
+                                    // Done but no longer in the library (removed), cancelled, or never tried.
+                                    _ => {
+                                        if ui.button("Download").clicked() {
+                                            queue.push(issue.clone());
+                                        }
                                     }
                                 }
+                                if cancel {
+                                    cancels.push(key.clone());
+                                }
                             }
-                            if cancel {
-                                cancels.push(key.clone());
-                            }
-                        }
+                        });
                         ui.label(&issue.title);
                         ui.weak([issue.size.as_str(), issue.date.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
                         // Other hosts need a browser (captchas, wait pages): hand them to it.
