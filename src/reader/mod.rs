@@ -171,6 +171,9 @@ pub struct Reader {
     bar_h: (f32, f32),
     /// Horizontal distance of the current drag (egui forgets it on the release frame).
     drag_dx: f32,
+    /// A second finger touched during this gesture: until every finger lifts it only zooms and pans, so the
+    /// first finger's drag doesn't also curl or turn the page.
+    pinch: bool,
     wheel_acc: f32,
     events: Vec<ReaderEvent>,
 }
@@ -217,6 +220,7 @@ impl Reader {
             bars_until: -1.0,
             bar_h: (48.0, 56.0),
             drag_dx: 0.0,
+            pinch: false,
             wheel_acc: 0.0,
             events: Vec::new(),
         };
@@ -691,6 +695,18 @@ impl Reader {
                 self.clamp_pan(avail);
             }
         }
+        if multi.is_some() && !self.pinch {
+            self.pinch = true;
+            self.drag_dx = 0.0;
+            if self.turn.as_ref().is_some_and(|t| t.anim.is_none()) {
+                self.turn = None; // the first finger had started a curl
+            }
+        }
+        // Still set on the frame the last finger lifts, so that release isn't taken as a tap or a swipe.
+        let pinching = self.pinch;
+        if multi.is_none() && !ctx.input(|i| i.pointer.any_down()) {
+            self.pinch = false;
+        }
         let zoomed = self.zoom > 1.01;
         let busy = self.turn.as_ref().is_some_and(|t| t.anim.is_some())
             || self.slide.is_some();
@@ -707,6 +723,15 @@ impl Reader {
                     self.wheel_acc = 0.0;
                 }
             }
+        }
+
+        if pinching {
+            // One finger left after a pinch: keep panning the zoomed page (two fingers pan through `multi`).
+            if zoomed && multi.is_none() && resp.dragged() {
+                self.pan -= resp.drag_delta();
+                self.clamp_pan(avail);
+            }
+            return;
         }
 
         let press = ctx.input(|i| i.pointer.press_origin());
