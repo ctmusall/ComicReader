@@ -1,5 +1,5 @@
-// No Java or Kotlin code: the APK is NativeActivity plus libcomicreader.so (and libpdfium.so) from src/main/jniLibs,
-// which build-android.ps1 fills before running Gradle.
+// The APK is NativeActivity plus libcomicreader.so (and libpdfium.so) from src/main/jniLibs, which build-android.ps1
+// fills before running Gradle. The only Java is DownloadService, which keeps background downloads alive.
 plugins {
     id("com.android.application")
 }

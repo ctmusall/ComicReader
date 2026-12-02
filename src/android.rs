@@ -200,3 +200,46 @@ pub fn set_reading(reading: bool) {
         log::warn!("screen wake lock: {e}");
     }
 }
+
+/// Starts DownloadService (a foreground service with a notification) while downloads run, so Android doesn't
+/// freeze or end the process when the app goes to the background; stops it when the queue is empty. Acts on changes only.
+pub fn set_downloading(on: bool) {
+    static ON: AtomicBool = AtomicBool::new(false);
+    if ON.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    let r = with_activity(|env, activity| {
+        if on {
+            request_notifications(env, activity)?;
+        }
+        let pkg = env.call_method(activity, "getPackageName", "()Ljava/lang/String;", &[])?.l()?;
+        let class = env.new_string("io.github.ctmusall.comicreader.DownloadService")?;
+        let intent = env.new_object("android/content/Intent", "()V", &[])?;
+        env.call_method(&intent, "setClassName", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;", &[(&pkg).into(), (&class).into()])?;
+        if on {
+            env.call_method(activity, "startForegroundService", "(Landroid/content/Intent;)Landroid/content/ComponentName;", &[(&intent).into()])?;
+        } else {
+            env.call_method(activity, "stopService", "(Landroid/content/Intent;)Z", &[(&intent).into()])?;
+        }
+        Ok(())
+    });
+    if let Err(e) = r {
+        log::warn!("download service: {e}");
+    }
+}
+
+/// Android 13+ hides the download notification unless the user allows notifications; asks once per run.
+fn request_notifications(env: &mut JNIEnv, activity: &JObject) -> jni::errors::Result<()> {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    let sdk = env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()?;
+    if sdk < 33 || ASKED.swap(true, Ordering::Relaxed) {
+        return Ok(());
+    }
+    let perm = env.new_string("android.permission.POST_NOTIFICATIONS")?;
+    let granted = env.call_method(activity, "checkSelfPermission", "(Ljava/lang/String;)I", &[(&perm).into()])?.i()? == 0;
+    if !granted {
+        let perms = env.new_object_array(1, "java/lang/String", &perm)?;
+        env.call_method(activity, "requestPermissions", "([Ljava/lang/String;I)V", &[(&perms).into(), 1.into()])?;
+    }
+    Ok(())
+}

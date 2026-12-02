@@ -114,7 +114,7 @@ PDF rendering uses [pdfium](https://pdfium.googlesource.com/pdfium/). Download a
 - Downloads go to `~/Comics` (`%USERPROFILE%\Comics` on Windows). You can change this in Settings.
 - Android: the library is `/storage/emulated/0/Comics`. Grant "All files access" from Settings, copy comics into that folder, then tap "Rescan library folder".
 - iOS: the library is the app's Documents folder (Files app > On My iPhone > Panel Peeper). Copy comics there, then tap "Rescan library folder".
-- Mobile builds have no file pickers or "Show in folder", and downloads and the 6-hour pull checks run only while the app is open.
+- Mobile builds have no file pickers or "Show in folder". On Android, downloads keep going after you switch apps or turn the screen off, with a "Downloading comics" notification while they run. The 6-hour pull checks still run only while the app is open, and on iOS downloads do too.
 
 ## Development
 
