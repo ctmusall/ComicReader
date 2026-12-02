@@ -5,15 +5,15 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>ComicReader</string>
+    <string>Panel Peeper</string>
     <key>CFBundleExecutable</key>
-    <string>ComicReader</string>
+    <string>PanelPeeper</string>
     <key>CFBundleIdentifier</key>
     <string>io.github.ctmusall.comicreader</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>ComicReader</string>
+    <string>PanelPeeper</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

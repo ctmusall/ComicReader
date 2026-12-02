@@ -41,24 +41,24 @@ jobs:
         run: |
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
           ./build-windows.ps1
-          Copy-Item dist/windows/ComicReader-setup-x64.exe ComicReader-${{ matrix.name }}-setup.exe
+          Copy-Item dist/windows/PanelPeeper-setup-x64.exe PanelPeeper-${{ matrix.name }}-setup.exe
           New-Item -ItemType Directory pkg | Out-Null
           Copy-Item dist/windows/app/*, README.md pkg/
-          Compress-Archive -Path pkg/* -DestinationPath ComicReader-${{ matrix.name }}.zip
+          Compress-Archive -Path pkg/* -DestinationPath PanelPeeper-${{ matrix.name }}.zip
 
       - name: Package (Linux) - binary, pdfium, install.sh
         if: runner.os == 'Linux'
         run: |
-          mkdir -p pkg/ComicReader pdfium
+          mkdir -p pkg/PanelPeeper pdfium
           curl -sSfL https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-linux-x64.tgz | tar -xz -C pdfium
-          cp target/release/ComicReader README.md assets/icon.png installer/linux/install.sh installer/linux/comicreader.desktop pdfium/lib/libpdfium.so pkg/ComicReader/
-          chmod +x pkg/ComicReader/ComicReader pkg/ComicReader/install.sh
-          tar -czf ComicReader-${{ matrix.name }}.tar.gz -C pkg ComicReader
+          cp target/release/PanelPeeper README.md assets/icon.png installer/linux/install.sh installer/linux/panelpeeper.desktop pdfium/lib/libpdfium.so pkg/PanelPeeper/
+          chmod +x pkg/PanelPeeper/PanelPeeper pkg/PanelPeeper/install.sh
+          tar -czf PanelPeeper-${{ matrix.name }}.tar.gz -C pkg PanelPeeper
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ComicReader-${{ matrix.name }}
-          path: ComicReader-${{ matrix.name }}*
+          name: PanelPeeper-${{ matrix.name }}
+          path: PanelPeeper-${{ matrix.name }}*
 
   android:
     runs-on: ubuntu-latest
@@ -97,12 +97,12 @@ jobs:
           $env:ANDROID_NDK_HOME = $env:ANDROID_NDK_LATEST_HOME
           $env:VERSION_NAME = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           ./build-android.ps1
-          Copy-Item dist/android/ComicReader.apk ComicReader-android-arm64.apk
+          Copy-Item dist/android/PanelPeeper.apk PanelPeeper-android-arm64.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ComicReader-android-arm64
-          path: ComicReader-android-arm64.apk
+          name: PanelPeeper-android-arm64
+          path: PanelPeeper-android-arm64.apk
 
   # Unsigned IPA for sideloading: AltStore or Sideloadly sign it with your Apple ID on install.
   ios:
@@ -114,19 +114,19 @@ jobs:
         with:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked --target aarch64-apple-ios --bin ComicReader
+      - run: cargo build --release --locked --target aarch64-apple-ios --bin PanelPeeper
       - name: Package IPA
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          app=Payload/ComicReader.app
+          app=Payload/PanelPeeper.app
           mkdir -p "$app"
-          cp target/aarch64-apple-ios/release/ComicReader "$app/"
+          cp target/aarch64-apple-ios/release/PanelPeeper "$app/"
           sed "s/VERSION/$version/g" ios/Info.plist > "$app/Info.plist"
-          zip -qr ComicReader-ios-arm64.ipa Payload
+          zip -qr PanelPeeper-ios-arm64.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
-          name: ComicReader-ios-arm64
-          path: ComicReader-ios-arm64.ipa
+          name: PanelPeeper-ios-arm64
+          path: PanelPeeper-ios-arm64.ipa
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

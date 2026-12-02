@@ -1,4 +1,4 @@
-# Build the Android APK into dist\android\ComicReader.apk: arm64 (phones) by default; -Abis x86_64 (or both)
+# Build the Android APK into dist\android\PanelPeeper.apk: arm64 (phones) by default; -Abis x86_64 (or both)
 # for the emulator.
 # Needs: rustup targets aarch64-linux-android (and x86_64-linux-android for -Abis x86_64), cargo-ndk (cargo install cargo-ndk), the Android NDK (ANDROID_NDK_HOME),
 # the Android SDK (ANDROID_HOME) with platform 35, JDK 17+, and Gradle 8.9+ on PATH. Runs the same on Linux CI with pwsh.
@@ -43,6 +43,6 @@ try {
     } finally { Pop-Location }
 
     New-Item -ItemType Directory -Force dist/android | Out-Null
-    Copy-Item android/app/build/outputs/apk/release/app-release.apk dist/android/ComicReader.apk
-    Write-Host "Built $PSScriptRoot/dist/android/ComicReader.apk"
+    Copy-Item android/app/build/outputs/apk/release/app-release.apk dist/android/PanelPeeper.apk
+    Write-Host "Built $PSScriptRoot/dist/android/PanelPeeper.apk"
 } finally { Pop-Location }

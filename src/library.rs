@@ -495,7 +495,7 @@ impl App {
             ui.add_space(16.0);
             #[cfg(target_os = "android")]
             if !crate::android::has_storage_access() {
-                ui.label("First allow ComicReader to read that folder.");
+                ui.label("First allow Panel Peeper to read that folder.");
                 if ui.button("Allow file access").clicked()
                     && let Err(e) = crate::android::request_storage_access()
                 {

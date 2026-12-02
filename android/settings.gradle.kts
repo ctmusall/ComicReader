@@ -11,5 +11,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "ComicReader"
+rootProject.name = "PanelPeeper"
 include(":app")

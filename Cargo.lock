@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "ComicReader"
+name = "PanelPeeper"
 version = "0.6.2"
 dependencies = [
  "android_logger",
