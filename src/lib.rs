@@ -1448,6 +1448,42 @@ fn spawn_downloader(tx: Sender<Msg>, ctx: egui::Context, cancelled: Arc<Mutex<Ha
 
 #[cfg(test)]
 mod tests {
+    /// Every character in the app's string literals is in egui's built-in fonts (a missing one draws as a box).
+    #[test]
+    fn ui_text_has_glyphs() {
+        let mut fonts = egui::epaint::text::Fonts::new(Default::default(), egui::FontDefinitions::default());
+        let font = egui::FontId::proportional(14.0);
+        let mut missing = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let Ok(code) = std::fs::read_to_string(&path) else { continue };
+                // Characters inside "..." literals, skipping comments and char literals like '"'.
+                let (mut in_str, mut chars) = (false, code.chars().peekable());
+                while let Some(c) = chars.next() {
+                    match (in_str, c) {
+                        (true, '\\') => {
+                            chars.next();
+                        }
+                        (_, '"') => in_str = !in_str,
+                        (false, '\'') if chars.peek() == Some(&'"') => {
+                            chars.next();
+                        }
+                        (false, '/') if chars.peek() == Some(&'/') => while chars.next().is_some_and(|c| c != '\n') {},
+                        (true, c) if !c.is_ascii() && !fonts.has_glyph(&font, c) => missing.push(format!("{} U+{:04X}", path.display(), c as u32)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "no glyph in egui's fonts: {missing:?}");
+    }
+
     #[test]
     fn downloads_are_recorded_through_a_second_connection() {
         let path = std::env::temp_dir().join("panelpeeper_two_connections.db");

@@ -249,11 +249,30 @@ pub(crate) fn pull_pill(ui: &mut egui::Ui, cover: Rect, salt: impl std::hash::Ha
 fn pick_series(results: &[(MSeries, String)], name: &str, year: Option<i64>, manga: bool) -> Option<MSeries> {
     let want = crate::sources::norm_series(name);
     let same: Vec<&MSeries> = results.iter().map(|r| &r.0).filter(|s| crate::sources::norm_series(&s.name) == want).collect();
+    pick_run(&same, year).or_else(|| if manga { results.first().map(|r| r.0.clone()) } else { None })
+}
+
+/// The run that started closest before `year`, or the newest run.
+fn pick_run(same: &[&MSeries], year: Option<i64>) -> Option<MSeries> {
     let best = match year {
         Some(y) => same.iter().filter(|s| s.year_began <= y).max_by_key(|s| s.year_began).or(same.first()),
         None => same.iter().max_by_key(|s| s.year_began),
     };
-    best.map(|s| (*s).clone()).or_else(|| if manga { results.first().map(|r| r.0.clone()) } else { None })
+    best.map(|s| (*s).clone())
+}
+
+/// The part after a series name's last " - " or ": ", if it is long enough to search on its own.
+fn subtitle(name: &str) -> Option<&str> {
+    let sub = [" - ", " – ", " — ", ": "].iter().filter_map(|sep| name.rsplit_once(sep).map(|p| p.1.trim())).min_by_key(|s| s.len())?;
+    (crate::sources::norm_series(sub).len() >= 4).then_some(sub)
+}
+
+/// A series whose (folded) name ends with the subtitle, as a whole word.
+fn pick_by_subtitle(results: &[(MSeries, String)], sub: &str, year: Option<i64>) -> Option<MSeries> {
+    let want = crate::sources::norm_series(sub);
+    let ends = |n: String| n == want || n.ends_with(&format!(" {want}"));
+    let same: Vec<&MSeries> = results.iter().map(|r| &r.0).filter(|s| ends(crate::sources::norm_series(&s.name))).collect();
+    pick_run(&same, year)
 }
 
 /// Filled five-point star, drawn as a triangle fan (the default font has no star glyph).
@@ -491,7 +510,7 @@ impl App {
                         self.ensure_series(ctx, s.id, false);
                         self.status = format!("Pulled {}", s.label());
                     }
-                    Ok(None) => self.status = "Couldn't find that series on Metron/AniList. Try Pulls → Find.".into(),
+                    Ok(None) => self.status = "Couldn't find that series on Metron/AniList. Try Pulls > Find.".into(),
                     Err(e) => self.status = e,
                 }
             }
@@ -1743,8 +1762,17 @@ impl App {
         }
         let (url, name, year, token) = (url.to_string(), crate::sources::series_name(title), crate::sources::title_year(title), self.token());
         self.spawn(ctx, move || {
-            let res = if manga { anilist::search_series(&name) } else { metron::search_series(&token, &name) };
-            Msg::PullFound(url, res.map(|r| pick_series(&r, &name, year, manga)))
+            if manga {
+                return Msg::PullFound(url, anilist::search_series(&name).map(|r| pick_series(&r, &name, year, true)));
+            }
+            let res = metron::search_series(&token, &name).map(|r| pick_series(&r, &name, year, false));
+            // Metron's name search is a substring match, so "Tales of X - Coastal Chaos" misses "Tales of X: Coastal Chaos"
+            // (or "X: Coastal Chaos"): search the subtitle and take a series whose name ends with it.
+            let res = match (res, subtitle(&name)) {
+                (Ok(None), Some(sub)) => metron::search_series(&token, sub).map(|r| pick_by_subtitle(&r, sub, year)),
+                (res, _) => res,
+            };
+            Msg::PullFound(url, res)
         });
     }
 
@@ -1799,6 +1827,11 @@ mod tests {
         assert_eq!(pick_series(&all, "Batman", Some(2024), false).map(|s| s.id), Some(2), "run that started before the post's year");
         assert_eq!(pick_series(&all, "Batman", None, false).map(|s| s.id), Some(3), "newest run without a year");
         assert_eq!(pick_series(&all, "Robin", None, false), None, "comics need a name match");
+        let name = "Tales of the Teenage Mutant Ninja Turtles - Coastal Chaos";
+        assert_eq!(subtitle(name), Some("Coastal Chaos"));
+        assert_eq!(subtitle("Batman"), None);
+        let found = vec![s(5, "TMNT: Coastal Chaos", 2026), s(6, "Coastal Chaos Annual Special", 2026), s(7, "Chaos", 2026)];
+        assert_eq!(pick_by_subtitle(&found, "Coastal Chaos", Some(2026)).map(|s| s.id), Some(5));
         assert_eq!(pick_series(&[s(-9, "Sousou no Frieren", 2020)], "Frieren - Beyond Journey's End", None, true).map(|s| s.id), Some(-9), "manga fall back to the best match");
     }
 
