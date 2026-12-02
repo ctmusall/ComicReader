@@ -17,6 +17,7 @@ A comic book reader and library manager for Windows, Linux, Android and iOS, wri
 
 **Library**
 - Import files or whole folders, or rescan your library folder
+- Network folders: add a Windows/SMB share, a WebDAV server or an FTP server in Settings. Its comics join the library and are read straight from the server, or downloaded to keep a copy on the device.
 - Reads `ComicInfo.xml` metadata and falls back to parsing file names (`Series (Year) #N`)
 - Metadata editor, which can also write `ComicInfo.xml` back into a CBZ
 - Read/unread state and per-comic progress
@@ -56,7 +57,7 @@ To use it, create a free account at metron.cloud and paste your API token into S
 
 ## Download
 
-Prebuilt Windows, Linux and Android builds are on the [Releases](https://github.com/ctmusall/ComicReader/releases) page. On Windows, `PanelPeeper-windows-x64-setup.exe` installs it with Start menu and optional desktop shortcuts, PDF support included, and an optional "Open with" entry for comic files. It installs for the current user without asking for admin rights. The `.zip` is the portable version.
+Prebuilt Windows, Linux and Android builds are on the [Releases](https://github.com/ctmusall/PanelPeeper/releases) page. On Windows, `PanelPeeper-windows-x64-setup.exe` installs it with Start menu and optional desktop shortcuts, PDF support included, and an optional "Open with" entry for comic files. It installs for the current user without asking for admin rights. The `.zip` is the portable version.
 
 On Linux, unpack `PanelPeeper-linux-x64.tar.gz` and run `PanelPeeper/install.sh`. It installs for the current user without root: the app (with `libpdfium.so` for PDFs) in `~/.local/share/panelpeeper-app`, a `PanelPeeper` command in `~/.local/bin`, and an applications-menu entry with the icon that also offers Panel Peeper for opening comic files. `install.sh --uninstall` removes it again, and both keep your library. Or skip the installer and run `PanelPeeper/PanelPeeper` straight from the folder.
 
@@ -112,8 +113,9 @@ PDF rendering uses [pdfium](https://pdfium.googlesource.com/pdfium/). Download a
 - `PanelPeeper path/to/comic.cbz` adds the file to the library and opens it. This also works as the target of "Open with".
 - Data (library database and cover cache): `%APPDATA%\PanelPeeper` on Windows, `$XDG_DATA_HOME/PanelPeeper` or `~/.local/share/PanelPeeper` on Linux.
 - Downloads go to `~/Comics` (`%USERPROFILE%\Comics` on Windows). You can change this in Settings.
-- Android: the library is `/storage/emulated/0/Comics`. Grant "All files access" from Settings, copy comics into that folder, then tap "Rescan library folder".
-- iOS: the library is the app's Documents folder (Files app > On My iPhone > Panel Peeper). Copy comics there, then tap "Rescan library folder".
+- Android: the library is `/storage/emulated/0/Comics`. Grant "All files access" from Settings, copy comics into that folder, then tap "Rescan folders".
+- iOS: the library is the app's Documents folder (Files app > On My iPhone > Panel Peeper). Copy comics there, then tap "Rescan folders".
+- Network folders (Settings > Network folders) take `\\server\share\folder` or `smb://server/share/folder`, `https://server/webdav/folder`, or `ftp://server/folder`, with an optional user name and password. CBZ and EPUB on SMB and WebDAV stream page by page. RAR, PDF and anything on FTP are copied to a cache (up to 2 GB, in the data folder) when opened. "Download" on a comic copies it into `<library folder>/<network folder name>/`, and "Remove download" deletes that copy. Passwords are stored unencrypted in the library database.
 - Mobile builds have no file pickers or "Show in folder". On Android, downloads keep going after you switch apps or turn the screen off, with a "Downloading comics" notification while they run. The 6-hour pull checks still run only while the app is open, and on iOS downloads do too.
 
 ## Development

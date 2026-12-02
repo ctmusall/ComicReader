@@ -184,6 +184,10 @@ enum Action {
     Rate(i64, u8),
     /// Pull / unpull a Metron series.
     Pull(i64, bool),
+    /// Copy a network comic into the library folder.
+    Download(i64),
+    /// Delete the downloaded copy of a network comic.
+    RemoveDownload(i64),
 }
 
 const CARD: Vec2 = vec2(150.0, 268.0);
@@ -453,9 +457,8 @@ impl App {
         });
         sortbar::group(ui, "Library", |ui| {
             if crate::MOBILE {
-                if ui.button("⟳ Rescan library folder").clicked() {
-                    let dir = self.lib_dir.clone();
-                    self.import_paths(crate::import::find_books(&dir), ctx);
+                if ui.button("⟳ Rescan folders").on_hover_text("Library folder and network folders").clicked() {
+                    self.rescan(ctx);
                 }
                 return;
             }
@@ -474,9 +477,11 @@ impl App {
                 {
                     self.import_paths(crate::import::find_books(&dir), ctx);
                 }
-                if ui.button("Rescan library folder").clicked() {
-                    let dir = self.lib_dir.clone();
-                    self.import_paths(crate::import::find_books(&dir), ctx);
+                if ui.button("Rescan folders").on_hover_text("Library folder and network folders").clicked() {
+                    self.rescan(ctx);
+                }
+                if ui.button("Network folders…").clicked() {
+                    self.view = View::Settings;
                 }
             });
         });
@@ -503,9 +508,11 @@ impl App {
                 }
                 ui.add_space(8.0);
             }
-            if ui.button("⟳ Rescan library folder").clicked() {
-                let dir = self.lib_dir.clone();
-                self.import_paths(crate::import::find_books(&dir), ctx);
+            if ui.button("⟳ Rescan folders").clicked() {
+                self.rescan(ctx);
+            }
+            if ui.button("🖧 Add a network folder").clicked() {
+                self.view = crate::View::Settings;
             }
             if ui.button("🔍 Browse comics").clicked() {
                 self.view = crate::View::Browse;
@@ -561,6 +568,8 @@ impl App {
                     self.db.set_pull(m, on);
                     self.status = if on { "Added to your pull list.".into() } else { "Removed from your pull list.".into() };
                 }
+                Action::Download(id) => self.remote_fetch(&ctx, id, true),
+                Action::RemoveDownload(id) => self.remove_download(id),
                 Action::Rate(id, stars) => {
                     let mut m = self.db.mark("comic", id);
                     m.rating = stars;
@@ -753,6 +762,11 @@ impl App {
                 Color32::from_rgb(70, 140, 230),
             );
         }
+        if c.streamed() {
+            let badge = Rect::from_min_size(cover_rect.left_top() + vec2(6.0, 6.0), vec2(22.0, 20.0));
+            painter.rect_filled(badge, 4.0, Color32::from_black_alpha(170));
+            painter.text(badge.center(), egui::Align2::CENTER_CENTER, "🖧", egui::FontId::proportional(13.0), Color32::WHITE);
+        }
         if resp.hovered() {
             painter.rect_stroke(
                 cover_rect,
@@ -920,7 +934,7 @@ impl App {
     fn edit_card(&mut self, ui: &mut egui::Ui) {
         let Some(edit) = &mut self.lib.edit else { return };
         let (mut save, mut cancel) = (false, false);
-        let is_cbz = matches!(edit.format.as_str(), "cbz" | "zip");
+        let is_cbz = matches!(edit.format.as_str(), "cbz" | "zip") && !edit.streamed();
         sortbar::titled_card(ui, "Edit details", |ui| {
             let w = (ui.available_width() - 110.0).clamp(160.0, 520.0);
             egui::Grid::new("edit").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
@@ -1039,14 +1053,18 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(egui::RichText::new(format!("Remove {}?", c.display_title())).strong());
-                ui.label("Removing from the library keeps the file on disk.");
-                ui.label("Deleting the file is permanent and cannot be undone.");
+                if c.streamed() {
+                    ui.label("The file stays on the network folder; a rescan adds it back.");
+                } else {
+                    ui.label("Removing from the library keeps the file on disk.");
+                    ui.label("Deleting the file is permanent and cannot be undone.");
+                }
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Remove from library").clicked() {
                         choice = Some(false);
                     }
-                    if ui.button(egui::RichText::new("Remove and delete file").color(Color32::from_rgb(230, 90, 80))).clicked() {
+                    if !c.streamed() && ui.button(egui::RichText::new("Remove and delete file").color(Color32::from_rgb(230, 90, 80))).clicked() {
                         choice = Some(true);
                     }
                     if ui.button("Cancel").clicked() {
@@ -1092,7 +1110,12 @@ fn action_buttons(ui: &mut egui::Ui, c: &Comic, lists: &[(i64, String, i64)], ac
         (None, Some(local)) => clicked(ui, "Link series to Metron", Action::Link(local, c.series.clone())),
         _ => {}
     }
-    if !crate::MOBILE {
+    if c.streamed() {
+        clicked(ui, "Download", Action::Download(c.id));
+    } else if !c.remote.is_empty() {
+        clicked(ui, "Remove download", Action::RemoveDownload(c.id));
+    }
+    if !crate::MOBILE && !c.streamed() {
         clicked(ui, "Show in folder", Action::ShowInFolder(c.id));
     }
     clicked(ui, "Remove", Action::Remove(c.id));

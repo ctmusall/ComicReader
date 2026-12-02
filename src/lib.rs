@@ -12,6 +12,7 @@ mod meta;
 mod metron;
 mod pulls;
 mod reader;
+mod remote;
 mod sortbar;
 mod sources;
 
@@ -178,6 +179,12 @@ enum Msg {
     Manga(i64, Result<anilist::Manga, String>),
     /// GetComics lookup for a Metron issue: (issue, automatic?, post found).
     Found(Box<metron::MIssue>, bool, Result<Option<SeriesInfo>, String>),
+    /// Books found on a network folder (URLs).
+    RemoteListed(Result<Vec<String>, String>),
+    /// A network comic being copied: (comic id, bytes done, total).
+    RemoteProgress(i64, u64, u64),
+    /// A network comic copied and scanned: (comic id, downloaded for offline? else cached for reading, scan).
+    RemoteDone(i64, bool, Result<ImportItem, String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -285,6 +292,15 @@ pub struct App {
     pulls: pulls::PullsState,
     lists: lists::ListsState,
     dl_view: downloads::DownloadsView,
+
+    // network folders
+    remote_folders: Vec<remote::Folder>,
+    /// Settings form for a new network folder: address, user name, password.
+    remote_form: [String; 3],
+    /// Folder whose Remove was clicked once (asks again).
+    remote_confirm: Option<i64>,
+    /// Comics being copied from a network folder.
+    remote_busy: HashSet<i64>,
 }
 
 impl App {
@@ -340,7 +356,13 @@ impl App {
             pulls: Default::default(),
             lists: Default::default(),
             dl_view: Default::default(),
+            remote_folders: Vec::new(),
+            remote_form: Default::default(),
+            remote_confirm: None,
+            remote_busy: HashSet::new(),
         };
+        app.load_remote_folders();
+        std::thread::spawn(|| remote::trim_cache(2 << 30));
         app.metron_token = app.db.setting("metron_token").unwrap_or_default();
         // Browse opens on the source picked last time.
         if let Some(id) = app.db.setting("browse_source")
@@ -426,7 +448,13 @@ impl App {
 
     fn open_comic(&mut self, ctx: &egui::Context, id: i64) {
         let Some(c) = self.comics.iter().find(|c| c.id == id).cloned() else { return };
-        if !std::path::Path::new(&c.path).exists() {
+        if c.streamed() {
+            // Opening waits for the book: copy one that can't be streamed into the cache first, with progress.
+            if !remote::streamable(&c.remote) && !remote::cache_path(&c.remote).exists() {
+                self.remote_fetch(ctx, id, false);
+                return;
+            }
+        } else if !std::path::Path::new(&c.path).exists() {
             self.status = format!("File not found: {}", c.path);
             return;
         }
@@ -522,6 +550,18 @@ impl App {
                         self.set_dl(&key, DlState::Failed(e));
                     }
                 }
+                Msg::RemoteListed(Ok(urls)) => self.import_paths(urls.into_iter().map(PathBuf::from).collect(), ctx),
+                Msg::RemoteListed(Err(e)) => self.status = e,
+                Msg::RemoteProgress(id, done, total) => {
+                    let title = self.comics.iter().find(|c| c.id == id).map(Comic::display_title).unwrap_or_default();
+                    let mb = |b: u64| b as f64 / 1048576.0;
+                    self.status = if total > 0 {
+                        format!("Copying {title}… {:.0} of {:.0} MB", mb(done), mb(total))
+                    } else {
+                        format!("Copying {title}… {:.0} MB", mb(done))
+                    };
+                }
+                Msg::RemoteDone(id, download, res) => self.on_remote_done(ctx, id, download, res),
                 m @ (Msg::MWeek(..) | Msg::MSeries(..) | Msg::MSearch(..) | Msg::MIssueDetail(..) | Msg::Found(..) | Msg::Manga(..) | Msg::PullFound(..)) => {
                     self.on_metron_msg(ctx, m)
                 }
@@ -530,6 +570,193 @@ impl App {
         if self.comics_dirty {
             self.reload();
         }
+    }
+
+    fn load_remote_folders(&mut self) {
+        self.remote_folders = self.db.remote_folders();
+        remote::set_folders(self.remote_folders.clone());
+    }
+
+    /// Library folder and every network folder.
+    fn rescan(&mut self, ctx: &egui::Context) {
+        let dir = self.lib_dir.clone();
+        self.import_paths(import::find_books(&dir), ctx);
+        self.scan_remote(ctx, self.remote_folders.clone());
+    }
+
+    /// List network folders in the background; new books are then imported like local ones.
+    fn scan_remote(&mut self, ctx: &egui::Context, folders: Vec<remote::Folder>) {
+        if folders.is_empty() {
+            return;
+        }
+        self.status = "Looking for comics on your network folders…".into();
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            for f in folders {
+                let _ = tx.send(Msg::RemoteListed(remote::list(&f)));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Copy a network comic into the library folder (`download`), or into the cache to read it.
+    fn remote_fetch(&mut self, ctx: &egui::Context, id: i64, download: bool) {
+        let Some(c) = self.comics.iter().find(|c| c.id == id) else { return };
+        let url = c.remote.clone();
+        let title = c.display_title();
+        let dest = if download {
+            #[cfg(target_os = "android")]
+            if !android::has_storage_access() {
+                self.need_storage = true;
+                return;
+            }
+            match remote::download_path(&url, &self.lib_dir) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.status = e;
+                    return;
+                }
+            }
+        } else {
+            remote::cache_path(&url)
+        };
+        if !self.remote_busy.insert(id) {
+            return;
+        }
+        self.status = format!("Copying {title}…");
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut progress = |done, total| {
+                let _ = tx.send(Msg::RemoteProgress(id, done, total));
+                ctx.request_repaint();
+                true
+            };
+            let res = remote::fetch(&url, &dest, &mut progress).and_then(|_| import::scan(&dest));
+            let _ = tx.send(Msg::RemoteDone(id, download, res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn on_remote_done(&mut self, ctx: &egui::Context, id: i64, download: bool, res: Result<ImportItem, String>) {
+        self.remote_busy.remove(&id);
+        let item = match res {
+            Ok(item) => item,
+            Err(e) => {
+                self.status = friendly_error(&e, &self.lib_dir);
+                return;
+            }
+        };
+        // Books that couldn't be streamed were added without a page count or cover: fill them in now.
+        if self.comics.iter().any(|c| c.id == id && c.page_count == 0) {
+            self.db.set_page_count(id, item.info.page_count);
+        }
+        let cover = app_dir().join("covers").join(format!("{id}.jpg"));
+        if !cover.exists()
+            && let Some(jpg) = &item.cover_jpg
+        {
+            let _ = std::fs::write(&cover, jpg);
+            self.covers.remove(&id);
+        }
+        if download {
+            self.db.set_path(id, &item.path.to_string_lossy());
+            self.status = format!("Downloaded to {}", item.path.display());
+        } else {
+            self.status.clear();
+        }
+        self.reload();
+        if !download {
+            self.open_comic(ctx, id);
+        }
+    }
+
+    /// Delete the local copy of a network comic; it's read from the server again.
+    fn remove_download(&mut self, id: i64) {
+        let Some(c) = self.comics.iter().find(|c| c.id == id && !c.remote.is_empty() && !c.streamed()) else { return };
+        if let Err(e) = std::fs::remove_file(&c.path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            self.status = format!("Could not delete {}: {e}", c.path);
+            return;
+        }
+        self.db.set_path(id, &c.remote);
+        self.comics_dirty = true;
+    }
+
+    fn add_remote_folder(&mut self, ctx: &egui::Context) {
+        let url = match remote::normalize(&self.remote_form[0]) {
+            Ok(u) => u,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        match self.db.add_remote_folder(&url, self.remote_form[1].trim(), &self.remote_form[2]) {
+            Ok(_) => {
+                self.load_remote_folders();
+                self.remote_form = Default::default();
+                let added = self.remote_folders.iter().filter(|f| f.url == url).cloned().collect();
+                self.scan_remote(ctx, added);
+            }
+            Err(e) => self.status = format!("Database error: {e}"),
+        }
+    }
+
+    fn remote_folders_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        sortbar::titled_card(ui, "Network folders", |ui| {
+            for f in self.remote_folders.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.monospace(&f.url);
+                    if !f.user.is_empty() {
+                        ui.weak(format!("as {}", f.user));
+                    }
+                    if ui.button("Rescan").clicked() {
+                        self.scan_remote(&ctx, vec![f.clone()]);
+                    }
+                    if self.remote_confirm == Some(f.id) {
+                        if ui.button("Remove: comics not downloaded leave the library").clicked() {
+                            for id in self.db.remove_remote_folder(f.id) {
+                                let _ = std::fs::remove_file(app_dir().join("covers").join(format!("{id}.jpg")));
+                                self.covers.remove(&id);
+                            }
+                            self.remote_confirm = None;
+                            self.load_remote_folders();
+                            self.comics_dirty = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.remote_confirm = None;
+                        }
+                    } else if ui.button("Remove").clicked() {
+                        self.remote_confirm = Some(f.id);
+                    }
+                });
+            }
+            ui.add_space(4.0);
+            let mut add = false;
+            sortbar::form(ui, "set_remote", |ui| {
+                let w = ui.available_width().min(360.0);
+                ui.label("Address");
+                let r = ui.add(egui::TextEdit::singleline(&mut self.remote_form[0]).hint_text(r"\\nas\comics, ftp://host/path or https://host/dav").desired_width(w));
+                add |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.end_row();
+                ui.label("User name");
+                ui.add(egui::TextEdit::singleline(&mut self.remote_form[1]).hint_text("blank for guest").desired_width(w));
+                ui.end_row();
+                ui.label("Password");
+                ui.add(egui::TextEdit::singleline(&mut self.remote_form[2]).password(true).desired_width(w));
+                ui.end_row();
+                ui.label("");
+                add |= ui.add_enabled(!self.remote_form[0].trim().is_empty(), egui::Button::new("Add and scan")).clicked();
+                ui.end_row();
+            });
+            if add {
+                self.add_remote_folder(&ctx);
+            }
+            ui.weak(
+                "Windows (SMB) shares, WebDAV and FTP. Their comics join your library and are read straight from the server; \
+                 \"Download\" on a comic keeps a copy on this device. RAR, PDF and FTP comics are copied to a cache when opened.",
+            );
+        });
     }
 
     fn queue_download(&mut self, series: &SeriesInfo, issue: &Issue) {
@@ -1025,6 +1252,8 @@ impl App {
                 });
             });
             ui.add_space(10.0);
+            self.remote_folders_ui(ui);
+            ui.add_space(10.0);
             sortbar::titled_card(ui, "Display", |ui| {
                 sortbar::form(ui, "set_display", |ui| {
                     ui.label("Touch mode");
@@ -1381,6 +1610,9 @@ fn record_import(db: &Db, item: &ImportItem, dl: Option<&DownloadContext>) -> Re
     }
     if let Some(jpg) = &item.cover_jpg {
         let _ = std::fs::write(app_dir().join("covers").join(format!("{id}.jpg")), jpg);
+    }
+    if remote::is_remote(&path) {
+        db.set_remote(id, &path);
     }
     Ok(())
 }

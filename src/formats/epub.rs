@@ -1,12 +1,10 @@
 //! Image-based (comic / fixed-layout) EPUB: pages are the first image of each spine document.
 
-use super::{is_image, Book};
-use std::fs::File;
+use super::{is_image, Book, ZipSrc};
 use std::io::Read;
-use std::path::Path;
 
-pub fn open(path: &Path) -> Result<Book, String> {
-    let mut zip = zip::ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+pub fn open(src: Box<dyn crate::remote::ReadSeek>) -> Result<Book, String> {
+    let mut zip = zip::ZipArchive::new(src).map_err(|e| e.to_string())?;
     let pages = spine_images(&mut zip)?;
     if pages.is_empty() {
         return Err("text EPUB not supported (no page images found)".into());
@@ -14,14 +12,14 @@ pub fn open(path: &Path) -> Result<Book, String> {
     Ok(Book::Zip { zip, pages })
 }
 
-fn read_text(zip: &mut zip::ZipArchive<File>, name: &str) -> Result<String, String> {
+fn read_text(zip: &mut ZipSrc, name: &str) -> Result<String, String> {
     let mut f = zip.by_name(name).map_err(|e| format!("{name}: {e}"))?;
     let mut s = String::new();
     f.read_to_string(&mut s).map_err(|e| e.to_string())?;
     Ok(s)
 }
 
-fn spine_images(zip: &mut zip::ZipArchive<File>) -> Result<Vec<String>, String> {
+fn spine_images(zip: &mut ZipSrc) -> Result<Vec<String>, String> {
     let container = read_text(zip, "META-INF/container.xml")?;
     let opf_path = tags(&container, "rootfile")
         .find_map(|t| attr(t, "full-path"))
@@ -114,7 +112,7 @@ mod tests {
     fn spine_order_and_resolution() {
         let path = std::env::temp_dir().join("comicreader_test.epub");
         {
-            let mut w = zip::ZipWriter::new(File::create(&path).unwrap());
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
             let o = zip::write::SimpleFileOptions::default();
             let mut add = |name: &str, body: &str| {
                 w.start_file(name, o).unwrap();
@@ -134,7 +132,7 @@ mod tests {
             add("OEBPS/images/b.jpg", "x");
             w.finish().unwrap();
         }
-        let mut zip = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let mut zip = zip::ZipArchive::new(Box::new(std::fs::File::open(&path).unwrap()) as Box<dyn crate::remote::ReadSeek>).unwrap();
         assert_eq!(spine_images(&mut zip).unwrap(), ["OEBPS/images/b.jpg", "OEBPS/images/a.jpg"]);
     }
 }

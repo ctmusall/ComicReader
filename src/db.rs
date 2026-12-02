@@ -89,6 +89,15 @@ const MIGRATIONS: &[&str] = &[
      CREATE TABLE IF NOT EXISTS manga_chapters(issue_id INTEGER PRIMARY KEY, chapters TEXT NOT NULL DEFAULT '');",
     // v6: which tracker series a Browse series (by URL) was pulled as.
     "CREATE TABLE source_links(url TEXT PRIMARY KEY, series_id INTEGER NOT NULL);",
+    // v7: network library folders; `comics.remote` is the URL of a comic found on one (its `path` until downloaded).
+    // ponytail: passwords stored in plain text like the Metron token; use the OS keyring if that matters.
+    "CREATE TABLE remote_folders(
+        id INTEGER PRIMARY KEY,
+        url TEXT NOT NULL UNIQUE,
+        username TEXT NOT NULL DEFAULT '',
+        password TEXT NOT NULL DEFAULT '');
+     ALTER TABLE comics ADD COLUMN remote TEXT;
+     CREATE INDEX comics_remote ON comics(remote);",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -121,9 +130,16 @@ pub struct Comic {
     pub series_metron_id: Option<i64>,
     /// Online source of the comic's series ("getcomics", "weebcentral"), empty for local imports.
     pub source: String,
+    /// URL on a network folder; empty for local comics. `path` equals it until the comic is downloaded.
+    pub remote: String,
 }
 
 impl Comic {
+    /// On a network folder and not downloaded: read from the server.
+    pub fn streamed(&self) -> bool {
+        !self.remote.is_empty() && self.path == self.remote
+    }
+
     pub fn display_title(&self) -> String {
         match (self.series.is_empty(), self.number.is_empty()) {
             (false, false) => format!("{} #{}", self.series, self.number),
@@ -206,7 +222,7 @@ impl Db {
             "SELECT c.id, c.series_id, COALESCE(s.title, ''), c.number, c.title, c.path, c.format, c.page_count,
                     c.last_page, c.read, c.added, c.read_at, c.source_chapter_id IS NOT NULL, c.writer, c.penciller, c.summary,
                     COALESCE(s.publisher, ''), COALESCE(s.year, ''), COALESCE(s.genres, ''), COALESCE(s.source_url, ''),
-                    c.metron_issue_id, s.metron_id, COALESCE(s.source, '')
+                    c.metron_issue_id, s.metron_id, COALESCE(s.source, ''), COALESCE(c.remote, '')
              FROM comics c LEFT JOIN series s ON s.id = c.series_id",
         )?;
         let rows = st.query_map([], |r| {
@@ -234,6 +250,7 @@ impl Db {
                 metron_issue_id: r.get(20)?,
                 series_metron_id: r.get(21)?,
                 source: r.get(22)?,
+                remote: r.get(23)?,
             })
         })?;
         let mut v = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -264,8 +281,50 @@ impl Db {
         fix("series", "title");
     }
 
+    /// In the library already, as that path or (downloaded or not) as that network URL.
     pub fn has_path(&self, path: &str) -> bool {
-        self.0.query_row("SELECT 1 FROM comics WHERE path=?", [path], |_| Ok(())).optional().ok().flatten().is_some()
+        self.0.query_row("SELECT 1 FROM comics WHERE path=?1 OR remote=?1", [path], |_| Ok(())).optional().ok().flatten().is_some()
+    }
+
+    pub fn set_path(&self, id: i64, path: &str) {
+        let _ = self.0.execute("UPDATE comics SET path=? WHERE id=?", params![path, id]);
+    }
+
+    pub fn set_remote(&self, id: i64, url: &str) {
+        let _ = self.0.execute("UPDATE comics SET remote=? WHERE id=?", params![url, id]);
+    }
+
+    pub fn remote_folders(&self) -> Vec<crate::remote::Folder> {
+        let Ok(mut st) = self.0.prepare("SELECT id, url, username, password FROM remote_folders ORDER BY url") else { return vec![] };
+        st.query_map([], |r| Ok(crate::remote::Folder { id: r.get(0)?, url: r.get(1)?, user: r.get(2)?, password: r.get(3)? }))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn add_remote_folder(&self, url: &str, user: &str, password: &str) -> rusqlite::Result<i64> {
+        self.0.execute(
+            "INSERT INTO remote_folders(url, username, password) VALUES (?1, ?2, ?3)
+             ON CONFLICT(url) DO UPDATE SET username=?2, password=?3",
+            params![url, user, password],
+        )?;
+        self.0.query_row("SELECT id FROM remote_folders WHERE url=?", [url], |r| r.get(0))
+    }
+
+    /// Forget a network folder and its comics that weren't downloaded (returned, for their covers).
+    /// Downloaded ones stay as local comics.
+    pub fn remove_remote_folder(&self, id: i64) -> Vec<i64> {
+        let Ok(url) = self.0.query_row("SELECT url FROM remote_folders WHERE id=?", [id], |r| r.get::<_, String>(0)) else { return vec![] };
+        let prefix = format!("{url}/");
+        let ids: Vec<i64> = match self.0.prepare("SELECT id FROM comics WHERE path=remote AND substr(remote, 1, length(?1)) = ?1") {
+            Ok(mut st) => st.query_map([&prefix], |r| r.get(0)).map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default(),
+            Err(_) => vec![],
+        };
+        for &c in &ids {
+            let _ = self.0.execute("DELETE FROM comics WHERE id=?", [c]);
+        }
+        let _ = self.0.execute("DELETE FROM remote_folders WHERE id=?", [id]);
+        self.drop_empty_series();
+        ids
     }
 
     /// (comic id, series id) of the comic at `path`.
@@ -530,5 +589,26 @@ mod tests {
         assert!(db.comics().unwrap().is_empty());
         let n: i64 = db.0.query_row("SELECT COUNT(*) FROM series", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn removing_a_network_folder_keeps_downloaded_comics() {
+        let db = Db::memory().unwrap();
+        let fid = db.add_remote_folder("smb://nas/comics", "me", "pw").unwrap();
+        db.add_remote_folder("smb://nas/comics2", "", "").unwrap();
+        let add = |url: &str| {
+            let id = db.add_comic(None, &ComicInfo { title: url.into(), ..Default::default() }, url, "cbz", None).unwrap();
+            db.set_remote(id, url);
+            id
+        };
+        let streamed = add("smb://nas/comics/a.cbz");
+        let downloaded = add("smb://nas/comics/b.cbz");
+        db.set_path(downloaded, "C:/Comics/comics/b.cbz");
+        let other = add("smb://nas/comics2/c.cbz");
+        assert!(db.has_path("smb://nas/comics/b.cbz"), "a downloaded comic is still known by its URL");
+        assert_eq!(db.remove_remote_folder(fid), vec![streamed]);
+        let left: Vec<(i64, bool)> = db.comics().unwrap().iter().map(|c| (c.id, c.streamed())).collect();
+        assert_eq!(left, vec![(downloaded, false), (other, true)]);
+        assert_eq!(db.remote_folders().len(), 1);
     }
 }
