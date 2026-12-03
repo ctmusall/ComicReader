@@ -1305,6 +1305,7 @@ impl App {
                             ui.selectable_value(&mut s.ambience, reader::Ambience::Woods, "Woods");
                         });
                         ui.checkbox(&mut s.sound, "Ambient sound");
+                        ui.checkbox(&mut s.panels, "Panel by panel");
                         if before != s.encode() {
                             self.db.set_setting("reader", &s.encode());
                             // The comic left open ("Resume reading") picks the change up too, keeping its reading direction.
