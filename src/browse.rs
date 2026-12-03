@@ -20,7 +20,7 @@ pub struct BrowseState {
     series_search: bool,
     /// Items per request, sized to the first window (kept after, so page offsets stay consistent).
     per_page: u32,
-    listing: Option<Result<ListPage, String>>,
+    pub(crate) listing: Option<Result<ListPage, String>>,
     loading: bool,
     /// The request in flight adds the next page to `listing` (infinite scroll).
     appending: bool,
@@ -324,6 +324,9 @@ impl App {
         let mut pull: Option<(String, String)> = None;
         let mut see_series: Option<(String, String)> = None;
         let mut relink: Option<(String, String)> = None;
+        let mut download: Option<String> = None;
+        let mut shelve: Option<(String, String)> = None;
+        let (have_issues, have_series) = self.on_device();
         let mut want_more = false;
         let grouped = self.browse.by_series && !self.browse.series_search && !series_source;
         egui::CentralPanel::default().show(ui, |ui| {
@@ -359,7 +362,20 @@ impl App {
                                 let cover = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
                                 self.paint_cover(ui, &item.cover, cover);
                                 // Manga listings are whole series; comic posts are issues unless grouped into a series card.
-                                crate::sortbar::kind_badge(&ui.painter_at(cover), cover, series_source || group.is_some());
+                                let is_series = series_source || group.is_some();
+                                crate::sortbar::kind_badge(&ui.painter_at(cover), cover, is_series);
+                                let have = if is_series {
+                                    have_series.contains(&sources::norm_series(&sources::series_name(&item.title)))
+                                } else {
+                                    let (s, n) = sources::split_title(&item.title);
+                                    !n.is_empty() && have_issues.contains(&(sources::norm_series(&s), crate::metron::norm_number(&n)))
+                                };
+                                if have {
+                                    let b = Rect::from_min_size(cover.left_top() + vec2(6.0, 6.0), vec2(72.0, 20.0));
+                                    let p = ui.painter_at(cover);
+                                    p.rect_filled(b, 4.0, Color32::from_rgb(40, 140, 70));
+                                    p.text(b.center(), egui::Align2::CENTER_CENTER, "In library", egui::FontId::proportional(12.0), Color32::WHITE);
+                                }
                                 if resp.hovered() {
                                     ui.painter().rect_stroke(
                                         cover,
@@ -401,6 +417,12 @@ impl App {
                                 let resp = resp.on_hover_text(&item.title);
                                 // Right-click or long-press (touch).
                                 resp.context_menu(|ui| {
+                                    if !is_series && !have && ui.button("Download").clicked() {
+                                        download = Some(item.url.clone());
+                                    }
+                                    if is_series && ui.button("Add series to library").on_hover_text("Puts the series on your shelf; download issues from its page").clicked() {
+                                        shelve = Some((item.url.clone(), pull_title.clone()));
+                                    }
                                     if ui.button("Go to series").clicked() {
                                         see_series = Some((item.url.clone(), pull_title.clone()));
                                     }
@@ -446,6 +468,52 @@ impl App {
         }
         if let Some((url, title)) = relink {
             self.relink_source_series(&ctx, &url, &title, manga);
+        }
+        if let Some((url, title)) = shelve {
+            self.shelve_source_series(&ctx, &url, &title, manga);
+        }
+        if let Some(url) = download {
+            let (src, tx, ctx) = (self.browse.source(), self.tx.clone(), ctx.clone());
+            self.status = "Finding the download…".into();
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::BrowseDownload(src.series(&url).map_err(net_hint)));
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    /// Issues (normalized series, number) and series with a file on this device, for the "In library" badges.
+    fn on_device(&self) -> (std::collections::HashSet<(String, String)>, std::collections::HashSet<String>) {
+        let mut issues = std::collections::HashSet::new();
+        let mut series = std::collections::HashSet::new();
+        for c in self.comics.iter().filter(|c| !c.streamed()) {
+            let s = sources::norm_series(&c.series);
+            if !c.number.is_empty() {
+                issues.insert((s.clone(), crate::metron::norm_number(&c.number)));
+            }
+            series.insert(s);
+        }
+        (issues, series)
+    }
+
+    /// A Browse card's "Download": queue every issue of the post not in the library yet.
+    pub fn browse_download(&mut self, res: Result<SeriesInfo, String>) {
+        let s = match res {
+            Ok(s) => s,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let missing: Vec<_> = s.issues.iter().filter(|i| self.db.comic_by_source_key(&format!("{}:{}", s.source, i.id)).is_none()).cloned().collect();
+        if missing.is_empty() {
+            self.status = format!("Nothing to download for {}.", s.title);
+        }
+        for issue in missing.iter().rev() {
+            self.queue_download(&s, issue);
+        }
+        if !missing.is_empty() {
+            self.status = format!("Downloading {}", s.title);
         }
     }
 
@@ -588,20 +656,8 @@ impl App {
                             } else {
                                 let mut cancel = false;
                                 match self.dl_state(&key) {
-                                    Some(DlState::Queued) => {
-                                        ui.spinner();
-                                        ui.label("Queued");
-                                        cancel = ui.small_button("Cancel").clicked();
-                                    }
-                                    Some(DlState::Running(d, t)) => {
-                                        let mb = |b: usize| b as f32 / 1_048_576.0;
-                                        let (frac, text) = if *t > 0 {
-                                            (*d as f32 / *t as f32, format!("{:.0} / {:.0} MB", mb(*d), mb(*t)))
-                                        } else {
-                                            (0.0, format!("{:.0} MB", mb(*d)))
-                                        };
-                                        ui.add(egui::ProgressBar::new(frac).desired_width(action_w - 80.0).text(text));
-                                        cancel = ui.small_button("Cancel").clicked();
+                                    Some(st @ (DlState::Queued | DlState::Running(..))) => {
+                                        cancel = crate::downloads::dl_progress(ui, &st.clone(), action_w);
                                     }
                                     Some(DlState::Failed(e)) => {
                                         if ui.button("Retry").on_hover_text(e).clicked() {

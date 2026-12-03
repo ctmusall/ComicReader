@@ -7,7 +7,7 @@ use crate::anilist;
 use crate::metron::{self, norm_number, Date, MIssue, MSeries};
 use crate::sources::{Issue, SeriesInfo};
 use crate::sortbar::{dir, filter_box, has, sort_bar};
-use crate::{App, Msg, View};
+use crate::{App, DlState, Msg, View};
 use egui::{Color32, Rect, Sense, vec2};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -216,6 +216,7 @@ enum Act {
     Link(i64, i64),
     SelectIssue(Option<i64>),
     DownloadMany(Vec<MIssue>),
+    CancelDl(String),
     Chapters(i64, Vec<(String, String)>),
 }
 
@@ -266,6 +267,8 @@ pub enum Then {
     Open,
     /// Pick again, replacing the remembered match.
     Relink,
+    /// Add it to the library without comics.
+    Shelve,
 }
 
 /// A Browse series looked up on Metron/AniList: one series with the same name, or candidates for the user to
@@ -501,6 +504,12 @@ impl App {
             return;
         };
         let cover = self.db.series_issues(id).into_iter().map(|i| i.image).find(|c| !c.is_empty()).unwrap_or_default();
+        self.shelve_as(&s, cover);
+    }
+
+    /// Add a tracker series to the library without comics.
+    fn shelve_as(&mut self, s: &MSeries, cover: String) {
+        let id = s.id;
         let meta = crate::db::SeriesMeta {
             title: s.name.clone(),
             source: "metron".into(),
@@ -732,6 +741,7 @@ impl App {
                     self.db.set_mark("issue", id, &m);
                 }
                 Act::Download(is) => self.find_and_download(ctx, is, false),
+                Act::CancelDl(key) => self.cancel_download(&key),
                 Act::ImportFile(is) => {
                     // File under the library series already linked to this Metron series, so it groups with its issues.
                     let title = self.comics.iter().find(|c| c.series_metron_id == Some(is.series_id)).map(|c| c.series.clone()).unwrap_or_else(|| is.series_name.clone());
@@ -1243,12 +1253,16 @@ impl App {
         let painter = ui.painter_at(rect);
         crate::sortbar::kind_badge(&painter, cover, false);
         let owned = self.owned.get(is);
+        let dl = if owned.is_none() { self.issue_dl(is.id).map(|d| d.1) } else { None };
         let badge = match owned {
             Some((_, true)) => Some(("Read", Color32::from_rgb(40, 140, 70))),
             Some((_, false)) => Some(("Owned", Color32::from_rgb(60, 110, 190))),
             None if self.pulls.finding.contains(&is.id) => {
                 Some(("Searching", Color32::from_gray(90)))
             }
+            None if matches!(dl, Some(DlState::Queued)) => Some(("Queued", Color32::from_gray(90))),
+            None if matches!(dl, Some(DlState::Running(..))) => Some(("Getting", Color32::from_rgb(60, 110, 190))),
+            None if matches!(dl, Some(DlState::Failed(_))) => Some(("Failed", Color32::from_rgb(190, 70, 60))),
             None if wanted => Some(("Wanted", Color32::from_rgb(190, 120, 40))),
             None => None,
         };
@@ -1293,6 +1307,19 @@ impl App {
             acts.push(Act::OpenSeries(is.series_id));
         }
         resp.context_menu(|ui| self.issue_menu(ui, is, pulled, wanted, lists, acts));
+    }
+
+    /// Progress of this issue's download, if one is queued, running or failed. True when something was shown.
+    fn dl_shown(&self, ui: &mut egui::Ui, issue_id: i64, width: f32, acts: &mut Vec<Act>) -> bool {
+        let Some((key, state)) = self.issue_dl(issue_id) else { return false };
+        if let DlState::Failed(e) = &state {
+            ui.colored_label(Color32::from_rgb(230, 120, 100), "Failed").on_hover_text(e);
+            return false;
+        }
+        if crate::downloads::dl_progress(ui, &state, width) {
+            acts.push(Act::CancelDl(key));
+        }
+        true
     }
 
     /// Actions for one issue, shared by cards (context menu) and the series page.
@@ -1461,6 +1488,7 @@ impl App {
                                 acts.push(Act::Read(comic));
                             }
                         }
+                        None if self.dl_shown(ui, is.id, 220.0, acts) => {}
                         None => {
                             if ui.add_enabled(!self.pulls.finding.contains(&is.id), egui::Button::new("Download")).clicked() {
                                 acts.push(Act::Download(is.clone()));
@@ -1641,6 +1669,7 @@ impl App {
                                             acts.push(Act::Read(comic));
                                         }
                                     }
+                                    None if self.dl_shown(ui, sel.id, 220.0, &mut acts) => {}
                                     None if !sel.store_date.is_empty()
                                         && sel.store_date <= today
                                         && ui.add_enabled(!self.pulls.finding.contains(&sel.id), egui::Button::new("Download")).clicked() =>
@@ -1757,14 +1786,16 @@ impl App {
                             acts.push(Act::Rate("issue", is.id, r));
                         }
                         let released = !is.store_date.is_empty() && is.store_date <= today;
-                        ui.allocate_ui_with_layout(vec2(100.0, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.set_min_width(100.0);
+                        let dl_w = if tiny { 120.0 } else { 170.0 };
+                        ui.allocate_ui_with_layout(vec2(dl_w, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_min_width(dl_w);
                             match owned {
                                 Some((comic, _)) => {
                                     if comic != NO_FILE && ui.button("Read").clicked() {
                                         acts.push(Act::Read(comic));
                                     }
                                 }
+                                None if self.dl_shown(ui, is.id, dl_w, &mut acts) => {}
                                 None if released => {
                                     let busy = self.pulls.finding.contains(&is.id);
                                     if ui.add_enabled(!busy, egui::Button::new(if busy { "Searching…" } else { "Download" })).clicked() {
@@ -1921,6 +1952,14 @@ impl App {
         self.find_source_series(ctx, url, title, manga, Then::Pull);
     }
 
+    /// "Add series to library" on a Browse card: match it on Metron/AniList, then shelve it.
+    pub fn shelve_source_series(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool) {
+        match self.source_series(url).and_then(|id| self.db.series_info(id)) {
+            Some((s, _)) => self.use_source_series(ctx, url, Then::Shelve, &s),
+            None => self.find_source_series(ctx, url, title, manga, Then::Shelve),
+        }
+    }
+
     /// Pick the tracker series of a Browse series again (its remembered match was wrong).
     pub fn relink_source_series(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool) {
         self.find_source_series(ctx, url, title, manga, Then::Relink);
@@ -1936,6 +1975,14 @@ impl App {
                 self.db.set_pull(s.id, true);
                 self.ensure_series(ctx, s.id, false);
                 self.status = format!("Pulled {}", s.label());
+            }
+            Then::Shelve => {
+                let cover = match &self.browse.listing {
+                    Some(Ok(l)) => l.items.iter().find(|i| i.url == url).map(|i| i.cover.clone()),
+                    _ => None,
+                };
+                self.shelve_as(s, cover.unwrap_or_default());
+                self.ensure_series(ctx, s.id, false);
             }
             Then::Relink => {
                 // A pull of the wrong series moves to the right one.

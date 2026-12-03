@@ -42,6 +42,15 @@ impl App {
         }
     }
 
+    /// Active or failed download started for a tracker issue: (key, state).
+    pub(crate) fn issue_dl(&self, issue_id: i64) -> Option<(String, DlState)> {
+        self.downloads
+            .iter()
+            .rev()
+            .find(|e| e.metron.is_some_and(|m| m.1 == issue_id) && matches!(e.state, DlState::Queued | DlState::Running(..) | DlState::Failed(_)))
+            .map(|e| (e.key.clone(), e.state.clone()))
+    }
+
     /// Cancel a queued or running download. The worker skips or aborts it; a partial file is deleted.
     pub fn cancel_download(&mut self, key: &str) {
         if self.dl_state(key).is_some_and(DlState::active) {
@@ -219,4 +228,21 @@ impl App {
             }
         }
     }
+}
+
+/// Queued spinner or progress bar for an active download, with a cancel button. True when cancel was clicked.
+pub(crate) fn dl_progress(ui: &mut egui::Ui, state: &DlState, width: f32) -> bool {
+    match state {
+        DlState::Queued => {
+            ui.spinner();
+            ui.label("Queued");
+        }
+        DlState::Running(d, t) => {
+            let mb = |b: usize| b as f32 / 1_048_576.0;
+            let (frac, text) = if *t > 0 { (*d as f32 / *t as f32, format!("{:.0} / {:.0} MB", mb(*d), mb(*t))) } else { (0.0, format!("{:.0} MB", mb(*d))) };
+            ui.add(egui::ProgressBar::new(frac).desired_width((width - 60.0).max(40.0)).text(text));
+        }
+        _ => return false,
+    }
+    ui.small_button("Cancel").clicked()
 }

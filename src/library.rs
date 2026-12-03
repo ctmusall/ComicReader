@@ -1070,7 +1070,7 @@ impl App {
                 if c.streamed() {
                     ui.label("The file stays on the network folder; a rescan adds it back.");
                 } else {
-                    ui.label("Removing from the library keeps the file on disk.");
+                    ui.label("Removing from the library keeps the file on disk. A file in your library folder comes back on the next scan.");
                     ui.label("Deleting the file is permanent and cannot be undone.");
                 }
                 ui.add_space(4.0);
