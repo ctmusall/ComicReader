@@ -33,8 +33,19 @@ pub const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 /// upright tablet): bottom tab bar, one-column layouts, filters behind a button. Landscape tablets and desktop
 /// windows get the side rail and wider layouts.
 pub fn compact(ctx: &egui::Context) -> bool {
+    let id = egui::Id::NULL.with("compact");
+    // The soft keyboard shrinks the window (a tablet can drop under the size limits): switching layout then would
+    // move the focused field, which loses focus and closes the keyboard again, over and over. Keep the layout while
+    // a text field has focus.
+    if ctx.egui_wants_keyboard_input()
+        && let Some(c) = ctx.data(|d| d.get_temp::<bool>(id))
+    {
+        return c;
+    }
     let r = ctx.content_rect();
-    r.width() < 600.0 || r.height() < 480.0 || r.height() > r.width()
+    let c = r.width() < 600.0 || r.height() < 480.0 || r.height() > r.width();
+    ctx.data_mut(|d| d.insert_temp(id, c));
+    c
 }
 
 /// The collapsed side rail has no room for the status line: show a new status over the bottom of the page for a
