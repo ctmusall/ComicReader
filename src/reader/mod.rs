@@ -310,6 +310,11 @@ impl Reader {
                     let tex = ctx.load_texture(format!("page-{}-{i}", self.comic_id), d.image, TextureOptions::LINEAR);
                     self.textures.insert(i, tex);
                     self.decoded_at.insert(i, h);
+                    // The page on screen was shown whole while its panels were unknown: glide to the current one.
+                    let first_known = !self.panels.contains_key(&i) && !d.panels[0].is_empty();
+                    if first_known && i == self.page && self.settings.panels && !self.panel_free {
+                        self.panel_from = Some((ctx.input(|inp| inp.time), WHOLE_PAGE));
+                    }
                     self.panels.insert(i, d.panels);
                 }
                 Err(e) => {
@@ -408,7 +413,8 @@ impl Reader {
     /// Whether the curl can run between the current spread and its neighbour (both full spreads,
     /// or single mode). Otherwise turns fall back to the slide.
     fn curl_ok(&self, fold_left: bool) -> bool {
-        if self.settings.anim != Anim::Curl || self.zoom > 1.01 {
+        // Panel view steps panels on a swipe; a curl would turn the whole page past them.
+        if self.settings.anim != Anim::Curl || self.zoom > 1.01 || self.settings.panels {
             return false;
         }
         let Some(other) = self.spread_toward(fold_left) else { return false };
@@ -504,10 +510,12 @@ impl Reader {
 
     // ---- panel by panel ------------------------------------------------------------------
 
-    /// Panels of the current page in reading order; the whole page when none were found (or not decoded yet).
+    /// Panels of the current page in reading order, then the whole page once more before the page turns; just the
+    /// whole page when none were found (or not decoded yet).
     fn page_panels(&self) -> Vec<Rect> {
-        let found = self.panels.get(&self.page).map(|p| p[self.settings.rtl as usize].clone()).unwrap_or_default();
-        if found.is_empty() { vec![WHOLE_PAGE] } else { found }
+        let mut found = self.panels.get(&self.page).map(|p| p[self.settings.rtl as usize].clone()).unwrap_or_default();
+        found.push(WHOLE_PAGE);
+        found
     }
 
     /// The part of the page panel view shows now, mid-animation included.
@@ -535,8 +543,8 @@ impl Reader {
         } else {
             let Some(p) = (if forward { self.next_start() } else { self.prev_start() }) else { return };
             self.set_page(p);
+            // Straight onto the new page's first (or last) panel: zooming out to the whole page first reads as a jump.
             self.panel = if forward { 0 } else { usize::MAX };
-            self.panel_from = Some((now, WHOLE_PAGE)); // zoom in from the whole new page
             return;
         }
         (self.panel_free, self.panel_set, self.panel_from) = (false, None, Some((now, shown)));
@@ -555,7 +563,8 @@ impl Reader {
         let aspect = self.aspect(self.page);
         let h = avail.height().min(avail.width() / aspect);
         let base = vec2(h * aspect, h);
-        self.zoom = (avail.width() / (r.width() * base.x)).min(avail.height() / (r.height() * base.y)).clamp(1.0, 6.0);
+        // At most 3x: a tiny panel blown up to fill the screen loses its place on the page and reads as a jump.
+        self.zoom = (avail.width() / (r.width() * base.x)).min(avail.height() / (r.height() * base.y)).clamp(1.0, 3.0);
         self.pan = (r.center().to_vec2() - vec2(0.5, 0.5)) * base * self.zoom;
         self.panel_set = Some((self.zoom, self.pan));
         if self.panel_from.is_some_and(|(t0, _)| (now - t0) as f32 >= PANEL_SECS) {
