@@ -326,6 +326,39 @@ impl Db {
     pub fn link_comic(&self, comic_id: i64, metron_issue_id: i64) {
         let _ = self.0.execute("UPDATE comics SET metron_issue_id=? WHERE id=?", params![metron_issue_id, comic_id]);
     }
+
+    /// Series added to the library from Metron that have no comics yet (in any library series linked to the
+    /// same Metron series): (local id, title, cover URL, Metron id).
+    pub fn shelved_series(&self) -> Vec<(i64, String, String, i64)> {
+        let Ok(mut st) = self.0.prepare(
+            "SELECT s.id, s.title, s.cover, s.metron_id FROM series s
+             WHERE s.source='metron' AND s.metron_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM comics c JOIN series s2 ON s2.id=c.series_id WHERE s2.metron_id=s.metron_id OR s2.id=s.id)",
+        ) else {
+            return vec![];
+        };
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Whether any library series is linked to this Metron series.
+    pub fn in_library(&self, metron_series_id: i64) -> bool {
+        self.0.query_row("SELECT 1 FROM series WHERE metron_id=? LIMIT 1", [metron_series_id], |_| Ok(())).optional().ok().flatten().is_some()
+    }
+
+    /// Add a Metron series to the library without any comics.
+    pub fn shelve_series(&self, meta: &super::SeriesMeta, metron_series_id: i64) -> rusqlite::Result<i64> {
+        let id = self.upsert_series(meta)?;
+        self.link_series(id, metron_series_id);
+        Ok(id)
+    }
+
+    /// Take a series added from Metron back out of the library, if it still has no comics.
+    pub fn unshelve_series(&self, metron_series_id: i64) {
+        let _ = self.0.execute(
+            "DELETE FROM series WHERE source='metron' AND metron_id=? AND NOT EXISTS (SELECT 1 FROM comics WHERE series_id=series.id)",
+            [metron_series_id],
+        );
+    }
 }
 
 #[cfg(test)]
@@ -341,6 +374,22 @@ mod tests {
             store_date: date.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn shelved_series_show_until_a_comic_arrives() {
+        let db = Db::memory().unwrap();
+        let meta = |title: &str, source: &str| super::super::SeriesMeta { title: title.into(), source: source.into(), ..Default::default() };
+        db.shelve_series(&meta("TMNT: Saturday Morning Adventures", "metron"), 5811).unwrap();
+        assert!(db.in_library(5811));
+        assert_eq!(db.shelved_series().iter().map(|s| s.3).collect::<Vec<_>>(), [5811]);
+        // A download lands in a series named after the post, linked to the same Metron series.
+        let other = db.upsert_series(&meta("TMNT - Saturday Morning Adventures", "getcomics")).unwrap();
+        db.link_series(other, 5811);
+        db.add_comic(Some(other), &Default::default(), "C:/Comics/sma41.cbz", "cbz", None).unwrap();
+        assert!(db.shelved_series().is_empty(), "the real series shows instead");
+        db.unshelve_series(5811);
+        assert!(db.in_library(5811), "only the empty Metron row goes");
     }
 
     #[test]

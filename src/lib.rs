@@ -284,6 +284,8 @@ pub struct App {
 
     // tracker (Metron)
     metron_token: String,
+    /// Series added to the library from Metron without comics: (local id, title, cover URL, Metron id).
+    shelved: Vec<(i64, String, String, i64)>,
     auto_download: bool,
     /// Auto-download also tries issues on the want list.
     auto_wanted: bool,
@@ -350,6 +352,7 @@ impl App {
             downloads: Vec::new(),
             cancelled,
             metron_token: String::new(),
+            shelved: Vec::new(),
             auto_download: true,
             auto_wanted: true,
             auto_next: 5.0, // first check shortly after start-up
@@ -445,6 +448,7 @@ impl App {
             Err(e) => self.status = format!("Database error: {e}"),
         }
         self.owned = pulls::Owned::build(&self.comics);
+        self.shelved = self.db.shelved_series();
         self.comics_dirty = false;
     }
 
