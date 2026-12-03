@@ -189,6 +189,8 @@ enum Act {
     OpenSeries(i64),
     Pull(i64, bool),
     Auto(i64, bool),
+    /// Add a Metron series to the library without comics (true), or take it back out.
+    Shelve(i64, bool),
     Want(i64, bool),
     Download(MIssue),
     /// The user has the file already: pick it and link it to this issue.
@@ -481,6 +483,32 @@ impl App {
         }
     }
 
+    /// Add a Metron series to the library without downloading anything: a series row linked to it.
+    fn shelve(&mut self, id: i64) {
+        let Some((s, _)) = self.db.series_info(id) else {
+            self.status = "The series hasn't loaded yet.".into();
+            return;
+        };
+        let cover = self.db.series_issues(id).into_iter().map(|i| i.image).find(|c| !c.is_empty()).unwrap_or_default();
+        let meta = crate::db::SeriesMeta {
+            title: s.name.clone(),
+            source: "metron".into(),
+            publisher: s.publisher.clone(),
+            year: if s.year_began > 0 { s.year_began.to_string() } else { String::new() },
+            description: s.description.clone(),
+            genres: s.genres.clone(),
+            cover,
+            ..Default::default()
+        };
+        match self.db.shelve_series(&meta, id) {
+            Ok(_) => {
+                self.comics_dirty = true;
+                self.status = format!("Added {} to your library", s.label());
+            }
+            Err(e) => self.status = format!("Database error: {e}"),
+        }
+    }
+
     pub fn open_metron_series(&mut self, ctx: &egui::Context, id: i64) {
         if !matches!(self.view, View::MetronSeries(_)) {
             self.pulls.back = Some(self.view);
@@ -671,6 +699,11 @@ impl App {
                     }
                 }
                 Act::Auto(id, on) => self.db.set_pull_auto(id, on),
+                Act::Shelve(id, true) => self.shelve(id),
+                Act::Shelve(id, false) => {
+                    self.db.unshelve_series(id);
+                    self.comics_dirty = true;
+                }
                 Act::Want(id, on) => {
                     let mut m = self.db.mark("issue", id);
                     m.want = on;
@@ -1497,6 +1530,18 @@ impl App {
                     let on = pulled.is_some();
                     if pull_button(ui, on).clicked() {
                         acts.push(Act::Pull(id, !on));
+                    }
+                    if !anilist::is_manga(id) {
+                        let shelved = self.shelved.iter().any(|s| s.3 == id);
+                        if shelved {
+                            if ui.button("Remove from library").on_hover_text("Nothing is downloaded yet, so this only takes the series off your shelf").clicked() {
+                                acts.push(Act::Shelve(id, false));
+                            }
+                        } else if !self.db.in_library(id)
+                            && ui.button("Add to library").on_hover_text("Shows the series in your library without downloading anything").clicked()
+                        {
+                            acts.push(Act::Shelve(id, true));
+                        }
                     }
                     if let Some((_, auto)) = pulled {
                         let mut a = auto;

@@ -238,7 +238,7 @@ impl App {
         egui::CentralPanel::default().show(ui, |ui| {
             let q = self.lib.search.to_lowercase();
             let mut shown: Vec<usize> = (0..self.comics.len()).filter(|&i| matches(&self.comics[i], self.lib.filter, self.lib.kind, &q)).collect();
-            if self.comics.is_empty() {
+            if self.comics.is_empty() && self.shelved.is_empty() {
                 if crate::MOBILE {
                     self.empty_library_mobile(ui, &ctx);
                 } else {
@@ -260,6 +260,15 @@ impl App {
                 match self.lib.group.clone() {
                     None => {
                         let mut groups = build_groups(&self.comics, &shown, self.lib.group_by);
+                        // Series added from Metron without comics: a group with no members, opening the series page.
+                        if self.lib.group_by == GroupBy::Series && self.lib.filter == Filter::All && self.lib.kind != Kind::Manga {
+                            for (_, title, _, _) in &self.shelved {
+                                if (q.is_empty() || title.to_lowercase().contains(&q)) && !groups.iter().any(|g| g.0.eq_ignore_ascii_case(title)) {
+                                    groups.push((title.clone(), Vec::new()));
+                                }
+                            }
+                            groups.sort_by(|a, b| (a.0 == UNKNOWN).cmp(&(b.0 == UNKNOWN)).then_with(|| crate::formats::natural_cmp(&a.0, &b.0)));
+                        }
                         let unread = |g: &(String, Vec<usize>)| g.1.iter().filter(|&&i| !self.comics[i].read).count();
                         match self.lib.group_sort {
                             // Name order (with "Unknown" last) comes from build_groups.
@@ -269,7 +278,10 @@ impl App {
                             GroupSort::Unread => groups.sort_by(|a, b| dir(unread(a).cmp(&unread(b)), self.lib.group_desc)),
                         }
                         if let Some(name) = self.group_grid(ui, &groups, &mut loads) {
-                            self.lib.group = Some(name);
+                            match groups.iter().find(|g| g.0 == name).filter(|g| g.1.is_empty()).and_then(|_| self.shelved.iter().find(|s| s.1 == name)) {
+                                Some(s) => actions.push(Action::SeriesInfo(s.3)),
+                                None => self.lib.group = Some(name),
+                            }
                         }
                         return;
                     }
@@ -617,8 +629,10 @@ impl App {
                                 Color32::from_gray(60),
                             );
                             painter.rect_filled(cover_rect, 4.0, Color32::from_gray(40));
-                            let first = self.comics[members[0]].id;
-                            if let Some(tex) = self.cover(ui.ctx(), first, loads) {
+                            let shelved_cover = members.is_empty().then(|| self.shelved.iter().find(|s| s.1 == *name).map(|s| s.2.clone()).unwrap_or_default());
+                            if let Some(url) = &shelved_cover {
+                                self.paint_cover(ui, url, cover_rect);
+                            } else if let Some(tex) = self.cover(ui.ctx(), self.comics[members[0]].id, loads) {
                                 let s = tex.size_vec2();
                                 let scale =
                                     (cover_rect.width() / s.x).min(cover_rect.height() / s.y);
@@ -653,7 +667,7 @@ impl App {
                             let p = painter.with_clip_rect(text_rect);
                             p.galley(text_rect.min, title, Color32::WHITE);
                             let sub = painter.layout(
-                                format!("{} · {unread} unread", members.len()),
+                                if members.is_empty() { "Nothing downloaded".to_string() } else { format!("{} · {unread} unread", members.len()) },
                                 egui::FontId::proportional(11.0),
                                 ui.visuals().weak_text_color(),
                                 card.x,
