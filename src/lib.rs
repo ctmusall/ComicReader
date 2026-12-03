@@ -365,6 +365,7 @@ impl App {
         app.load_remote_folders();
         std::thread::spawn(|| remote::trim_cache(2 << 30));
         app.metron_token = app.db.setting("metron_token").unwrap_or_default();
+        sources::metron_src::set_token(&app.metron_token);
         // Browse opens on the source picked last time.
         if let Some(id) = app.db.setting("browse_source")
             && let Some(i) = sources::all().iter().position(|s| s.id() == id)
@@ -1336,6 +1337,7 @@ impl App {
                             let r = ui.add(egui::TextEdit::singleline(&mut self.metron_token).password(true).desired_width(ui.available_width().min(320.0)));
                             if r.changed() {
                                 self.db.set_setting("metron_token", self.metron_token.trim());
+                                sources::metron_src::set_token(&self.metron_token);
                             }
                             // For touch (no Ctrl+V): replace the field with the clipboard contents.
                             if ui.button("Paste").clicked() {
@@ -1346,6 +1348,7 @@ impl App {
                             if !self.metron_token.is_empty() && ui.button("Clear").clicked() {
                                 self.metron_token.clear();
                                 self.db.set_setting("metron_token", "");
+                                sources::metron_src::set_token("");
                             }
                             if ui.button("Get a token").clicked() {
                                 ui.ctx().open_url(egui::OpenUrl::new_tab("https://metron.cloud/"));

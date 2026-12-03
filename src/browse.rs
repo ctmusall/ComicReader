@@ -217,6 +217,8 @@ impl App {
             self.browse.load(&self.tx, &ctx);
         }
         let manga = self.browse.source().id() == "weebcentral";
+        // Sources whose cards are whole series rather than one post per issue.
+        let series_source = manga || self.browse.source().id() == "metron";
         egui::Panel::top("browse_tools").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
             let mut go_home = false;
             let spec = crate::sortbar::BarSpec { search: true, sheet: true, ..Default::default() };
@@ -257,7 +259,7 @@ impl App {
                             {
                                 go_home = true;
                             }
-                            if !manga {
+                            if !series_source {
                                 ui.horizontal(|ui| {
                                     let before = self.browse.by_series;
                                     ui.selectable_value(&mut self.browse.by_series, false, "Issues");
@@ -323,7 +325,7 @@ impl App {
         let mut see_series: Option<(String, String)> = None;
         let mut relink: Option<(String, String)> = None;
         let mut want_more = false;
-        let grouped = self.browse.by_series && !self.browse.series_search && !manga;
+        let grouped = self.browse.by_series && !self.browse.series_search && !series_source;
         egui::CentralPanel::default().show(ui, |ui| {
             let items = match &self.browse.listing {
                 Some(Ok(l)) if grouped => series_cards(&l.items),
@@ -357,7 +359,7 @@ impl App {
                                 let cover = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
                                 self.paint_cover(ui, &item.cover, cover);
                                 // Manga listings are whole series; comic posts are issues unless grouped into a series card.
-                                crate::sortbar::kind_badge(&ui.painter_at(cover), cover, manga || group.is_some());
+                                crate::sortbar::kind_badge(&ui.painter_at(cover), cover, series_source || group.is_some());
                                 if resp.hovered() {
                                     ui.painter().rect_stroke(
                                         cover,
@@ -402,7 +404,7 @@ impl App {
                                     if ui.button("Go to series").clicked() {
                                         see_series = Some((item.url.clone(), pull_title.clone()));
                                     }
-                                    if ui.button("Link to a different series…").clicked() {
+                                    if !series_source && ui.button("Link to a different series…").clicked() {
                                         relink = Some((item.url.clone(), pull_title.clone()));
                                     }
                                 });
@@ -425,8 +427,13 @@ impl App {
             self.browse.load_more(&self.tx, &ctx);
         }
         if let Some(url) = open {
-            self.browse.open_series(url, &self.tx, &ctx);
-            self.view = View::Series;
+            match sources::metron_src::series_id(&url) {
+                Some(id) => self.open_metron_series(&ctx, id),
+                None => {
+                    self.browse.open_series(url, &self.tx, &ctx);
+                    self.view = View::Series;
+                }
+            }
         }
         if let Some(name) = open_group {
             self.browse_series_issues(&ctx, name);
