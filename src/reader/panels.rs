@@ -32,7 +32,12 @@ fn detect_luma(luma: &[u8], w: usize, h: usize, rtl: bool) -> Vec<Rect> {
     // Pages that mix white and black gutters show both along their border.
     let share = |f: fn(u8) -> bool| border.iter().filter(|&&p| f(p)).count() * 10 >= border.len();
     let (white, black) = (share(|p| p > 215), share(|p| p < 40));
-    let cut = Cut { luma, w, h, bg, white, black, rtl };
+    // Gutters run round most of the page: art crossing a gutter can be cut through (see `split`). Not on covers and
+    // splash pages, whose art runs off the edges.
+    let gutter = |p: u8| (p as i32 - bg).abs() < 40 || (white && p > 215) || (black && p < 40);
+    // Real gutters are near white or near black; a flat-coloured cover background isn't one.
+    let framed = border.iter().filter(|&&p| gutter(p) && !(40..=215).contains(&p)).count() * 2 >= border.len();
+    let cut = Cut { luma, w, h, bg, white, black, framed, rtl };
     let mut out = Vec::new();
     cut.split(0, 0, w, h, 0, &mut out);
     if out.len() < 2 {
@@ -51,23 +56,26 @@ struct Cut<'a> {
     /// White / black also count as gutter (each covers a tenth of the border or more).
     white: bool,
     black: bool,
+    /// Most of the page border is gutter.
+    framed: bool,
     rtl: bool,
 }
 
 impl Cut<'_> {
     /// A line of pixels is gutter when almost all of it (a speck of ink doesn't count) is the page's gutter colour, or
     /// white or black on pages that mix them.
-    fn blank(&self, pixels: impl Iterator<Item = u8> + Clone, len: usize) -> bool {
-        let most = |f: &dyn Fn(i32) -> bool| pixels.clone().filter(|&p| !f(p as i32)).count() * 100 <= len;
+    /// `ink`: the percentage of the line that may be art (1 normally; more when art crosses gutters, see `split`).
+    fn blank(&self, pixels: impl Iterator<Item = u8> + Clone, len: usize, ink: usize) -> bool {
+        let most = |f: &dyn Fn(i32) -> bool| pixels.clone().filter(|&p| !f(p as i32)).count() * 100 <= len * ink;
         most(&|p| (p - self.bg).abs() < 40) || (self.white && most(&|p| p > 215)) || (self.black && most(&|p| p < 40))
     }
 
-    fn row_blank(&self, y: usize, x0: usize, x1: usize) -> bool {
-        self.blank(self.luma[y * self.w + x0..y * self.w + x1].iter().copied(), x1 - x0)
+    fn row_blank(&self, y: usize, x0: usize, x1: usize, ink: usize) -> bool {
+        self.blank(self.luma[y * self.w + x0..y * self.w + x1].iter().copied(), x1 - x0, ink)
     }
 
-    fn col_blank(&self, x: usize, y0: usize, y1: usize) -> bool {
-        self.blank((y0..y1).map(|y| self.luma[y * self.w + x]), y1 - y0)
+    fn col_blank(&self, x: usize, y0: usize, y1: usize, ink: usize) -> bool {
+        self.blank((y0..y1).map(|y| self.luma[y * self.w + x]), y1 - y0, ink)
     }
 
     /// Runs of non-gutter lines between gutters at least `min_gap` thick: the bands a region splits into.
@@ -101,35 +109,51 @@ impl Cut<'_> {
         if x1 - x0 < self.w / 12 || y1 - y0 < self.h / 20 {
             return;
         }
-        // Thin gutters exist (a few px at this size); a row only counts when nearly all of it is gutter colour.
-        let min_gap = (self.h / 250).max(2);
-        let rows = Self::bands((y0..y1).map(|y| self.row_blank(y, x0, x1)), y0, min_gap);
-        if rows.len() > 1 && depth < 8 {
-            for (a, b) in rows {
-                self.split(x0, a, x1, b, depth + 1, out);
+        // Clean gutters first. A region that big that doesn't split is usually panels with art crossing their gutters
+        // (a figure bursting out, a sword tip): try again letting a gutter line be partly art.
+        let big = self.framed && (x1 - x0) * (y1 - y0) * 4 >= self.w * self.h;
+        for ink in if big { [1, 8, 20].as_slice() } else { [1].as_slice() } {
+            // The loosest cut must leave real panels, not slivers (a title box on an ad, a caption).
+            let sizable = |p: &(usize, usize, usize, usize)| *ink <= 8 || (p.2 - p.0 >= self.w / 5 && p.3 - p.1 >= self.h / 8);
+            if let Some(parts) = self.cuts(x0, y0, x1, y1, *ink).filter(|parts| parts.iter().all(sizable))
+                && depth < 8
+            {
+                for (a, b, c, d) in parts {
+                    self.split(a, b, c, d, depth + 1, out);
+                }
+                return;
             }
-            return;
         }
-        // One band: trim blank margins to it, then try columns.
+        // One panel: trimmed to its content.
+        let rows = Self::bands((y0..y1).map(|y| self.row_blank(y, x0, x1, 1)), y0, 2);
+        let (y0, y1) = (rows.first().map_or(y0, |r| r.0), rows.last().map_or(y1, |r| r.1));
+        let cols = Self::bands((x0..x1).map(|x| self.col_blank(x, y0, y1, 1)), x0, 2);
+        let (x0, x1) = (cols.first().map_or(x0, |c| c.0), cols.last().map_or(x1, |c| c.1));
+        if x1 > x0 && y1 > y0 && x1 - x0 >= self.w / 12 && y1 - y0 >= self.h / 20 {
+            out.push((x0, y0, x1, y1));
+        }
+    }
+
+    /// The pieces a region splits into across its gutters: rows top to bottom if it has horizontal gutters, else columns
+    /// in reading order. None when it has neither.
+    fn cuts(&self, x0: usize, y0: usize, x1: usize, y1: usize, ink: usize) -> Option<Vec<(usize, usize, usize, usize)>> {
+        // Thin gutters exist (a few px at this size); a line only counts when nearly all of it is gutter colour.
+        let rows = Self::bands((y0..y1).map(|y| self.row_blank(y, x0, x1, ink)), y0, (self.h / 250).max(2));
+        if rows.len() > 1 {
+            return Some(rows.into_iter().map(|(a, b)| (x0, a, x1, b)).collect());
+        }
         let (y0, y1) = rows.first().copied().unwrap_or((y0, y1));
         if y1 <= y0 {
-            return;
+            return None;
         }
-        let min_gap = (self.w / 250).max(2);
-        let mut cols = Self::bands((x0..x1).map(|x| self.col_blank(x, y0, y1)), x0, min_gap);
-        if cols.len() > 1 && depth < 8 {
+        let mut cols = Self::bands((x0..x1).map(|x| self.col_blank(x, y0, y1, ink)), x0, (self.w / 250).max(2));
+        if cols.len() > 1 {
             if self.rtl {
                 cols.reverse();
             }
-            for (a, b) in cols {
-                self.split(a, y0, b, y1, depth + 1, out);
-            }
-            return;
+            return Some(cols.into_iter().map(|(a, b)| (a, y0, b, y1)).collect());
         }
-        let (x0, x1) = cols.first().copied().unwrap_or((x0, x1));
-        if x1 - x0 >= self.w / 12 && y1 - y0 >= self.h / 20 {
-            out.push((x0, y0, x1, y1));
-        }
+        None
     }
 }
 
