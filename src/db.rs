@@ -98,6 +98,9 @@ const MIGRATIONS: &[&str] = &[
         password TEXT NOT NULL DEFAULT '');
      ALTER TABLE comics ADD COLUMN remote TEXT;
      CREATE INDEX comics_remote ON comics(remote);",
+    // v8: issues marked owned (a copy outside the library) or read by hand.
+    "ALTER TABLE marks ADD COLUMN owned INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE marks ADD COLUMN read INTEGER NOT NULL DEFAULT 0;",
 ];
 
 #[derive(Clone, Debug, Default)]

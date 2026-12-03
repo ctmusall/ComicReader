@@ -447,7 +447,7 @@ impl App {
             Ok(c) => self.comics = c,
             Err(e) => self.status = format!("Database error: {e}"),
         }
-        self.owned = pulls::Owned::build(&self.comics);
+        self.owned = pulls::Owned::build(&self.comics, &self.db.marked_issues());
         self.shelved = self.db.shelved_series();
         self.comics_dirty = false;
     }
