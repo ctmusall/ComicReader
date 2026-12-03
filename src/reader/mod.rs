@@ -310,6 +310,11 @@ impl Reader {
                     let tex = ctx.load_texture(format!("page-{}-{i}", self.comic_id), d.image, TextureOptions::LINEAR);
                     self.textures.insert(i, tex);
                     self.decoded_at.insert(i, h);
+                    // The page on screen was shown whole while its panels were unknown: glide to the current one.
+                    let first_known = !self.panels.contains_key(&i) && !d.panels[0].is_empty();
+                    if first_known && i == self.page && self.settings.panels && !self.panel_free {
+                        self.panel_from = Some((ctx.input(|inp| inp.time), WHOLE_PAGE));
+                    }
                     self.panels.insert(i, d.panels);
                 }
                 Err(e) => {
@@ -408,7 +413,8 @@ impl Reader {
     /// Whether the curl can run between the current spread and its neighbour (both full spreads,
     /// or single mode). Otherwise turns fall back to the slide.
     fn curl_ok(&self, fold_left: bool) -> bool {
-        if self.settings.anim != Anim::Curl || self.zoom > 1.01 {
+        // Panel view steps panels on a swipe; a curl would turn the whole page past them.
+        if self.settings.anim != Anim::Curl || self.zoom > 1.01 || self.settings.panels {
             return false;
         }
         let Some(other) = self.spread_toward(fold_left) else { return false };
@@ -535,8 +541,8 @@ impl Reader {
         } else {
             let Some(p) = (if forward { self.next_start() } else { self.prev_start() }) else { return };
             self.set_page(p);
+            // Straight onto the new page's first (or last) panel: zooming out to the whole page first reads as a jump.
             self.panel = if forward { 0 } else { usize::MAX };
-            self.panel_from = Some((now, WHOLE_PAGE)); // zoom in from the whole new page
             return;
         }
         (self.panel_free, self.panel_set, self.panel_from) = (false, None, Some((now, shown)));

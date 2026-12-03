@@ -19,9 +19,16 @@ pub fn detect(img: &image::RgbaImage, rtl: bool) -> Vec<Rect> {
 }
 
 fn detect_luma(luma: &[u8], w: usize, h: usize, rtl: bool) -> Vec<Rect> {
-    // Gutter colour: the average of the page border (white on most comics, black on some).
+    // Gutter colour: the most common shade along the page border (white on most comics, black on some). Not the average:
+    // a scanned edge line or art bleeding off one side would drag it away from the gutters.
     let border: Vec<u8> = (0..w).flat_map(|x| [luma[x], luma[(h - 1) * w + x]]).chain((0..h).flat_map(|y| [luma[y * w], luma[y * w + w - 1]])).collect();
-    let bg = (border.iter().map(|&p| p as u32).sum::<u32>() / border.len() as u32) as i32;
+    let mut buckets = [(0u32, 0u32); 16];
+    for &p in &border {
+        let b = &mut buckets[p as usize / 16];
+        (b.0, b.1) = (b.0 + 1, b.1 + p as u32);
+    }
+    let (n, sum) = buckets.into_iter().max_by_key(|b| b.0).unwrap_or_default();
+    let bg = (sum / n.max(1)) as i32;
     let cut = Cut { luma, w, h, bg, rtl };
     let mut out = Vec::new();
     cut.split(0, 0, w, h, 0, &mut out);
@@ -86,7 +93,8 @@ impl Cut<'_> {
         if x1 - x0 < self.w / 12 || y1 - y0 < self.h / 20 {
             return;
         }
-        let min_gap = (self.h / 120).max(2);
+        // Thin gutters exist (a few px at this size); a row only counts when nearly all of it is gutter colour.
+        let min_gap = (self.h / 250).max(2);
         let rows = Self::bands((y0..y1).map(|y| self.row_blank(y, x0, x1)), y0, min_gap);
         if rows.len() > 1 && depth < 8 {
             for (a, b) in rows {
@@ -99,7 +107,7 @@ impl Cut<'_> {
         if y1 <= y0 {
             return;
         }
-        let min_gap = (self.w / 120).max(2);
+        let min_gap = (self.w / 250).max(2);
         let mut cols = Self::bands((x0..x1).map(|x| self.col_blank(x, y0, y1)), x0, min_gap);
         if cols.len() > 1 && depth < 8 {
             if self.rtl {
@@ -136,8 +144,44 @@ mod tests {
         let centers = |rtl| detect_luma(&luma, w, h, rtl).iter().map(|r| ((r.center().x * 2.0) as u8, (r.center().y * 2.0) as u8)).collect::<Vec<_>>();
         assert_eq!(centers(false), [(0, 0), (1, 0), (0, 1), (1, 1)], "left to right, then down");
         assert_eq!(centers(true), [(1, 0), (0, 0), (1, 1), (0, 1)], "right to left, then down");
+        // A dark scan line along the top edge doesn't change the gutter colour.
+        let mut lined = luma.clone();
+        lined[..w * 3].fill(0);
+        assert_eq!(detect_luma(&lined, w, h, false).len(), 4, "edge line");
         // Full-bleed art: no gutters, so no panels (the reader shows the whole page).
         let art: Vec<u8> = (0..w * h).map(|i| ((i % w) * 7 + (i / w) * 13) as u8).collect();
         assert!(detect_luma(&art, w, h, false).is_empty());
+    }
+}
+
+/// Draws detected panels onto real pages for eyeballing:
+/// `PP_PANELS_CBZ=<comic> PP_PANELS_OUT=<dir> cargo test --lib panels_on_real_pages -- --ignored`
+#[cfg(test)]
+#[test]
+#[ignore]
+fn panels_on_real_pages() {
+    let (Ok(path), Ok(out)) = (std::env::var("PP_PANELS_CBZ"), std::env::var("PP_PANELS_OUT")) else { return };
+    let mut book = crate::formats::Book::open(std::path::Path::new(&path)).unwrap();
+    for i in 0..book.page_count().min(14) {
+        let mut img = book.page(i, 1200).unwrap();
+        let (w, h) = img.dimensions();
+        let found = detect(&img, false);
+        for (n, r) in found.iter().enumerate() {
+            let (x0, y0) = ((r.min.x * w as f32) as u32, (r.min.y * h as f32) as u32);
+            let (x1, y1) = (((r.max.x * w as f32) as u32).min(w - 1), ((r.max.y * h as f32) as u32).min(h - 1));
+            let c = image::Rgba([255, (n * 60 % 256) as u8, 0, 255]);
+            for t in 0..4 {
+                for x in x0..=x1 {
+                    img.put_pixel(x, (y0 + t).min(h - 1), c);
+                    img.put_pixel(x, y1.saturating_sub(t), c);
+                }
+                for y in y0..=y1 {
+                    img.put_pixel((x0 + t).min(w - 1), y, c);
+                    img.put_pixel(x1.saturating_sub(t), y, c);
+                }
+            }
+        }
+        println!("page {i}: {} panels", found.len());
+        image::imageops::thumbnail(&img, w / 2, h / 2).save(format!("{out}/p{i:02}.png")).unwrap();
     }
 }
