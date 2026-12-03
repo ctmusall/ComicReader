@@ -1554,7 +1554,7 @@ impl eframe::App for App {
             View::Reader => {}
         }
         #[cfg(target_os = "android")]
-        android::keep_ime(ui.ctx());
+        android::drop_ime(ui.ctx());
     }
 }
 
