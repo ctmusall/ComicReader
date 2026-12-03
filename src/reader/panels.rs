@@ -39,7 +39,7 @@ fn detect_luma(luma: &[u8], w: usize, h: usize, rtl: bool) -> Vec<Rect> {
     let framed = border.iter().filter(|&&p| gutter(p) && !(40..=215).contains(&p)).count() * 2 >= border.len();
     let cut = Cut { luma, w, h, bg, white, black, framed, rtl };
     let mut out = Vec::new();
-    cut.split(0, 0, w, h, 0, true, &mut out);
+    cut.split((0, 0, w, h), &[], 0, true, &mut out);
     if out.len() < 2 {
         return Vec::new();
     }
@@ -47,6 +47,30 @@ fn detect_luma(luma: &[u8], w: usize, h: usize, rtl: bool) -> Vec<Rect> {
         .map(|(x0, y0, x1, y1)| Rect::from_min_max(pos2(x0 as f32 / w as f32, y0 as f32 / h as f32), pos2(x1 as f32 / w as f32, y1 as f32 / h as f32)))
         .collect()
 }
+
+/// Ways to look for the cuts between panels, in the order `split` tries them.
+enum Pass {
+    /// Horizontal/vertical gutters; up to this percentage of a gutter line may be art.
+    Straight(usize),
+    /// Border lines between panels drawn edge to edge (see `line_cuts`).
+    Lines,
+    /// Slanted gutters (see `tilted`).
+    Tilted(usize),
+}
+
+/// A region's bounding box: (x0, y0, x1, y1), ends exclusive.
+type Bounds = (usize, usize, usize, usize);
+
+/// One side of a slanted gutter: pixels with `a·x + b·y + c >= 0`.
+#[derive(Clone, Copy)]
+struct Plane {
+    a: f32,
+    b: f32,
+    c: f32,
+}
+
+/// A piece of the page: its bounding box, cut down to the pixels on the inner side of every slanted gutter around it.
+type Part = (Bounds, Vec<Plane>);
 
 struct Cut<'a> {
     luma: &'a [u8],
@@ -65,17 +89,29 @@ impl Cut<'_> {
     /// A line of pixels is gutter when almost all of it (a speck of ink doesn't count) is the page's gutter colour, or
     /// white or black on pages that mix them.
     /// `ink`: the percentage of the line that may be art (1 normally; more when art crosses gutters, see `split`).
-    fn blank(&self, pixels: impl Iterator<Item = u8> + Clone, len: usize, ink: usize) -> bool {
-        let most = |f: &dyn Fn(i32) -> bool| pixels.clone().filter(|&p| !f(p as i32)).count() * 100 <= len * ink;
-        most(&|p| (p - self.bg).abs() < 40) || (self.white && most(&|p| p > 215)) || (self.black && most(&|p| p < 40))
+    /// A line with no pixels in the region is blank too.
+    fn blank(&self, pixels: impl Iterator<Item = u8>, ink: usize) -> bool {
+        let (mut n, mut off_bg, mut off_white, mut off_black) = (0, 0, 0, 0);
+        for p in pixels {
+            n += 1;
+            off_bg += ((p as i32 - self.bg).abs() >= 40) as usize;
+            off_white += (p <= 215) as usize;
+            off_black += (p >= 40) as usize;
+        }
+        let most = |off: usize| off * 100 <= n * ink;
+        most(off_bg) || (self.white && most(off_white)) || (self.black && most(off_black))
     }
 
-    fn row_blank(&self, y: usize, x0: usize, x1: usize, ink: usize) -> bool {
-        self.blank(self.luma[y * self.w + x0..y * self.w + x1].iter().copied(), x1 - x0, ink)
+    fn inside(planes: &[Plane], x: usize, y: usize) -> bool {
+        planes.iter().all(|p| p.a * x as f32 + p.b * y as f32 + p.c >= 0.0)
     }
 
-    fn col_blank(&self, x: usize, y0: usize, y1: usize, ink: usize) -> bool {
-        self.blank((y0..y1).map(|y| self.luma[y * self.w + x]), y1 - y0, ink)
+    fn row_blank(&self, y: usize, x0: usize, x1: usize, planes: &[Plane], ink: usize) -> bool {
+        self.blank((x0..x1).filter(|&x| Self::inside(planes, x, y)).map(|x| self.luma[y * self.w + x]), ink)
+    }
+
+    fn col_blank(&self, x: usize, y0: usize, y1: usize, planes: &[Plane], ink: usize) -> bool {
+        self.blank((y0..y1).filter(|&y| Self::inside(planes, x, y)).map(|y| self.luma[y * self.w + x]), ink)
     }
 
     /// Runs of non-gutter lines between gutters at least `min_gap` thick: the bands a region splits into.
@@ -107,49 +143,56 @@ impl Cut<'_> {
     /// `lines`: border-line cuts allowed (see `line_cuts`): only where no gutter was found above, since inside a panel
     /// a long straight edge is art (a crosshair, a horizon, a logo).
     #[allow(clippy::too_many_arguments)]
-    fn split(&self, x0: usize, y0: usize, x1: usize, y1: usize, depth: u32, lines: bool, out: &mut Vec<(usize, usize, usize, usize)>) {
+    fn split(&self, (x0, y0, x1, y1): Bounds, planes: &[Plane], depth: u32, lines: bool, out: &mut Vec<Bounds>) {
         // Too small to be a panel: a caption scrap, a page number, noise.
         if x1 - x0 < self.w / 12 || y1 - y0 < self.h / 20 {
             return;
         }
         // Clean gutters first. A region that big that doesn't split is usually panels with art crossing their gutters
-        // (a figure bursting out, a sword tip): try again letting a gutter line be partly art.
+        // (a figure bursting out, a sword tip): try again letting a gutter line be partly art. Then border lines between
+        // panels drawn edge to edge, then slanted gutters (rarest).
         let big = self.framed && (x1 - x0) * (y1 - y0) * 6 >= self.w * self.h;
-        for ink in if big { [1, 8, 20].as_slice() } else { [1].as_slice() } {
+        let passes: &[Pass] = if big {
+            &[Pass::Straight(1), Pass::Straight(8), Pass::Straight(20), Pass::Lines, Pass::Tilted(1), Pass::Tilted(8), Pass::Tilted(20)]
+        } else {
+            &[Pass::Straight(1), Pass::Lines]
+        };
+        for pass in passes {
+            if depth >= 8 {
+                break;
+            }
+            let (ink, cut) = match *pass {
+                Pass::Straight(ink) => (ink, self.cuts((x0, y0, x1, y1), planes, ink, false)),
+                Pass::Tilted(ink) => (ink, self.cuts((x0, y0, x1, y1), planes, ink, true)),
+                Pass::Lines if lines && (x1 - x0) * (y1 - y0) * 8 >= self.w * self.h => {
+                    (1, self.line_cuts(x0, y0, x1, y1).map(|parts| (parts.into_iter().map(|b| (b, planes.to_vec())).collect(), false)))
+                }
+                Pass::Lines => continue,
+            };
             // The loosest cut must leave real panels, not slivers (a title box on an ad, a caption).
-            let sizable = |p: &(usize, usize, usize, usize)| *ink <= 8 || (p.2 - p.0 >= self.w / 5 && p.3 - p.1 >= self.h / 8);
-            if let Some(parts) = self.cuts(x0, y0, x1, y1, *ink).filter(|parts| parts.iter().all(sizable))
-                && depth < 8
-            {
-                let columns = parts.len() > 1 && parts[0].1 == parts[1].1;
-                let mut found = Vec::new();
-                for (a, b, c, d) in parts {
-                    self.split(a, b, c, d, depth + 1, false, &mut found);
-                }
-                // Columns cut through crossing art aren't real columns (no row gutter reached across them): read their
-                // panels in rows, as the page lays them out. Clean columns keep column order (a tall panel beside two).
-                if columns && *ink > 1 {
-                    self.in_rows(&mut found);
-                }
-                out.extend(found);
-                return;
+            let sizable = |p: &Part| ink <= 8 || (p.0.2 - p.0.0 >= self.w / 5 && p.0.3 - p.0.1 >= self.h / 8);
+            let Some((parts, columns)) = cut.filter(|c| c.0.iter().all(sizable)) else { continue };
+            let mut found = Vec::new();
+            for (bounds, planes) in parts {
+                // Border lines only where no gutter was found above.
+                self.split(bounds, &planes, depth + 1, matches!(pass, Pass::Lines), &mut found);
             }
-        }
-        // No gutters, but panels drawn edge to edge: cut along their straight border lines.
-        if lines
-            && (x1 - x0) * (y1 - y0) * 8 >= self.w * self.h
-            && depth < 8
-            && let Some(parts) = self.line_cuts(x0, y0, x1, y1)
-        {
-            for (a, b, c, d) in parts {
-                self.split(a, b, c, d, depth + 1, true, out);
+            // A guess (border lines, slants) that leaves one panel or none was wrong: try the next.
+            if found.len() < 2 && !matches!(pass, Pass::Straight(_)) {
+                continue;
             }
+            // Columns cut through crossing art aren't real columns (no row gutter reached across them): read their
+            // panels in rows, as the page lays them out. Clean columns keep column order (a tall panel beside two).
+            if columns && ink > 1 {
+                self.in_rows(&mut found);
+            }
+            out.extend(found);
             return;
         }
         // One panel: trimmed to its content.
-        let rows = Self::bands((y0..y1).map(|y| self.row_blank(y, x0, x1, 1)), y0, 2);
+        let rows = Self::bands((y0..y1).map(|y| self.row_blank(y, x0, x1, planes, 1)), y0, 2);
         let (y0, y1) = (rows.first().map_or(y0, |r| r.0), rows.last().map_or(y1, |r| r.1));
-        let cols = Self::bands((x0..x1).map(|x| self.col_blank(x, y0, y1, 1)), x0, 2);
+        let cols = Self::bands((x0..x1).map(|x| self.col_blank(x, y0, y1, planes, 1)), x0, 2);
         let (x0, x1) = (cols.first().map_or(x0, |c| c.0), cols.last().map_or(x1, |c| c.1));
         if x1 > x0 && y1 > y0 && x1 - x0 >= self.w / 12 && y1 - y0 >= self.h / 20 {
             out.push((x0, y0, x1, y1));
@@ -158,7 +201,7 @@ impl Cut<'_> {
 
     /// Reorder panels into rows: those whose tops line up (within a tenth of the page) read together, left to right
     /// (right to left with `rtl`), rows top to bottom.
-    fn in_rows(&self, panels: &mut [(usize, usize, usize, usize)]) {
+    fn in_rows(&self, panels: &mut [Bounds]) {
         panels.sort_by_key(|p| p.1);
         let tol = self.h / 10;
         let mut row_top = 0;
@@ -179,7 +222,7 @@ impl Cut<'_> {
     /// The pieces a region splits into along border lines: rows where nearly every pixel is dark or sits on a sharp
     /// change from the pixels above to those below (columns likewise, left/right). Lines near the region's edge are
     /// its own frame, not a cut.
-    fn line_cuts(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> Option<Vec<(usize, usize, usize, usize)>> {
+    fn line_cuts(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> Option<Vec<Bounds>> {
         let edge = |a: u8, b: u8, at: u8| at < 40 || (a as i32 - b as i32).abs() > 40;
         // Border lines are thin: a long run of "lines" is a gradient or texture. Cuts closer than `min` to the last one
         // (or to the region's edge) would leave a sliver, not a panel.
@@ -225,23 +268,85 @@ impl Cut<'_> {
     }
 
     /// The pieces a region splits into across its gutters: rows top to bottom if it has horizontal gutters, else columns
-    /// in reading order. None when it has neither.
-    fn cuts(&self, x0: usize, y0: usize, x1: usize, y1: usize, ink: usize) -> Option<Vec<(usize, usize, usize, usize)>> {
+    /// in reading order (the flag: columns). None when it has neither. `tilt`: slanted gutters instead.
+    fn cuts(&self, (x0, y0, x1, y1): Bounds, planes: &[Plane], ink: usize, tilt: bool) -> Option<(Vec<Part>, bool)> {
+        if tilt {
+            if let Some(rows) = self.tilted((x0, y0, x1, y1), planes, ink, false) {
+                return Some((rows, false));
+            }
+            let mut cols = self.tilted((x0, y0, x1, y1), planes, ink, true)?;
+            if self.rtl {
+                cols.reverse();
+            }
+            return Some((cols, true));
+        }
         // Thin gutters exist (a few px at this size); a line only counts when nearly all of it is gutter colour.
-        let rows = Self::bands((y0..y1).map(|y| self.row_blank(y, x0, x1, ink)), y0, (self.h / 250).max(2));
+        let rows = Self::bands((y0..y1).map(|y| self.row_blank(y, x0, x1, planes, ink)), y0, (self.h / 250).max(2));
         if rows.len() > 1 {
-            return Some(rows.into_iter().map(|(a, b)| (x0, a, x1, b)).collect());
+            return Some((rows.into_iter().map(|(a, b)| ((x0, a, x1, b), planes.to_vec())).collect(), false));
         }
         let (y0, y1) = rows.first().copied().unwrap_or((y0, y1));
         if y1 <= y0 {
             return None;
         }
-        let mut cols = Self::bands((x0..x1).map(|x| self.col_blank(x, y0, y1, ink)), x0, (self.w / 250).max(2));
+        let mut cols = Self::bands((x0..x1).map(|x| self.col_blank(x, y0, y1, planes, ink)), x0, (self.w / 250).max(2));
         if cols.len() > 1 {
             if self.rtl {
                 cols.reverse();
             }
-            return Some(cols.into_iter().map(|(a, b)| (a, y0, b, y1)).collect());
+            return Some((cols.into_iter().map(|(a, b)| ((a, y0, b, y1), planes.to_vec())).collect(), true));
+        }
+        None
+    }
+
+    /// Slanted gutters (dynamic layouts): like straight ones, along lines tilted up to 0.3 px per px either way, the
+    /// least tilted first. `vertical`: column gutters (x drifts with y) instead of row gutters (y drifts with x).
+    fn tilted(&self, (x0, y0, x1, y1): Bounds, planes: &[Plane], ink: usize, vertical: bool) -> Option<Vec<Part>> {
+        // `t` runs along the gutter, `u` across it: (x, y) for row gutters, (y, x) for column gutters.
+        let (t0, t1, u0, u1) = if vertical { (y0, y1, x0, x1) } else { (x0, x1, y0, y1) };
+        let len = (t1 - t0) as f32;
+        let min_gap = ((if vertical { self.w } else { self.h }) / 250).max(2);
+        for step in 1..=15 {
+            for s in [step as f32 * 0.02, step as f32 * -0.02] {
+                // Line `c`: u = c + s·(t − t0), for every c whose line crosses the box.
+                let lo = (u0 as f32 - (s * len).max(0.0)).floor() as isize;
+                let hi = (u1 as f32 - (s * len).min(0.0)).ceil() as isize;
+                let line = |c: isize| {
+                    (t0..t1).filter_map(move |t| {
+                        let u = (c as f32 + s * (t - t0) as f32).round() as isize;
+                        if u < u0 as isize || u >= u1 as isize {
+                            return None;
+                        }
+                        let (x, y) = if vertical { (u as usize, t) } else { (t, u as usize) };
+                        Self::inside(planes, x, y).then(|| self.luma[y * self.w + x])
+                    })
+                };
+                let bands = Self::bands((lo..hi).map(|c| self.blank(line(c), ink)), 0, min_gap);
+                if bands.len() < 2 {
+                    continue;
+                }
+                let parts: Vec<Part> = bands
+                    .into_iter()
+                    .filter_map(|(a, b)| {
+                        let (ca, cb) = ((lo + a as isize) as f32, (lo + b as isize) as f32);
+                        let from = (ca + (s * len).min(0.0)).floor().max(u0 as f32) as usize;
+                        let to = (cb + (s * len).max(0.0)).ceil().min(u1 as f32) as usize;
+                        // Between the lines through ca and cb: u - s·t - (ca - s·t0) >= 0 and (cb - s·t0) + s·t - u >= 0.
+                        let (low, high) = if vertical {
+                            (Plane { a: 1.0, b: -s, c: s * t0 as f32 - ca }, Plane { a: -1.0, b: s, c: cb - s * t0 as f32 })
+                        } else {
+                            (Plane { a: -s, b: 1.0, c: s * t0 as f32 - ca }, Plane { a: s, b: -1.0, c: cb - s * t0 as f32 })
+                        };
+                        let mut planes = planes.to_vec();
+                        planes.extend([low, high]);
+                        let bounds = if vertical { (from, y0, to, y1) } else { (x0, from, x1, to) };
+                        (to > from).then_some((bounds, planes))
+                    })
+                    .collect();
+                if parts.len() > 1 {
+                    return Some(parts);
+                }
+            }
         }
         None
     }
