@@ -33,19 +33,21 @@ pub const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 /// upright tablet): bottom tab bar, one-column layouts, filters behind a button. Landscape tablets and desktop
 /// windows get the side rail and wider layouts.
 pub fn compact(ctx: &egui::Context) -> bool {
-    let id = egui::Id::NULL.with("compact");
-    // The soft keyboard shrinks the window (a tablet can drop under the size limits): switching layout then would
-    // move the focused field, which loses focus and closes the keyboard again, over and over. Keep the layout while
-    // a text field has focus.
-    if ctx.egui_wants_keyboard_input()
-        && let Some(c) = ctx.data(|d| d.get_temp::<bool>(id))
-    {
-        return c;
-    }
     let r = ctx.content_rect();
-    let c = r.width() < 600.0 || r.height() < 480.0 || r.height() > r.width();
-    ctx.data_mut(|d| d.insert_temp(id, c));
-    c
+    r.width() < 600.0 || r.height() < 480.0 || r.height() > r.width()
+}
+
+/// Inside a scroll area, at the end of its contents: the soft keyboard shrinks the page from below, so a text field low
+/// on it ends up under the keyboard. Scroll the focused field back into view.
+pub fn keep_focus_visible(ui: &egui::Ui) {
+    let ctx = ui.ctx();
+    let keyboard_up = ui.data(|d| d.get_temp::<bool>(egui::Id::NULL.with("keyboard_up")).unwrap_or(false));
+    if keyboard_up
+        && let Some(field) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id))
+        && !ui.clip_rect().contains_rect(field.rect)
+    {
+        ui.scroll_to_rect_animation(field.rect, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+    }
 }
 
 /// The collapsed side rail has no room for the status line: show a new status over the bottom of the page for a
@@ -1256,7 +1258,10 @@ impl App {
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_contents(ui));
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                self.settings_contents(ui);
+                keep_focus_visible(ui);
+            });
         });
     }
 
@@ -1548,6 +1553,8 @@ impl eframe::App for App {
             View::Settings => self.settings_ui(ui),
             View::Reader => {}
         }
+        #[cfg(target_os = "android")]
+        android::keep_ime(ui.ctx());
     }
 }
 

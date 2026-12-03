@@ -44,6 +44,22 @@ pub fn sync_keyboard(ctx: &egui::Context) {
     }
 }
 
+/// End of each frame: while a text field has focus, keep asking for text input even on a frame where the field is out
+/// of view (the opening keyboard covers it until the page scrolls): egui reports no field then, and the integration
+/// would close the keyboard, which reopens next frame, over and over.
+pub fn keep_ime(ctx: &egui::Context) {
+    static LAST: std::sync::Mutex<Option<egui::output::IMEOutput>> = std::sync::Mutex::new(None);
+    let want = ctx.egui_wants_keyboard_input();
+    ctx.output_mut(|o| {
+        let mut last = LAST.lock().unwrap();
+        match (&o.ime, want) {
+            (Some(ime), _) => *last = Some(*ime),
+            (None, true) => o.ime = *last,
+            (None, false) => *last = None,
+        }
+    });
+}
+
 pub fn data_dir() -> Option<PathBuf> {
     DATA_DIR.get().cloned()
 }
