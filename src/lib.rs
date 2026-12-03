@@ -37,6 +37,19 @@ pub fn compact(ctx: &egui::Context) -> bool {
     r.width() < 600.0 || r.height() < 480.0 || r.height() > r.width()
 }
 
+/// Inside a scroll area, at the end of its contents: the soft keyboard shrinks the page from below, so a text field low
+/// on it ends up under the keyboard. Scroll the focused field back into view.
+pub fn keep_focus_visible(ui: &egui::Ui) {
+    let ctx = ui.ctx();
+    let keyboard_up = ui.data(|d| d.get_temp::<bool>(egui::Id::NULL.with("keyboard_up")).unwrap_or(false));
+    if keyboard_up
+        && let Some(field) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id))
+        && !ui.clip_rect().contains_rect(field.rect)
+    {
+        ui.scroll_to_rect_animation(field.rect, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+    }
+}
+
 /// The collapsed side rail has no room for the status line: show a new status over the bottom of the page for a
 /// few seconds instead, so actions like "+ Pull" visibly answer.
 fn status_toast(ctx: &egui::Context, status: &str) {
@@ -1245,7 +1258,10 @@ impl App {
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_contents(ui));
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                self.settings_contents(ui);
+                keep_focus_visible(ui);
+            });
         });
     }
 
@@ -1537,6 +1553,8 @@ impl eframe::App for App {
             View::Settings => self.settings_ui(ui),
             View::Reader => {}
         }
+        #[cfg(target_os = "android")]
+        android::drop_ime(ui.ctx());
     }
 }
 

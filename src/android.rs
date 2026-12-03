@@ -34,14 +34,31 @@ pub fn init(app: &AndroidApp) {
 }
 
 /// winit does not raise the soft keyboard on Android: show it while a text field has focus, hide it after.
+/// The keyboard closed some other way (Back, its own hide key): the field gives up focus too, so tapping a field brings
+/// the keyboard back.
 pub fn sync_keyboard(ctx: &egui::Context) {
     static SHOWN: AtomicBool = AtomicBool::new(false);
+    static UP: AtomicBool = AtomicBool::new(false);
+    // Taller than any navigation bar: the keyboard is up.
+    let up = insets()[3] / ctx.pixels_per_point() > 150.0;
+    if UP.swap(up, Ordering::Relaxed) && !up && SHOWN.load(Ordering::Relaxed) {
+        ctx.memory_mut(|m| m.stop_text_input());
+        SHOWN.store(false, Ordering::Relaxed);
+    }
     let want = ctx.egui_wants_keyboard_input();
     if want != SHOWN.swap(want, Ordering::Relaxed)
         && let Some(app) = APP.get()
     {
         if want { app.show_soft_input(true) } else { app.hide_soft_input(true) }
     }
+}
+
+/// End of each frame: drop egui's text-input request; `sync_keyboard` opens and closes the keyboard from focus alone.
+/// The integration would act on it by turning the keyboard off and on: when a tap moves the cursor ("interrupt
+/// composition"), and on frames where the focused field is out of view (the opening keyboard covers it). Each of those
+/// closed and reopened the keyboard. On Android the request carries nothing else (no cursor area, no purpose).
+pub fn drop_ime(ctx: &egui::Context) {
+    ctx.output_mut(|o| o.ime = None);
 }
 
 pub fn data_dir() -> Option<PathBuf> {
