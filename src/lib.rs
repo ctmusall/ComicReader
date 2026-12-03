@@ -460,6 +460,11 @@ impl App {
         self.comics_dirty = false;
     }
 
+    /// Right-to-left as last set for the comic's series, else for manga, else the default.
+    fn series_rtl(&self, c: &Comic) -> bool {
+        c.series_id.and_then(|sid| self.db.setting(&format!("rtl:{sid}"))).map_or(is_manga(c) || self.reader_settings.rtl, |v| v == "true")
+    }
+
     fn open_comic(&mut self, ctx: &egui::Context, id: i64) {
         let Some(c) = self.comics.iter().find(|c| c.id == id).cloned() else { return };
         if c.streamed() {
@@ -474,7 +479,7 @@ impl App {
         }
         let start = if c.read && c.last_page + 1 >= c.page_count { 0 } else { c.last_page };
         let mut settings = self.reader_settings;
-        settings.rtl |= is_manga(&c);
+        settings.rtl = self.series_rtl(&c);
         match Reader::open(ctx, c.id, c.display_title(), PathBuf::from(&c.path), start, settings) {
             Ok(r) => {
                 if r.page_count() != c.page_count {
@@ -1483,9 +1488,17 @@ impl eframe::App for App {
                         }
                     }
                     ReaderEvent::SettingsChanged(mut s) => {
-                        // Manga open right-to-left on their own; don't make that the default for comics.
-                        if self.comics.iter().any(|c| c.id == id && is_manga(c)) {
-                            s.rtl = self.reader_settings.rtl;
+                        // Reading direction belongs to the series (a manga added from a file isn't known to be one):
+                        // don't make it the default for everything else.
+                        if let Some(c) = self.comics.iter().find(|c| c.id == id) {
+                            if let Some(sid) = c.series_id {
+                                if s.rtl != self.series_rtl(c) {
+                                    self.db.set_setting(&format!("rtl:{sid}"), &s.rtl.to_string());
+                                }
+                                s.rtl = self.reader_settings.rtl;
+                            } else if is_manga(c) {
+                                s.rtl = self.reader_settings.rtl;
+                            }
                         }
                         self.reader_settings = s;
                         self.db.set_setting("reader", &s.encode());
