@@ -1811,14 +1811,19 @@ impl App {
 
     /// Tracker series a Browse series (by URL) was pulled as, and whether it is pulled now.
     pub fn source_pull_state(&self, url: &str) -> (bool, bool) {
-        let on = self.db.source_link(url).is_some_and(|id| self.db.pulls().iter().any(|p| p.0 == id));
+        let on = self.source_series(url).is_some_and(|id| self.db.pulls().iter().any(|p| p.0 == id));
         (on, self.pulls.resolving.contains(url))
+    }
+
+    /// The tracker series of a Browse card: Metron cards carry it, others were matched before (or not yet).
+    fn source_series(&self, url: &str) -> Option<i64> {
+        crate::sources::metron_src::series_id(url).or_else(|| self.db.source_link(url))
     }
 
     /// Pull/unpull a Browse series. The first pull looks it up on Metron (comics) or AniList (manga) in the
     /// background; the match is remembered by URL.
     pub fn toggle_source_pull(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool) {
-        if let Some(id) = self.db.source_link(url) {
+        if let Some(id) = self.source_series(url) {
             let on = self.db.pulls().iter().any(|p| p.0 == id);
             self.db.set_pull(id, !on);
             if !on {
@@ -1905,7 +1910,7 @@ impl App {
 
     /// Open the Metron/AniList page of a Browse series without pulling it.
     pub fn open_source_series(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool) {
-        match self.db.source_link(url) {
+        match self.source_series(url) {
             Some(id) => self.open_metron_series(ctx, id),
             None => self.find_source_series(ctx, url, title, manga, Then::Open),
         }

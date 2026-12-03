@@ -3,6 +3,7 @@
 pub mod download;
 mod getcomics;
 pub mod mangadex;
+pub mod metron_src;
 pub mod weebcentral;
 pub use getcomics::find_issue;
 
@@ -78,7 +79,7 @@ pub trait Source: Send + Sync {
 }
 
 pub fn all() -> Vec<&'static dyn Source> {
-    vec![&getcomics::GetComics, &weebcentral::WeebCentral]
+    vec![&getcomics::GetComics, &weebcentral::WeebCentral, &metron_src::Metron]
 }
 
 pub(crate) use getcomics::norm_series;
