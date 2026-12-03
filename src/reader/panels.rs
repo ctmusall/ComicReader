@@ -111,16 +111,24 @@ impl Cut<'_> {
         }
         // Clean gutters first. A region that big that doesn't split is usually panels with art crossing their gutters
         // (a figure bursting out, a sword tip): try again letting a gutter line be partly art.
-        let big = self.framed && (x1 - x0) * (y1 - y0) * 4 >= self.w * self.h;
+        let big = self.framed && (x1 - x0) * (y1 - y0) * 6 >= self.w * self.h;
         for ink in if big { [1, 8, 20].as_slice() } else { [1].as_slice() } {
             // The loosest cut must leave real panels, not slivers (a title box on an ad, a caption).
             let sizable = |p: &(usize, usize, usize, usize)| *ink <= 8 || (p.2 - p.0 >= self.w / 5 && p.3 - p.1 >= self.h / 8);
             if let Some(parts) = self.cuts(x0, y0, x1, y1, *ink).filter(|parts| parts.iter().all(sizable))
                 && depth < 8
             {
+                let columns = parts.len() > 1 && parts[0].1 == parts[1].1;
+                let mut found = Vec::new();
                 for (a, b, c, d) in parts {
-                    self.split(a, b, c, d, depth + 1, out);
+                    self.split(a, b, c, d, depth + 1, &mut found);
                 }
+                // Columns cut through crossing art aren't real columns (no row gutter reached across them): read their
+                // panels in rows, as the page lays them out. Clean columns keep column order (a tall panel beside two).
+                if columns && *ink > 1 {
+                    self.in_rows(&mut found);
+                }
+                out.extend(found);
                 return;
             }
         }
@@ -131,6 +139,26 @@ impl Cut<'_> {
         let (x0, x1) = (cols.first().map_or(x0, |c| c.0), cols.last().map_or(x1, |c| c.1));
         if x1 > x0 && y1 > y0 && x1 - x0 >= self.w / 12 && y1 - y0 >= self.h / 20 {
             out.push((x0, y0, x1, y1));
+        }
+    }
+
+    /// Reorder panels into rows: those whose tops line up (within a tenth of the page) read together, left to right
+    /// (right to left with `rtl`), rows top to bottom.
+    fn in_rows(&self, panels: &mut [(usize, usize, usize, usize)]) {
+        panels.sort_by_key(|p| p.1);
+        let tol = self.h / 10;
+        let mut row_top = 0;
+        let mut keyed = Vec::new();
+        for (i, p) in panels.iter().enumerate() {
+            if i == 0 || p.1 > row_top + tol {
+                row_top = p.1;
+            }
+            let x = if self.rtl { usize::MAX - p.2 } else { p.0 };
+            keyed.push((row_top, x, *p));
+        }
+        keyed.sort_by_key(|k| (k.0, k.1));
+        for (slot, k) in panels.iter_mut().zip(keyed) {
+            *slot = k.2;
         }
     }
 
@@ -194,6 +222,24 @@ mod tests {
         let art: Vec<u8> = (0..w * h).map(|i| ((i % w) * 7 + (i / w) * 13) as u8).collect();
         assert!(detect_luma(&art, w, h, false).is_empty());
     }
+
+    #[test]
+    fn reads_rows_across_a_column_cut_through_art() {
+        // Staggered rows (left row gutter lower than the right) and a balloon bridging the column gutter, so only a
+        // loose column cut splits the page. The panels still read in rows: top two, then bottom two.
+        let (w, h) = (200usize, 300usize);
+        let mut luma = vec![255u8; w * h];
+        for (x0, y0, x1, y1) in [(10, 10, 100, 135), (110, 10, 190, 115), (10, 140, 100, 290), (110, 120, 190, 290), (95, 60, 115, 72)] {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    luma[y * w + x] = (60 + (x * 7 + y * 3) % 120) as u8;
+                }
+            }
+        }
+        let found = detect_luma(&luma, w, h, false);
+        let tops: Vec<_> = found.iter().map(|r| ((r.center().x * 2.0) as u8, (r.min.y * 300.0) as u16 / 100)).collect();
+        assert_eq!(tops, [(0, 0), (1, 0), (0, 1), (1, 1)], "{found:?}");
+    }
 }
 
 /// Draws detected panels onto real pages for eyeballing:
@@ -225,6 +271,9 @@ fn panels_on_real_pages() {
             }
         }
         println!("page {i}: {} panels", found.len());
+        for r in &found {
+            println!("  ({:.2},{:.2})-({:.2},{:.2})", r.min.x, r.min.y, r.max.x, r.max.y);
+        }
         image::imageops::thumbnail(&img, w / 2, h / 2).save(format!("{out}/p{i:02}.png")).unwrap();
     }
 }
