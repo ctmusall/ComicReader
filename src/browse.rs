@@ -321,6 +321,7 @@ impl App {
         let mut open_group = None;
         let mut pull: Option<(String, String)> = None;
         let mut see_series: Option<(String, String)> = None;
+        let mut relink: Option<(String, String)> = None;
         let mut want_more = false;
         let grouped = self.browse.by_series && !self.browse.series_search && !manga;
         egui::CentralPanel::default().show(ui, |ui| {
@@ -401,6 +402,9 @@ impl App {
                                     if ui.button("Go to series").clicked() {
                                         see_series = Some((item.url.clone(), pull_title.clone()));
                                     }
+                                    if ui.button("Link to a different series…").clicked() {
+                                        relink = Some((item.url.clone(), pull_title.clone()));
+                                    }
                                 });
                                 if resp.clicked() {
                                     match group {
@@ -433,12 +437,16 @@ impl App {
         if let Some((url, title)) = see_series {
             self.open_source_series(&ctx, &url, &title, manga);
         }
+        if let Some((url, title)) = relink {
+            self.relink_source_series(&ctx, &url, &title, manga);
+        }
     }
 
     pub fn series_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut pull = None;
         let mut see_series = None;
+        let mut relink = None;
         let mut all_issues = None;
         egui::Panel::top("series_tools").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
             let title = self.browse.series.as_ref().map(|s| s.title.clone()).unwrap_or_default();
@@ -456,6 +464,9 @@ impl App {
                         crate::sortbar::overflow(ui, |ui| {
                             if ui.button("Open page in browser").clicked() {
                                 ui.ctx().open_url(egui::OpenUrl::new_tab(&s.url));
+                            }
+                            if ui.button("Link to a different series…").clicked() {
+                                relink = Some((s.url.clone(), s.title.clone(), s.source == "weebcentral"));
                             }
                         });
                         let (on, busy) = self.source_pull_state(&s.url);
@@ -485,6 +496,9 @@ impl App {
         }
         if let Some((url, title, manga)) = see_series {
             self.open_source_series(&ctx, &url, &title, manga);
+        }
+        if let Some((url, title, manga)) = relink {
+            self.relink_source_series(&ctx, &url, &title, manga);
         }
         if let Some(name) = all_issues {
             self.browse_series_issues(&ctx, name);

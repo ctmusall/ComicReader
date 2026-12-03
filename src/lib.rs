@@ -174,8 +174,8 @@ enum Msg {
     MSearch(u64, Result<Vec<(metron::MSeries, String)>, String>),
     MIssueDetail(i64, Result<metron::IssueDetail, String>),
     /// Tracker series found for a Browse series being pulled: (Browse URL, match).
-    /// A Browse series looked up on Metron/AniList: (source URL, open its page instead of pulling it, match).
-    PullFound(String, bool, Result<Option<metron::MSeries>, String>),
+    /// A Browse series looked up on Metron/AniList: (source URL, its post title, what to do with it, match).
+    PullFound(String, String, pulls::Then, Result<pulls::SeriesMatch, String>),
     /// AniList series with its volumes and download sources.
     Manga(i64, Result<anilist::Manga, String>),
     /// GetComics lookup for a Metron issue: (issue, automatic?, post found).
@@ -1393,6 +1393,9 @@ impl eframe::App for App {
         }
         if self.need_storage {
             self.storage_prompt(&ctx);
+        }
+        if self.pulls.choosing.is_some() {
+            self.choose_series_prompt(&ctx);
         }
         let state = self.state_key();
         if state != self.saved_state {

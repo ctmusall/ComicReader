@@ -155,6 +155,8 @@ pub struct PullsState {
     pub linking: Option<(i64, String)>,
     /// Browse series (by URL) being looked up on Metron/AniList to pull.
     pub resolving: HashSet<String>,
+    /// A Browse series whose match wasn't certain: the user picks from these.
+    pub choosing: Option<Choosing>,
     /// Note being edited: (kind, ref, text). Saved on every change.
     note: Option<(String, i64, String)>,
     /// View to return to from a series page.
@@ -242,6 +244,60 @@ pub(crate) fn pull_pill(ui: &mut egui::Ui, cover: Rect, salt: impl std::hash::Ha
     };
     painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(14.0), color);
     !busy && b.on_hover_text(if on { UNPULL_HINT } else { PULL_HINT }).clicked()
+}
+
+/// What to do with a Browse series once it is matched to a tracker series.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Then {
+    Pull,
+    Open,
+    /// Pick again, replacing the remembered match.
+    Relink,
+}
+
+/// A Browse series looked up on Metron/AniList: one series with the same name, or candidates for the user to
+/// pick from (best guess first; empty when nothing came close).
+#[derive(Clone, Debug)]
+pub enum SeriesMatch {
+    Sure(MSeries),
+    Choose(Vec<(MSeries, String)>),
+}
+
+/// The open "Which series is this?" dialog.
+#[derive(Clone, Debug)]
+pub struct Choosing {
+    url: String,
+    title: String,
+    then: Then,
+    candidates: Vec<(MSeries, String)>,
+}
+
+/// Search Metron (or AniList) for a Browse series. Certain only when a series has the same (folded) name; else
+/// the candidates from the name search and, for "Series - Subtitle" names, a search for the subtitle (Metron's
+/// search misses "Series: Subtitle" for "Series - Subtitle").
+fn match_series(token: &str, name: &str, year: Option<i64>, manga: bool) -> Result<SeriesMatch, String> {
+    let mut found = if manga { anilist::search_series(name)? } else { metron::search_series(token, name)? };
+    if let Some(s) = pick_series(&found, name, year, false) {
+        return Ok(SeriesMatch::Sure(s));
+    }
+    let mut guess = None;
+    if !manga && let Some(sub) = subtitle(name) {
+        let more = metron::search_series(token, sub)?;
+        if let Some(s) = pick_series(&more, name, year, false) {
+            return Ok(SeriesMatch::Sure(s));
+        }
+        guess = pick_by_subtitle(&more, name, sub, year).map(|s| s.id);
+        for m in more {
+            if !found.iter().any(|f| f.0.id == m.0.id) {
+                found.push(m);
+            }
+        }
+    }
+    if let Some(g) = guess.and_then(|id| found.iter().position(|f| f.0.id == id)) {
+        let best = found.remove(g);
+        found.insert(0, best);
+    }
+    Ok(SeriesMatch::Choose(found))
 }
 
 /// The tracker series a Browse series is: same name (folded), and for comics the run that started
@@ -515,20 +571,15 @@ impl App {
                     }
                 }
             }
-            Msg::PullFound(url, open, res) => {
+            Msg::PullFound(url, title, then, res) => {
                 self.pulls.resolving.remove(&url);
                 match res {
-                    Ok(Some(s)) if open => {
-                        self.db.set_source_link(&url, s.id);
-                        self.open_metron_series(ctx, s.id);
+                    Ok(SeriesMatch::Sure(s)) if then != Then::Relink => self.use_source_series(ctx, &url, then, &s),
+                    Ok(SeriesMatch::Sure(s)) => self.pulls.choosing = Some(Choosing { url, title, then, candidates: vec![(s, String::new())] }),
+                    Ok(SeriesMatch::Choose(c)) if c.is_empty() => {
+                        self.status = "Couldn't find that series on Metron/AniList. Try Pulls > Find.".into();
                     }
-                    Ok(Some(s)) => {
-                        self.db.set_source_link(&url, s.id);
-                        self.db.set_pull(s.id, true);
-                        self.ensure_series(ctx, s.id, false);
-                        self.status = format!("Pulled {}", s.label());
-                    }
-                    Ok(None) => self.status = "Couldn't find that series on Metron/AniList. Try Pulls > Find.".into(),
+                    Ok(SeriesMatch::Choose(candidates)) => self.pulls.choosing = Some(Choosing { url, title, then, candidates }),
                     Err(e) => self.status = e,
                 }
             }
@@ -1775,20 +1826,94 @@ impl App {
             }
             return;
         }
-        self.find_source_series(ctx, url, title, manga, false);
+        self.find_source_series(ctx, url, title, manga, Then::Pull);
+    }
+
+    /// Pick the tracker series of a Browse series again (its remembered match was wrong).
+    pub fn relink_source_series(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool) {
+        self.find_source_series(ctx, url, title, manga, Then::Relink);
+    }
+
+    /// Remember the match, then pull or open it.
+    fn use_source_series(&mut self, ctx: &egui::Context, url: &str, then: Then, s: &MSeries) {
+        let old = self.db.source_link(url);
+        self.db.set_source_link(url, s.id);
+        match then {
+            Then::Open => self.open_metron_series(ctx, s.id),
+            Then::Pull => {
+                self.db.set_pull(s.id, true);
+                self.ensure_series(ctx, s.id, false);
+                self.status = format!("Pulled {}", s.label());
+            }
+            Then::Relink => {
+                // A pull of the wrong series moves to the right one.
+                if let Some(old) = old.filter(|&o| o != s.id && self.db.pulls().iter().any(|p| p.0 == o)) {
+                    self.db.set_pull(old, false);
+                    self.db.set_pull(s.id, true);
+                    self.ensure_series(ctx, s.id, false);
+                }
+                self.status = format!("Linked to {}", s.label());
+            }
+        }
+    }
+
+    /// "Which series is this?": the candidates of an uncertain match, one row each.
+    pub fn choose_series_prompt(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.pulls.choosing.clone() else { return };
+        let width = (ctx.content_rect().width() - 48.0).min(520.0);
+        let height = (ctx.content_rect().height() - 160.0).clamp(160.0, 520.0);
+        let mut picked = None;
+        let modal = egui::Modal::new(egui::Id::NULL.with("choose_series")).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.heading("Which series is this?");
+            ui.label(egui::RichText::new(&c.title).weak());
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                for (i, (s, cover)) in c.candidates.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let (rect, thumb) = ui.allocate_exact_size(vec2(40.0, 60.0), Sense::click());
+                        self.paint_cover(ui, cover, rect);
+                        ui.vertical(|ui| {
+                            ui.strong(&s.name);
+                            let years = if s.year_began > 0 { s.year_began.to_string() } else { String::new() };
+                            let issues = if s.issue_count > 0 { format!("{} issues", s.issue_count) } else { String::new() };
+                            let line: Vec<&str> = [s.publisher.as_str(), years.as_str(), issues.as_str()].into_iter().filter(|x| !x.is_empty()).collect();
+                            ui.weak(line.join(" · "));
+                            ui.horizontal(|ui| {
+                                if ui.button("This one").clicked() || thumb.clicked() {
+                                    picked = Some(s.clone());
+                                }
+                                if i == 0 && c.candidates.len() > 1 {
+                                    ui.weak("Best guess");
+                                }
+                            });
+                        });
+                    });
+                    ui.separator();
+                }
+            });
+            ui.button("None of these").clicked()
+        });
+        if let Some(s) = picked {
+            self.pulls.choosing = None;
+            self.use_source_series(ctx, &c.url, c.then, &s);
+        } else if modal.inner || modal.should_close() {
+            self.pulls.choosing = None;
+            self.status = "Not linked. Pulls > Find searches Metron by any name.".into();
+        }
     }
 
     /// Open the Metron/AniList page of a Browse series without pulling it.
     pub fn open_source_series(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool) {
         match self.db.source_link(url) {
             Some(id) => self.open_metron_series(ctx, id),
-            None => self.find_source_series(ctx, url, title, manga, true),
+            None => self.find_source_series(ctx, url, title, manga, Then::Open),
         }
     }
 
     /// Look a Browse series up on Metron (comics) or AniList (manga) in the background; the match is remembered
     /// by URL, then pulled or opened.
-    fn find_source_series(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool, open: bool) {
+    fn find_source_series(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool, then: Then) {
         if !manga && self.metron_token.trim().is_empty() {
             self.status = "Add your Metron API token in Settings to see or pull comic series.".into();
             return;
@@ -1796,19 +1921,11 @@ impl App {
         if !self.pulls.resolving.insert(url.to_string()) {
             return;
         }
-        let (url, name, year, token) = (url.to_string(), crate::sources::series_name(title), crate::sources::title_year(title), self.token());
+        let (url, title, name, year, token) =
+            (url.to_string(), title.to_string(), crate::sources::series_name(title), crate::sources::title_year(title), self.token());
         self.spawn(ctx, move || {
-            if manga {
-                return Msg::PullFound(url, open, anilist::search_series(&name).map(|r| pick_series(&r, &name, year, true)));
-            }
-            let res = metron::search_series(&token, &name).map(|r| pick_series(&r, &name, year, false));
-            // Metron's name search is a substring match, so "Tales of X - Coastal Chaos" misses "Tales of X: Coastal Chaos"
-            // (or "X: Coastal Chaos"): search the subtitle and take a series whose name ends with it.
-            let res = match (res, subtitle(&name)) {
-                (Ok(None), Some(sub)) => metron::search_series(&token, sub).map(|r| pick_by_subtitle(&r, &name, sub, year)),
-                (res, _) => res,
-            };
-            Msg::PullFound(url, open, res)
+            let res = match_series(&token, &name, year, manga);
+            Msg::PullFound(url, title, then, res)
         });
     }
 
