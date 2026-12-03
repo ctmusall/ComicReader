@@ -39,7 +39,7 @@ fn detect_luma(luma: &[u8], w: usize, h: usize, rtl: bool) -> Vec<Rect> {
     let framed = border.iter().filter(|&&p| gutter(p) && !(40..=215).contains(&p)).count() * 2 >= border.len();
     let cut = Cut { luma, w, h, bg, white, black, framed, rtl };
     let mut out = Vec::new();
-    cut.split(0, 0, w, h, 0, &mut out);
+    cut.split(0, 0, w, h, 0, true, &mut out);
     if out.len() < 2 {
         return Vec::new();
     }
@@ -104,7 +104,10 @@ impl Cut<'_> {
         bands
     }
 
-    fn split(&self, x0: usize, y0: usize, x1: usize, y1: usize, depth: u32, out: &mut Vec<(usize, usize, usize, usize)>) {
+    /// `lines`: border-line cuts allowed (see `line_cuts`): only where no gutter was found above, since inside a panel
+    /// a long straight edge is art (a crosshair, a horizon, a logo).
+    #[allow(clippy::too_many_arguments)]
+    fn split(&self, x0: usize, y0: usize, x1: usize, y1: usize, depth: u32, lines: bool, out: &mut Vec<(usize, usize, usize, usize)>) {
         // Too small to be a panel: a caption scrap, a page number, noise.
         if x1 - x0 < self.w / 12 || y1 - y0 < self.h / 20 {
             return;
@@ -121,7 +124,7 @@ impl Cut<'_> {
                 let columns = parts.len() > 1 && parts[0].1 == parts[1].1;
                 let mut found = Vec::new();
                 for (a, b, c, d) in parts {
-                    self.split(a, b, c, d, depth + 1, &mut found);
+                    self.split(a, b, c, d, depth + 1, false, &mut found);
                 }
                 // Columns cut through crossing art aren't real columns (no row gutter reached across them): read their
                 // panels in rows, as the page lays them out. Clean columns keep column order (a tall panel beside two).
@@ -131,6 +134,17 @@ impl Cut<'_> {
                 out.extend(found);
                 return;
             }
+        }
+        // No gutters, but panels drawn edge to edge: cut along their straight border lines.
+        if lines
+            && (x1 - x0) * (y1 - y0) * 8 >= self.w * self.h
+            && depth < 8
+            && let Some(parts) = self.line_cuts(x0, y0, x1, y1)
+        {
+            for (a, b, c, d) in parts {
+                self.split(a, b, c, d, depth + 1, true, out);
+            }
+            return;
         }
         // One panel: trimmed to its content.
         let rows = Self::bands((y0..y1).map(|y| self.row_blank(y, x0, x1, 1)), y0, 2);
@@ -160,6 +174,54 @@ impl Cut<'_> {
         for (slot, k) in panels.iter_mut().zip(keyed) {
             *slot = k.2;
         }
+    }
+
+    /// The pieces a region splits into along border lines: rows where nearly every pixel is dark or sits on a sharp
+    /// change from the pixels above to those below (columns likewise, left/right). Lines near the region's edge are
+    /// its own frame, not a cut.
+    fn line_cuts(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> Option<Vec<(usize, usize, usize, usize)>> {
+        let edge = |a: u8, b: u8, at: u8| at < 40 || (a as i32 - b as i32).abs() > 40;
+        // Border lines are thin: a long run of "lines" is a gradient or texture. Cuts closer than `min` to the last one
+        // (or to the region's edge) would leave a sliver, not a panel.
+        let lines = |from: usize, to: usize, min: usize, len: usize, hit: &dyn Fn(usize, usize) -> bool| {
+            let mut cuts = vec![from];
+            let mut run = None;
+            for i in from + 2..to.saturating_sub(2) {
+                if (0..len).filter(|&j| hit(i, j)).count() * 100 >= len * 85 {
+                    run.get_or_insert(i);
+                    continue;
+                }
+                if let Some(s) = run.take()
+                    && i - s <= min / 4
+                    && (s + i) / 2 >= cuts[cuts.len() - 1] + min
+                    && (s + i) / 2 + min <= to
+                {
+                    cuts.push((s + i) / 2);
+                }
+            }
+            cuts.push(to);
+            cuts.windows(2).map(|p| (p[0], p[1])).collect::<Vec<_>>()
+        };
+        let l = self.luma;
+        let w = self.w;
+        let rows = lines(y0, y1, self.h / 8, x1 - x0, &|y, j| {
+            let x = x0 + j;
+            edge(l[(y - 2) * w + x], l[(y + 2) * w + x], l[y * w + x])
+        });
+        if rows.len() > 1 {
+            return Some(rows.into_iter().map(|(a, b)| (x0, a, x1, b)).collect());
+        }
+        let mut cols = lines(x0, x1, self.w / 5, y1 - y0, &|x, j| {
+            let y = y0 + j;
+            edge(l[y * w + x - 2], l[y * w + x + 2], l[y * w + x])
+        });
+        if cols.len() < 2 {
+            return None;
+        }
+        if self.rtl {
+            cols.reverse();
+        }
+        Some(cols.into_iter().map(|(a, b)| (a, y0, b, y1)).collect())
     }
 
     /// The pieces a region splits into across its gutters: rows top to bottom if it has horizontal gutters, else columns
@@ -240,6 +302,29 @@ mod tests {
         let tops: Vec<_> = found.iter().map(|r| ((r.center().x * 2.0) as u8, (r.min.y * 300.0) as u16 / 100)).collect();
         assert_eq!(tops, [(0, 0), (1, 0), (0, 1), (1, 1)], "{found:?}");
     }
+
+    #[test]
+    fn cuts_along_border_lines_without_gutters() {
+        // Art to the frame: a dark top panel and a light bottom one meeting at a black border line, the bottom one
+        // split by another line. No gutters anywhere.
+        let (w, h) = (200usize, 300usize);
+        let mut luma: Vec<u8> = (0..w * h).map(|i| if i / w < 120 { 90 } else { 190 } + ((i % w) * 7 + (i / w) * 3) as u8 % 20).collect();
+        for x in 0..w {
+            luma[119 * w + x] = 0;
+        }
+        for y in 120..h {
+            luma[y * w + 90] = 0;
+        }
+        // A thin black frame round the page, as printed.
+        for (i, p) in luma.iter_mut().enumerate() {
+            if i % w < 3 || i % w >= w - 3 || i / w < 3 || i / w >= h - 3 {
+                *p = 0;
+            }
+        }
+        let found = detect_luma(&luma, w, h, false);
+        let centers: Vec<_> = found.iter().map(|r| ((r.center().x * 2.0) as u8, (r.center().y * 2.0) as u8)).collect();
+        assert_eq!(centers, [(1, 0), (0, 1), (1, 1)], "{found:?}");
+    }
 }
 
 /// Draws detected panels onto real pages for eyeballing:
@@ -277,3 +362,4 @@ fn panels_on_real_pages() {
         image::imageops::thumbnail(&img, w / 2, h / 2).save(format!("{out}/p{i:02}.png")).unwrap();
     }
 }
+
