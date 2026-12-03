@@ -448,7 +448,8 @@ mod tests {
 }
 
 /// Draws detected panels onto real pages for eyeballing:
-/// `PP_PANELS_CBZ=<comic> PP_PANELS_OUT=<dir> cargo test --lib panels_on_real_pages -- --ignored`
+/// `PP_PANELS_CBZ=<comic> PP_PANELS_OUT=<dir> cargo test --lib panels_on_real_pages -- --ignored` (`PP_PANELS_FROM`: first page,
+/// `PP_PANELS_N`: page count, `PP_PANELS_RTL`: right-to-left order)
 #[cfg(test)]
 #[test]
 #[ignore]
@@ -456,10 +457,10 @@ fn panels_on_real_pages() {
     let (Ok(path), Ok(out)) = (std::env::var("PP_PANELS_CBZ"), std::env::var("PP_PANELS_OUT")) else { return };
     let mut book = crate::formats::Book::open(std::path::Path::new(&path)).unwrap();
     let from: usize = std::env::var("PP_PANELS_FROM").ok().and_then(|f| f.parse().ok()).unwrap_or(0);
-    for i in from..book.page_count().min(from + 14) {
+    for i in from..book.page_count().min(from + std::env::var("PP_PANELS_N").ok().and_then(|n| n.parse().ok()).unwrap_or(14)) {
         let mut img = book.page(i, 1200).unwrap();
         let (w, h) = img.dimensions();
-        let found = detect(&img, false);
+        let found = detect(&img, std::env::var("PP_PANELS_RTL").is_ok());
         for (n, r) in found.iter().enumerate() {
             let (x0, y0) = ((r.min.x * w as f32) as u32, (r.min.y * h as f32) as u32);
             let (x1, y1) = (((r.max.x * w as f32) as u32).min(w - 1), ((r.max.y * h as f32) as u32).min(h - 1));
