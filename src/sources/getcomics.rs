@@ -143,7 +143,7 @@ fn to_listing(p: &Post) -> Listing {
 }
 
 /// "Batman – Bad Seeds #2 (2026)" -> ("Batman – Bad Seeds", "2"). Packs keep their whole title.
-pub(super) fn split_title(title: &str) -> (String, String) {
+pub(crate) fn split_title(title: &str) -> (String, String) {
     if let Some((series, rest)) = title.rsplit_once(" #") {
         let number: String = rest.chars().take_while(|c| !c.is_whitespace() && *c != '(').collect();
         return (series.trim().to_string(), number);

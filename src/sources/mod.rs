@@ -82,7 +82,7 @@ pub fn all() -> Vec<&'static dyn Source> {
     vec![&getcomics::GetComics, &weebcentral::WeebCentral, &metron_src::Metron]
 }
 
-pub(crate) use getcomics::norm_series;
+pub(crate) use getcomics::{norm_series, split_title};
 
 /// Year in a post title: "Batman #2 (2026)" -> 2026.
 pub fn title_year(title: &str) -> Option<i64> {

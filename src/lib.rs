@@ -182,6 +182,10 @@ enum Msg {
     Found(Box<metron::MIssue>, bool, Result<Option<SeriesInfo>, String>),
     /// Books found on a network folder (URLs).
     RemoteListed(Result<Vec<String>, String>),
+    /// Books found in the library folder by a background scan.
+    LocalListed(Vec<PathBuf>),
+    /// The post behind a Browse card's "Download".
+    BrowseDownload(Result<SeriesInfo, String>),
     /// A network comic being copied: (comic id, bytes done, total).
     RemoteProgress(i64, u64, u64),
     /// A network comic copied and scanned: (comic id, downloaded for offline? else cached for reading, scan).
@@ -248,6 +252,8 @@ pub struct App {
     /// Views left, most recent last, for the Back key (Android Back, mouse back button).
     history: Vec<View>,
     last_view: View,
+    /// A background library-folder scan is running.
+    scanning: bool,
     /// Last view + open comic written to settings, restored on the next launch.
     saved_state: String,
     reader: Option<Reader>,
@@ -328,6 +334,7 @@ impl App {
             view: View::Library,
             history: Vec::new(),
             last_view: View::Library,
+            scanning: false,
             saved_state: String::new(),
             reader: None,
             tx,
@@ -389,6 +396,7 @@ impl App {
         } else {
             app.restore_state(ctx);
         }
+        app.background_scan(ctx);
         app
     }
 
@@ -558,6 +566,14 @@ impl App {
                 }
                 Msg::RemoteListed(Ok(urls)) => self.import_paths(urls.into_iter().map(PathBuf::from).collect(), ctx),
                 Msg::RemoteListed(Err(e)) => self.status = e,
+                Msg::BrowseDownload(res) => self.browse_download(res),
+                Msg::LocalListed(paths) => {
+                    self.scanning = false;
+                    let new: Vec<PathBuf> = paths.into_iter().filter(|p| !self.db.has_path(&p.to_string_lossy())).collect();
+                    if !new.is_empty() {
+                        self.import_paths(new, ctx);
+                    }
+                }
                 Msg::RemoteProgress(id, done, total) => {
                     let title = self.comics.iter().find(|c| c.id == id).map(Comic::display_title).unwrap_or_default();
                     let mb = |b: u64| b as f64 / 1048576.0;
@@ -581,6 +597,20 @@ impl App {
     fn load_remote_folders(&mut self) {
         self.remote_folders = self.db.remote_folders();
         remote::set_folders(self.remote_folders.clone());
+    }
+
+    /// Quietly look for books added to the library folder outside the app (or removed from the library but kept
+    /// on disk), so the library and pulls match what is on the device.
+    fn background_scan(&mut self, ctx: &egui::Context) {
+        if self.scanning || self.importing {
+            return;
+        }
+        self.scanning = true;
+        let (dir, tx, ctx) = (self.lib_dir.clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::LocalListed(import::find_books(&dir)));
+            ctx.request_repaint();
+        });
     }
 
     /// Library folder and every network folder.
@@ -1432,6 +1462,9 @@ impl eframe::App for App {
                 self.history.remove(0);
             }
             self.last_view = self.view;
+            if matches!(self.view, View::Library | View::Pulls | View::MetronSeries(_) | View::Browse | View::Series) {
+                self.background_scan(ui.ctx());
+            }
         }
 
         if self.view == View::Reader
