@@ -19,9 +19,16 @@ pub struct Owned {
     by_series_num: HashMap<(i64, String), (i64, bool)>,
 }
 
+/// The "comic" of an issue owned outside the library or marked read by hand: there is no file to open.
+pub const NO_FILE: i64 = 0;
+
 impl Owned {
-    pub fn build(comics: &[Comic]) -> Owned {
+    /// From library comics, then issues marked owned/read by hand (`marked`: issue id, read) that have no comic.
+    pub fn build(comics: &[Comic], marked: &[(i64, bool)]) -> Owned {
         let mut o = Owned::default();
+        for &(id, read) in marked {
+            o.by_issue.insert(id, (NO_FILE, read));
+        }
         for c in comics {
             if let Some(id) = c.metron_issue_id {
                 o.by_issue.insert(id, (c.id, c.read));
@@ -191,6 +198,10 @@ enum Act {
     Auto(i64, bool),
     /// Add a Metron series to the library without comics (true), or take it back out.
     Shelve(i64, bool),
+    /// Mark an issue owned outside the library and/or read: (issue, owned, read), None leaves it.
+    MarkIssue(i64, Option<bool>, Option<bool>),
+    /// A library comic's read state.
+    ComicRead(i64, bool),
     Want(i64, bool),
     Download(MIssue),
     /// The user has the file already: pick it and link it to this issue.
@@ -700,6 +711,17 @@ impl App {
                 }
                 Act::Auto(id, on) => self.db.set_pull_auto(id, on),
                 Act::Shelve(id, true) => self.shelve(id),
+                Act::MarkIssue(id, owned, read) => {
+                    let mut m = self.db.mark("issue", id);
+                    m.owned = owned.unwrap_or(m.owned);
+                    m.read = read.unwrap_or(m.read);
+                    self.db.set_mark("issue", id, &m);
+                    self.comics_dirty = true;
+                }
+                Act::ComicRead(comic, read) => {
+                    self.db.set_read(comic, read);
+                    self.comics_dirty = true;
+                }
                 Act::Shelve(id, false) => {
                     self.db.unshelve_series(id);
                     self.comics_dirty = true;
@@ -1285,7 +1307,7 @@ impl App {
     ) {
         let owned = self.owned.get(is);
         if let Some((comic, _)) = owned {
-            if ui.button("Read").clicked() {
+            if comic != NO_FILE && ui.button("Read").clicked() {
                 acts.push(Act::Read(comic));
                 ui.close();
             }
@@ -1435,7 +1457,7 @@ impl App {
                     self.paint_cover(ui, &is.image, rect);
                     match self.owned.get(is) {
                         Some((comic, _)) => {
-                            if ui.button("Read").clicked() {
+                            if comic != NO_FILE && ui.button("Read").clicked() {
                                 acts.push(Act::Read(comic));
                             }
                         }
@@ -1615,7 +1637,7 @@ impl App {
                                 let owned = self.owned.get(&sel);
                                 match owned {
                                     Some((comic, _)) => {
-                                        if ui.button("Read").clicked() {
+                                        if comic != NO_FILE && ui.button("Read").clicked() {
                                             acts.push(Act::Read(comic));
                                         }
                                     }
@@ -1644,6 +1666,26 @@ impl App {
                             if let Some(r) = stars(ui, self.db.mark("issue", sel.id).rating) {
                                 acts.push(Act::Rate("issue", sel.id, r));
                             }
+                            // Owned / read by hand. A library comic is owned already; its read state is the comic's.
+                            ui.horizontal(|ui| {
+                                let m = self.db.mark("issue", sel.id);
+                                match self.owned.get(&sel) {
+                                    Some((comic, read)) if comic != NO_FILE => {
+                                        ui.weak("In your library");
+                                        if ui.selectable_label(read, "Read").clicked() {
+                                            acts.push(Act::ComicRead(comic, !read));
+                                        }
+                                    }
+                                    _ => {
+                                        if ui.selectable_label(m.owned, "Owned").on_hover_text("You have it outside this library (paper, another app)").clicked() {
+                                            acts.push(Act::MarkIssue(sel.id, Some(!m.owned), None));
+                                        }
+                                        if ui.selectable_label(m.read, "Read").clicked() {
+                                            acts.push(Act::MarkIssue(sel.id, None, Some(!m.read)));
+                                        }
+                                    }
+                                }
+                            });
                             egui::ScrollArea::vertical().id_salt("sel_issue").max_height(220.0).show(ui, |ui| {
                                 self.credits_ui(ui, sel.id, true);
                                 ui.add_space(4.0);
@@ -1719,7 +1761,7 @@ impl App {
                             ui.set_min_width(100.0);
                             match owned {
                                 Some((comic, _)) => {
-                                    if ui.button("Read").clicked() {
+                                    if comic != NO_FILE && ui.button("Read").clicked() {
                                         acts.push(Act::Read(comic));
                                     }
                                 }
@@ -2000,12 +2042,13 @@ mod tests {
             Comic { id: 1, number: "001".into(), series_metron_id: Some(7), ..Default::default() },
             Comic { id: 2, read: true, metron_issue_id: Some(99), ..Default::default() },
         ];
-        let o = Owned::build(&comics);
+        let o = Owned::build(&comics, &[(77, true)]);
         let issue = |id, series_id, number: &str| MIssue { id, series_id, number: number.into(), ..Default::default() };
         assert_eq!(o.get(&issue(5, 7, "1")), Some((1, false)), "same number in linked series");
         assert_eq!(o.get(&issue(99, 3, "4")), Some((2, true)), "direct link");
         assert_eq!(o.get(&issue(6, 7, "2")), None);
         assert_eq!(o.get(&issue(5, 8, "1")), None, "other series");
+        assert_eq!(o.get(&issue(77, 9, "3")), Some((NO_FILE, true)), "marked read by hand, no file");
     }
 
     #[test]

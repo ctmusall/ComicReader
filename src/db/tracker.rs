@@ -10,6 +10,10 @@ pub struct Mark {
     pub rating: u8,
     pub note: String,
     pub want: bool,
+    /// Owned outside the library (a paper copy, another app); issues only.
+    pub owned: bool,
+    /// Read, marked by hand; issues only (library comics keep their own read state).
+    pub read: bool,
 }
 
 /// One entry of a custom list: `kind` is "comic" (local comic id) or "issue" (Metron issue id).
@@ -208,8 +212,8 @@ impl Db {
 
     pub fn mark(&self, kind: &str, reference: i64) -> Mark {
         self.0
-            .query_row("SELECT rating, note, want FROM marks WHERE kind=? AND ref=?", params![kind, reference], |r| {
-                Ok(Mark { rating: r.get::<_, i64>(0)?.clamp(0, 5) as u8, note: r.get(1)?, want: r.get(2)? })
+            .query_row("SELECT rating, note, want, owned, read FROM marks WHERE kind=? AND ref=?", params![kind, reference], |r| {
+                Ok(Mark { rating: r.get::<_, i64>(0)?.clamp(0, 5) as u8, note: r.get(1)?, want: r.get(2)?, owned: r.get(3)?, read: r.get(4)? })
             })
             .optional()
             .ok()
@@ -222,10 +226,15 @@ impl Db {
             self.0.execute("DELETE FROM marks WHERE kind=? AND ref=?", params![kind, reference])
         } else {
             self.0.execute(
-                "INSERT OR REPLACE INTO marks(kind, ref, rating, note, want) VALUES (?,?,?,?,?)",
-                params![kind, reference, m.rating, m.note, m.want],
+                "INSERT OR REPLACE INTO marks(kind, ref, rating, note, want, owned, read) VALUES (?,?,?,?,?,?,?)",
+                params![kind, reference, m.rating, m.note, m.want, m.owned, m.read],
             )
         };
+    }
+
+    /// Metron issues marked owned or read by hand: (issue id, read).
+    pub fn marked_issues(&self) -> Vec<(i64, bool)> {
+        self.query("SELECT ref, read FROM marks WHERE kind='issue' AND (owned=1 OR read=1)", [], |r| Ok((r.get(0)?, r.get(1)?)))
     }
 
     /// Ids of wanted Metron issues.
@@ -452,10 +461,11 @@ mod tests {
     #[test]
     fn marks_round_trip_and_clear() {
         let db = Db::memory().unwrap();
-        let m = Mark { rating: 4, note: "great".into(), want: true };
+        let m = Mark { rating: 4, note: "great".into(), want: true, owned: true, read: false };
         db.set_mark("issue", 5, &m);
         assert_eq!(db.mark("issue", 5), m);
         assert_eq!(db.wanted(), vec![5]);
+        assert_eq!(db.marked_issues(), vec![(5, false)], "owned by hand");
         db.set_mark("issue", 5, &Mark::default());
         assert!(db.wanted().is_empty());
     }

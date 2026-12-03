@@ -213,7 +213,7 @@ impl App {
                                 Some(is) => {
                                     match self.owned.get(&is) {
                                         Some((comic, read)) => {
-                                            if ui.button("Read").clicked() {
+                                            if comic != crate::pulls::NO_FILE && ui.button("Read").clicked() {
                                                 acts.push(Act::ReadComic(comic));
                                             }
                                             if ui.link(is.label()).clicked() {
