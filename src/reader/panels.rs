@@ -52,6 +52,8 @@ fn detect_luma(luma: &[u8], w: usize, h: usize, rtl: bool) -> Vec<Rect> {
 enum Pass {
     /// Horizontal/vertical gutters; up to this percentage of a gutter line may be art.
     Straight(usize),
+    /// Gutters that art crosses on one side only (see `open_cuts`).
+    Open,
     /// Border lines between panels drawn edge to edge (see `line_cuts`).
     Lines,
     /// Slanted gutters (see `tilted`).
@@ -154,9 +156,9 @@ impl Cut<'_> {
         let big = self.framed && (x1 - x0) * (y1 - y0) * 6 >= self.w * self.h;
         // Slants only on light gutters: on black-gutter pages a slanted line finds "gutters" through dark night skies.
         let passes: &[Pass] = if big && self.bg < 128 {
-            &[Pass::Straight(1), Pass::Straight(8), Pass::Straight(20), Pass::Lines]
+            &[Pass::Straight(1), Pass::Straight(8), Pass::Straight(20), Pass::Lines, Pass::Open]
         } else if big {
-            &[Pass::Straight(1), Pass::Straight(8), Pass::Straight(20), Pass::Lines, Pass::Tilted(1), Pass::Tilted(8), Pass::Tilted(20)]
+            &[Pass::Straight(1), Pass::Straight(8), Pass::Straight(20), Pass::Lines, Pass::Tilted(1), Pass::Tilted(8), Pass::Tilted(20), Pass::Open]
         } else {
             &[Pass::Straight(1), Pass::Lines]
         };
@@ -171,16 +173,24 @@ impl Cut<'_> {
                     (1, self.line_cuts(x0, y0, x1, y1).map(|parts| (parts.into_iter().map(|b| (b, planes.to_vec())).collect(), false)))
                 }
                 Pass::Lines => continue,
+                Pass::Open => (100, self.open_cuts((x0, y0, x1, y1), planes)),
             };
             // The loosest cut must leave real panels, not slivers (a title box on an ad, a caption).
             // Slanted cuts too: a slight tilt finds thin "gutters" in lettering and spray.
-            let loose = ink > 8 || matches!(pass, Pass::Tilted(_));
+            let loose = ink > 8 || matches!(pass, Pass::Tilted(_) | Pass::Open);
             let sizable = |p: &Part| !loose || (p.0.2 - p.0.0 >= self.w / 5 && p.0.3 - p.0.1 >= self.h / 8);
             let Some((parts, columns)) = cut.filter(|c| c.0.iter().all(sizable)) else { continue };
             let mut found = Vec::new();
             for (bounds, planes) in parts {
                 // Border lines only where no gutter was found above.
                 self.split(bounds, &planes, depth + 1, matches!(pass, Pass::Lines), &mut found);
+            }
+            // Beside panels cut free of crossing art lie scraps of that art (a shoulder, a sleeve): not panels.
+            if matches!(pass, Pass::Open) {
+                let scraps = found.iter().filter(|p| p.2 - p.0 < self.w / 6 || p.3 - p.1 < self.h / 10).count();
+                if found.len() - scraps >= 2 {
+                    found.retain(|p| p.2 - p.0 >= self.w / 6 && p.3 - p.1 >= self.h / 10);
+                }
             }
             // A guess (border lines, slants) that leaves one panel or none was wrong: try the next.
             if found.len() < 2 && !matches!(pass, Pass::Straight(_)) {
@@ -280,6 +290,49 @@ impl Cut<'_> {
             cols.reverse();
         }
         Some(cols.into_iter().map(|(a, b)| (a, y0, b, y1)).collect())
+    }
+
+    /// Gutters that art (a figure standing in front of two panels) crosses at one end: thin runs of lines that are
+    /// gutter from one side of the region for at least half its width (rows; columns likewise from the top or bottom).
+    /// A panel's white inside doesn't count: its frame stops the run, and white sky is thicker than a gutter.
+    fn open_cuts(&self, (x0, y0, x1, y1): Bounds, planes: &[Plane]) -> Option<(Vec<Part>, bool)> {
+        let gutter = |p: u8| (p as i32 - self.bg).abs() < 40 || (self.white && p > 215) || (self.black && p < 40);
+        let open = |line: &mut dyn Iterator<Item = u8>, len: usize| {
+            let px: Vec<u8> = line.collect();
+            let from_start = px.iter().take_while(|&&p| gutter(p)).count();
+            let from_end = px.iter().rev().take_while(|&&p| gutter(p)).count();
+            from_start.max(from_end) * 2 >= len
+        };
+        // Runs of open lines between `min` and `max` thick, away from the region's ends: cut through their middle.
+        let pieces = |flags: Vec<bool>, start: usize, min: usize, max: usize| {
+            let mut cuts = vec![start];
+            let mut i = 0;
+            while i < flags.len() {
+                let run = flags[i..].iter().take_while(|&&f| f).count();
+                if run >= min && run <= max && i > 0 && i + run < flags.len() {
+                    cuts.push(start + i + run / 2);
+                }
+                i += run.max(1);
+            }
+            cuts.push(start + flags.len());
+            cuts.windows(2).map(|c| (c[0], c[1])).collect::<Vec<_>>()
+        };
+        let l = self.luma;
+        let w = self.w;
+        let rows: Vec<bool> = (y0..y1).map(|y| open(&mut (x0..x1).filter(|&x| Self::inside(planes, x, y)).map(|x| l[y * w + x]), x1 - x0)).collect();
+        let rows = pieces(rows, y0, (self.h / 250).max(2), self.h / 25);
+        if rows.len() > 1 {
+            return Some((rows.into_iter().map(|(a, b)| ((x0, a, x1, b), planes.to_vec())).collect(), false));
+        }
+        let cols: Vec<bool> = (x0..x1).map(|x| open(&mut (y0..y1).filter(|&y| Self::inside(planes, x, y)).map(|y| l[y * w + x]), y1 - y0)).collect();
+        let mut cols = pieces(cols, x0, (self.w / 250).max(2), self.w / 25);
+        if cols.len() < 2 {
+            return None;
+        }
+        if self.rtl {
+            cols.reverse();
+        }
+        Some((cols.into_iter().map(|(a, b)| ((a, y0, b, y1), planes.to_vec())).collect(), true))
     }
 
     /// The pieces a region splits into across its gutters: rows top to bottom if it has horizontal gutters, else columns
@@ -444,6 +497,28 @@ mod tests {
         let found = detect_luma(&luma, w, h, false);
         let centers: Vec<_> = found.iter().map(|r| ((r.center().x * 2.0) as u8, (r.center().y * 2.0) as u8)).collect();
         assert_eq!(centers, [(1, 0), (0, 1), (1, 1)], "{found:?}");
+    }
+
+    #[test]
+    fn cuts_gutters_that_art_crosses_on_one_side() {
+        // White page, two framed panels stacked; a figure on the right stands in front of both, across the gutter.
+        let (w, h) = (200usize, 300usize);
+        let mut luma = vec![255u8; w * h];
+        for (y0, y1) in [(10, 140), (150, 290)] {
+            for y in y0..y1 {
+                for x in 10..190 {
+                    luma[y * w + x] = if y < y0 + 2 || y >= y1 - 2 || x < 12 || x >= 188 { 0 } else { 150 };
+                }
+            }
+        }
+        for y in 60..240 {
+            for x in 140..196 {
+                luma[y * w + x] = 60;
+            }
+        }
+        let found = detect_luma(&luma, w, h, false);
+        let centers: Vec<_> = found.iter().map(|r| ((r.center().x * 2.0) as u8, (r.center().y * 2.0) as u8)).collect();
+        assert_eq!(centers, [(1, 0), (1, 1)], "{found:?}");
     }
 }
 
