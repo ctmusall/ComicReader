@@ -510,10 +510,12 @@ impl Reader {
 
     // ---- panel by panel ------------------------------------------------------------------
 
-    /// Panels of the current page in reading order; the whole page when none were found (or not decoded yet).
+    /// Panels of the current page in reading order, then the whole page once more before the page turns; just the
+    /// whole page when none were found (or not decoded yet).
     fn page_panels(&self) -> Vec<Rect> {
-        let found = self.panels.get(&self.page).map(|p| p[self.settings.rtl as usize].clone()).unwrap_or_default();
-        if found.is_empty() { vec![WHOLE_PAGE] } else { found }
+        let mut found = self.panels.get(&self.page).map(|p| p[self.settings.rtl as usize].clone()).unwrap_or_default();
+        found.push(WHOLE_PAGE);
+        found
     }
 
     /// The part of the page panel view shows now, mid-animation included.
@@ -561,7 +563,8 @@ impl Reader {
         let aspect = self.aspect(self.page);
         let h = avail.height().min(avail.width() / aspect);
         let base = vec2(h * aspect, h);
-        self.zoom = (avail.width() / (r.width() * base.x)).min(avail.height() / (r.height() * base.y)).clamp(1.0, 6.0);
+        // At most 3x: a tiny panel blown up to fill the screen loses its place on the page and reads as a jump.
+        self.zoom = (avail.width() / (r.width() * base.x)).min(avail.height() / (r.height() * base.y)).clamp(1.0, 3.0);
         self.pan = (r.center().to_vec2() - vec2(0.5, 0.5)) * base * self.zoom;
         self.panel_set = Some((self.zoom, self.pan));
         if self.panel_from.is_some_and(|(t0, _)| (now - t0) as f32 >= PANEL_SECS) {

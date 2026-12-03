@@ -29,7 +29,10 @@ fn detect_luma(luma: &[u8], w: usize, h: usize, rtl: bool) -> Vec<Rect> {
     }
     let (n, sum) = buckets.into_iter().max_by_key(|b| b.0).unwrap_or_default();
     let bg = (sum / n.max(1)) as i32;
-    let cut = Cut { luma, w, h, bg, rtl };
+    // Pages that mix white and black gutters show both along their border.
+    let share = |f: fn(u8) -> bool| border.iter().filter(|&&p| f(p)).count() * 10 >= border.len();
+    let (white, black) = (share(|p| p > 215), share(|p| p < 40));
+    let cut = Cut { luma, w, h, bg, white, black, rtl };
     let mut out = Vec::new();
     cut.split(0, 0, w, h, 0, &mut out);
     if out.len() < 2 {
@@ -45,21 +48,26 @@ struct Cut<'a> {
     w: usize,
     h: usize,
     bg: i32,
+    /// White / black also count as gutter (each covers a tenth of the border or more).
+    white: bool,
+    black: bool,
     rtl: bool,
 }
 
 impl Cut<'_> {
-    fn is_bg(&self, x: usize, y: usize) -> bool {
-        (self.luma[y * self.w + x] as i32 - self.bg).abs() < 40
+    /// A line of pixels is gutter when almost all of it (a speck of ink doesn't count) is the page's gutter colour, or
+    /// white or black on pages that mix them.
+    fn blank(&self, pixels: impl Iterator<Item = u8> + Clone, len: usize) -> bool {
+        let most = |f: &dyn Fn(i32) -> bool| pixels.clone().filter(|&p| !f(p as i32)).count() * 100 <= len;
+        most(&|p| (p - self.bg).abs() < 40) || (self.white && most(&|p| p > 215)) || (self.black && most(&|p| p < 40))
     }
 
-    /// Row `y` between x0..x1 is gutter: almost every pixel is background (a speck of ink doesn't count).
     fn row_blank(&self, y: usize, x0: usize, x1: usize) -> bool {
-        (x0..x1).filter(|&x| !self.is_bg(x, y)).count() * 100 <= (x1 - x0)
+        self.blank(self.luma[y * self.w + x0..y * self.w + x1].iter().copied(), x1 - x0)
     }
 
     fn col_blank(&self, x: usize, y0: usize, y1: usize) -> bool {
-        (y0..y1).filter(|&y| !self.is_bg(x, y)).count() * 100 <= (y1 - y0)
+        self.blank((y0..y1).map(|y| self.luma[y * self.w + x]), y1 - y0)
     }
 
     /// Runs of non-gutter lines between gutters at least `min_gap` thick: the bands a region splits into.
@@ -131,13 +139,13 @@ mod tests {
 
     #[test]
     fn finds_a_two_by_two_grid_in_reading_order() {
-        // White page, four black panels with white gutters.
+        // White page, four panels of textured art (mid-tones, like real pages) with white gutters.
         let (w, h) = (200usize, 300usize);
         let mut luma = vec![255u8; w * h];
         for (px, py) in [(10, 10), (105, 10), (10, 155), (105, 155)] {
             for y in py..py + 135 {
                 for x in px..px + 85 {
-                    luma[y * w + x] = 0;
+                    luma[y * w + x] = (60 + (x * 7 + y * 3) % 120) as u8;
                 }
             }
         }
@@ -148,6 +156,16 @@ mod tests {
         let mut lined = luma.clone();
         lined[..w * 3].fill(0);
         assert_eq!(detect_luma(&lined, w, h, false).len(), 4, "edge line");
+        // White margins and gutters on the top half, black on the bottom half (a scene fading to night).
+        let mut mixed: Vec<u8> = (0..w * h).map(|i| if i / w < 150 { 255 } else { 0 }).collect();
+        for (px, py) in [(10, 10), (105, 10), (10, 160), (105, 160)] {
+            for y in py..py + 130 {
+                for x in px..px + 85 {
+                    mixed[y * w + x] = (60 + (x * 7 + y * 3) % 120) as u8;
+                }
+            }
+        }
+        assert_eq!(detect_luma(&mixed, w, h, false).len(), 4, "white and black gutters on one page");
         // Full-bleed art: no gutters, so no panels (the reader shows the whole page).
         let art: Vec<u8> = (0..w * h).map(|i| ((i % w) * 7 + (i / w) * 13) as u8).collect();
         assert!(detect_luma(&art, w, h, false).is_empty());
@@ -162,7 +180,8 @@ mod tests {
 fn panels_on_real_pages() {
     let (Ok(path), Ok(out)) = (std::env::var("PP_PANELS_CBZ"), std::env::var("PP_PANELS_OUT")) else { return };
     let mut book = crate::formats::Book::open(std::path::Path::new(&path)).unwrap();
-    for i in 0..book.page_count().min(14) {
+    let from: usize = std::env::var("PP_PANELS_FROM").ok().and_then(|f| f.parse().ok()).unwrap_or(0);
+    for i in from..book.page_count().min(from + 14) {
         let mut img = book.page(i, 1200).unwrap();
         let (w, h) = img.dimensions();
         let found = detect(&img, false);
