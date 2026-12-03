@@ -304,11 +304,11 @@ impl App {
                                 }
                                 match (c.series_metron_id, c.series_id) {
                                     (Some(m), _) => {
-                                        if ui.button("Series info").clicked() {
+                                        if ui.button("Series").clicked() {
                                             actions.push(Action::SeriesInfo(m));
                                         }
                                         let pulled = self.db.pulls().iter().any(|p| p.0 == m);
-                                        if ui.selectable_label(pulled, if pulled { "Pulled" } else { "Pull this series" }).clicked() {
+                                        if ui.selectable_label(pulled, if pulled { "Pulled" } else { "Pull" }).clicked() {
                                             actions.push(Action::Pull(m, !pulled));
                                         }
                                     }
@@ -614,7 +614,7 @@ impl App {
                             let unread = members.iter().filter(|&&i| !self.comics[i].read).count();
                             let sub = if members.is_empty() { "Nothing downloaded".to_string() } else { format!("{} · {unread} unread", members.len()) };
                             let card = widgets::Card { title: name, subtitle: &sub, series: true, stacked: true, ..Default::default() };
-                            let (resp, _) = widgets::cover_card(ui, tex.as_ref(), &card);
+                            let (resp, ..) = widgets::cover_card(ui, tex.as_ref(), &card);
                             if resp.on_hover_text(name).clicked() {
                                 clicked = Some(name.clone());
                             }
@@ -671,12 +671,12 @@ impl App {
         let title = c.display_title();
         let card = widgets::Card {
             title: &title,
-            status: c.streamed().then_some(("🖧", theme::ON_NETWORK)),
+            status: c.streamed().then_some(("On network", theme::ON_NETWORK)),
             read: c.read,
             progress: (!c.read && c.last_page > 0 && c.page_count > 0).then(|| (c.last_page + 1) as f32 / c.page_count as f32),
             ..Default::default()
         };
-        let (resp, _) = widgets::cover_card(ui, tex.as_ref(), &card);
+        let (resp, ..) = widgets::cover_card(ui, tex.as_ref(), &card);
         if !ui.is_rect_visible(resp.rect) {
             return;
         }
@@ -988,7 +988,7 @@ fn action_buttons(ui: &mut egui::Ui, c: &Comic, lists: &[(i64, String, i64)], ac
     }
     clicked(ui, "Edit metadata", Action::Edit(c.id));
     match (c.series_metron_id, c.series_id) {
-        (Some(m), _) => clicked(ui, "Series info", Action::SeriesInfo(m)),
+        (Some(m), _) => clicked(ui, "Series", Action::SeriesInfo(m)),
         (None, Some(local)) => clicked(ui, "Link series to Metron", Action::Link(local, c.series.clone())),
         _ => {}
     }

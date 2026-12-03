@@ -15,6 +15,7 @@ mod reader;
 mod remote;
 mod sortbar;
 mod sources;
+mod status;
 mod theme;
 mod widgets;
 
@@ -56,7 +57,7 @@ pub fn keep_focus_visible(ui: &egui::Ui) {
 }
 
 /// The collapsed side rail has no room for the status line: show a new status over the bottom of the page for a
-/// few seconds instead, so actions like "+ Pull" visibly answer.
+/// few seconds instead, so actions like "Pull" visibly answer.
 fn status_toast(ctx: &egui::Context, status: &str) {
     let id = egui::Id::NULL.with("status_toast");
     let now = ctx.input(|i| i.time);
@@ -202,8 +203,8 @@ enum Msg {
     RemoteListed(Result<Vec<String>, String>),
     /// Books found in the library folder by a background scan.
     LocalListed(Vec<PathBuf>),
-    /// The post behind a Browse card's "Download".
-    BrowseDownload(Result<SeriesInfo, String>),
+    /// The post behind a Browse card's "Download": (card URL, post).
+    BrowseDownload(String, Result<SeriesInfo, String>),
     /// A network comic being copied: (comic id, bytes done, total).
     RemoteProgress(i64, u64, u64),
     /// A network comic copied and scanned: (comic id, downloaded for offline? else cached for reading, scan).
@@ -315,7 +316,7 @@ pub struct App {
     auto_wanted: bool,
     /// `ctx.input().time` of the next automatic pull check.
     auto_next: f64,
-    owned: pulls::Owned,
+    matcher: status::Matcher,
     pulls: pulls::PullsState,
     lists: lists::ListsState,
     dl_view: downloads::DownloadsView,
@@ -381,7 +382,7 @@ impl App {
             auto_download: true,
             auto_wanted: true,
             auto_next: 5.0, // first check shortly after start-up
-            owned: Default::default(),
+            matcher: Default::default(),
             pulls: Default::default(),
             lists: Default::default(),
             dl_view: Default::default(),
@@ -473,7 +474,7 @@ impl App {
             Ok(c) => self.comics = c,
             Err(e) => self.status = format!("Database error: {e}"),
         }
-        self.owned = pulls::Owned::build(&self.comics, &self.db.marked_issues());
+        self.matcher = status::Matcher::build(&self.comics, &self.db.marked_issues());
         self.shelved = self.db.shelved_series();
         self.comics_dirty = false;
     }
@@ -589,7 +590,7 @@ impl App {
                 }
                 Msg::RemoteListed(Ok(urls)) => self.import_paths(urls.into_iter().map(PathBuf::from).collect(), ctx),
                 Msg::RemoteListed(Err(e)) => self.status = e,
-                Msg::BrowseDownload(res) => self.browse_download(res),
+                Msg::BrowseDownload(url, res) => self.browse_download(url, res),
                 Msg::LocalListed(paths) => {
                     self.scanning = false;
                     let new: Vec<PathBuf> = paths.into_iter().filter(|p| !self.db.has_path(&p.to_string_lossy())).collect();

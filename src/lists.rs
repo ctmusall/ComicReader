@@ -1,5 +1,8 @@
 //! Custom lists (reading orders, favourites…) of local comics and Metron issues.
 
+use crate::metron::MIssue;
+use crate::status::{FileStatus, ReadStatus, Status};
+use crate::widgets::Next;
 use crate::{theme, widgets, App};
 
 /// Choice from an "Add to list" menu.
@@ -49,6 +52,9 @@ enum Act {
     Remove(i64),
     ReadComic(i64),
     OpenSeries(i64),
+    Download(MIssue),
+    Cancel(i64),
+    Want(i64, bool),
 }
 
 impl App {
@@ -173,30 +179,37 @@ impl App {
                 widgets::empty_state(ui, "Empty list", "Add comics with “Add to list” from the Library, Pulls or a series page.", &[]);
             }
             let mut loads = 0;
+            let wanted: Vec<i64> = self.db.wanted();
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 for (n, it) in items.iter().enumerate() {
-                    // Title, status, what Read opens, and the series the title opens.
-                    let (title, chip, subtitle, read, series) = match it.kind.as_str() {
+                    // Title, status, the tracker issue, and the series the title opens.
+                    let (title, st, issue, series) = match it.kind.as_str() {
                         "comic" => match self.comics.iter().find(|c| c.id == it.reference) {
-                            Some(c) => (c.display_title(), if c.read { ("Read", theme::TEXT) } else { ("In library", theme::ON_DEVICE) }, String::new(), Some(c.id), None),
-                            None => (String::new(), ("Removed from library", theme::WEAK), String::new(), None, None),
+                            Some(c) => {
+                                let file = if c.streamed() { FileStatus::OnNetwork } else { FileStatus::OnDevice };
+                                (c.display_title(), Some(Status { file, read: crate::status::read_status(c), comic: Some(c.id) }), None, None)
+                            }
+                            None => (String::new(), None, None, None),
                         },
                         _ => match self.db.issue(it.reference) {
-                            Some(is) => match self.owned.get(&is) {
-                                Some((comic, read)) => (
-                                    is.label(),
-                                    if read { ("Read", theme::TEXT) } else { ("Owned", theme::ON_DEVICE) },
-                                    String::new(),
-                                    (comic != crate::pulls::NO_FILE).then_some(comic),
-                                    Some(is.series_id),
-                                ),
-                                None => (is.label(), ("Missing", theme::WEAK), is.store_date.clone(), None, Some(is.series_id)),
-                            },
-                            None => (format!("Metron issue {}", it.reference), ("", theme::WEAK), String::new(), None, None),
+                            Some(is) => (is.label(), Some(self.tracker_status(&is)), Some(is.clone()), Some(is.series_id)),
+                            None => (format!("Metron issue {}", it.reference), None, None, None),
                         },
                     };
                     let title = format!("{}. {title}", n + 1);
-                    let row = widgets::Row { title: &title, subtitle: &subtitle, chip: (!chip.0.is_empty()).then_some(chip), ..Default::default() };
+                    let want = issue.as_ref().map(|is| wanted.contains(&is.id));
+                    let (chip, subtitle) = match &st {
+                        Some(st) => {
+                            let date = issue.as_ref().filter(|_| !st.file.has_file()).map(|i| i.store_date.as_str()).unwrap_or_default();
+                            let read = if st.read == ReadStatus::Read { "Read" } else { "" };
+                            (st.file.label(), [read, date].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "))
+                        }
+                        None if it.kind == "comic" => ("Removed from library".to_string(), String::new()),
+                        None => (String::new(), String::new()),
+                    };
+                    let color = st.as_ref().map_or(theme::WEAK, |s| s.file.color());
+                    let error = st.as_ref().and_then(|s| s.file.error());
+                    let row = widgets::Row { title: &title, subtitle: &subtitle, chip: (!chip.is_empty()).then_some((&chip, color)), error, ..Default::default() };
                     let (thumb, title) = widgets::list_row(ui, row, |ui| {
                         if ui.button("Remove").clicked() {
                             acts.push(Act::Remove(it.position));
@@ -207,10 +220,16 @@ impl App {
                         if ui.add_enabled(n > 0, egui::Button::new("Up")).clicked() {
                             acts.push(Act::Move(it.position, true));
                         }
-                        if let Some(id) = read
-                            && ui.button("Read").clicked()
+                        if let Some(st) = &st
+                            && let Some(next) = widgets::state_pill(ui, &st.file, st.read, want)
                         {
-                            acts.push(Act::ReadComic(id));
+                            match (next, &issue) {
+                                (Next::Read, _) => acts.extend(st.comic.map(Act::ReadComic)),
+                                (Next::Download | Next::Retry, Some(is)) => acts.push(Act::Download(is.clone())),
+                                (Next::Cancel, Some(is)) => acts.push(Act::Cancel(is.id)),
+                                (Next::Want, Some(is)) => acts.push(Act::Want(is.id, want != Some(true))),
+                                _ => {}
+                            }
                         }
                     });
                     match it.kind.as_str() {
@@ -266,6 +285,13 @@ impl App {
                 }
                 Act::ReadComic(id) => self.open_comic(&ctx, id),
                 Act::OpenSeries(id) => self.open_metron_series(&ctx, id),
+                Act::Download(is) => self.find_and_download(&ctx, is, false),
+                Act::Cancel(id) => self.cancel_issue(id),
+                Act::Want(id, on) => {
+                    let mut m = self.db.mark("issue", id);
+                    m.want = on;
+                    self.db.set_mark("issue", id, &m);
+                }
             }
         }
         // Keep the rename box in sync when a list was picked from elsewhere (e.g. "New list…").

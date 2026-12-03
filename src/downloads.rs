@@ -152,7 +152,7 @@ impl App {
                                     }
                                     ui.colored_label(theme::ON_DEVICE, "Done");
                                 }
-                                DlState::Failed(err) => {
+                                DlState::Failed(_) => {
                                     if ui.button("Remove from list").clicked() {
                                         actions.push(Action::Forget(key.clone()));
                                     }
@@ -163,7 +163,8 @@ impl App {
                                     if ui.button("Retry").clicked() {
                                         actions.push(Action::Retry(key));
                                     }
-                                    ui.colored_label(theme::FAILED, "Failed").on_hover_text(err);
+                                    // The error is under the title.
+                                    ui.colored_label(theme::FAILED, "Failed");
                                 }
                                 DlState::Cancelled => {
                                     if ui.button("Remove from list").clicked() {
@@ -219,31 +220,4 @@ impl App {
             }
         }
     }
-}
-
-/// Queued spinner or progress bar for an active download, with a cancel button. True when cancel was clicked.
-/// Reads left to right in right-to-left layouts too (list row actions).
-pub(crate) fn dl_progress(ui: &mut egui::Ui, state: &DlState, width: f32) -> bool {
-    if !matches!(state, DlState::Queued | DlState::Running(..)) {
-        return false;
-    }
-    let rtl = ui.layout().prefer_right_to_left();
-    let cancel = rtl && ui.small_button("Cancel").clicked();
-    match state {
-        DlState::Queued if rtl => {
-            ui.label("Queued");
-            ui.spinner();
-        }
-        DlState::Queued => {
-            ui.spinner();
-            ui.label("Queued");
-        }
-        DlState::Running(d, t) => {
-            let mb = |b: usize| b as f32 / 1_048_576.0;
-            let (frac, text) = if *t > 0 { (*d as f32 / *t as f32, format!("{:.0} / {:.0} MB", mb(*d), mb(*t))) } else { (0.0, format!("{:.0} MB", mb(*d))) };
-            ui.add(egui::ProgressBar::new(frac).fill(theme::ACCENT).desired_width((width - 60.0).max(40.0)).text(text));
-        }
-        _ => {}
-    }
-    cancel || (!rtl && ui.small_button("Cancel").clicked())
 }

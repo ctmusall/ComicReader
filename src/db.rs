@@ -135,6 +135,8 @@ pub struct Comic {
     pub source: String,
     /// URL on a network folder; empty for local comics. `path` equals it until the comic is downloaded.
     pub remote: String,
+    /// "source:issue id" of the site download it came from; empty otherwise.
+    pub source_key: String,
 }
 
 impl Comic {
@@ -225,7 +227,7 @@ impl Db {
             "SELECT c.id, c.series_id, COALESCE(s.title, ''), c.number, c.title, c.path, c.format, c.page_count,
                     c.last_page, c.read, c.added, c.read_at, c.source_chapter_id IS NOT NULL, c.writer, c.penciller, c.summary,
                     COALESCE(s.publisher, ''), COALESCE(s.year, ''), COALESCE(s.genres, ''), COALESCE(s.source_url, ''),
-                    c.metron_issue_id, s.metron_id, COALESCE(s.source, ''), COALESCE(c.remote, '')
+                    c.metron_issue_id, s.metron_id, COALESCE(s.source, ''), COALESCE(c.remote, ''), COALESCE(c.source_chapter_id, '')
              FROM comics c LEFT JOIN series s ON s.id = c.series_id",
         )?;
         let rows = st.query_map([], |r| {
@@ -254,6 +256,7 @@ impl Db {
                 series_metron_id: r.get(21)?,
                 source: r.get(22)?,
                 remote: r.get(23)?,
+                source_key: r.get(24)?,
             })
         })?;
         let mut v = rows.collect::<rusqlite::Result<Vec<_>>>()?;

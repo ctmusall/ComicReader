@@ -1,8 +1,9 @@
 //! Browse (online listings/search) and Series (issue list + downloads) views.
 
 use crate::sources::{self, ListPage, ListSort, SeriesInfo};
-use crate::widgets::{self, CARD, COVER_H};
-use crate::{app_dir, theme, App, DlState, Msg, View};
+use crate::status::{file_status, FileStatus, ReadStatus, Status};
+use crate::widgets::{self, Next, CARD, COVER_H};
+use crate::{app_dir, theme, App, Msg, View};
 use egui::{Rect, vec2};
 use std::hash::{Hash, Hasher};
 use std::sync::mpsc::{channel, Sender};
@@ -31,6 +32,8 @@ pub struct BrowseState {
     series_loading: bool,
     series_err: Option<String>,
     series_req: u64,
+    /// Cards whose Download is loading the post (by URL); removing one cancels it.
+    pub(crate) finding: std::collections::HashSet<String>,
 }
 
 impl BrowseState {
@@ -316,9 +319,10 @@ impl App {
         let mut pull: Option<(String, String)> = None;
         let mut see_series: Option<(String, String)> = None;
         let mut relink: Option<(String, String)> = None;
-        let mut download: Option<String> = None;
+        let mut download: Option<(String, String)> = None;
+        let mut cancel: Option<String> = None;
+        let mut read: Option<i64> = None;
         let mut shelve: Option<(String, String)> = None;
-        let (have_issues, have_series) = self.on_device();
         let mut want_more = false;
         let grouped = self.browse.by_series && !self.browse.series_search && !series_source;
         egui::CentralPanel::default().show(ui, |ui| {
@@ -352,37 +356,47 @@ impl App {
                             for (item, group, pull_title) in items.iter().skip(row * cols).take(cols) {
                                 // Manga listings are whole series; comic posts are issues unless grouped into a series card.
                                 let is_series = series_source || group.is_some();
-                                let have = if is_series {
-                                    have_series.contains(&sources::norm_series(&sources::series_name(&item.title)))
+                                // A series card has no next step: its issues are on its page.
+                                let st = if is_series {
+                                    let hit = self.matcher.series(&sources::series_name(&item.title));
+                                    Status { file: file_status(hit.as_ref(), None, false, false), read: ReadStatus::Unread, comic: None }
                                 } else {
-                                    let (s, n) = sources::split_title(&item.title);
-                                    !n.is_empty() && have_issues.contains(&(sources::norm_series(&s), crate::metron::norm_number(&n)))
+                                    self.listing_status(item)
                                 };
                                 let (on, busy) = self.source_pull_state(&item.url);
                                 let tex = self.thumb(&item.cover);
                                 let c = widgets::Card {
                                     title: &item.title,
                                     subtitle: &item.subtitle,
-                                    status: have.then_some(("In library", theme::ON_DEVICE)),
+                                    status: st.file.badge(),
+                                    read: st.read == ReadStatus::Read,
+                                    progress: if let ReadStatus::Reading(f) = st.read { Some(f) } else { None },
                                     series: is_series,
                                     stacked: is_series,
                                     pill: Some((ui.scope_id().with(("browse_pull", &item.url)), on, busy)),
+                                    state: (!is_series).then_some(&st.file),
                                     ..Default::default()
                                 };
-                                let (resp, pill_clicked) = widgets::cover_card(ui, tex.as_ref(), &c);
+                                let (resp, pill_clicked, step) = widgets::cover_card(ui, tex.as_ref(), &c);
                                 if pill_clicked {
                                     pull = Some((item.url.clone(), pull_title.clone()));
+                                }
+                                match step {
+                                    Some(Next::Download | Next::Retry) => download = Some((item.url.clone(), item.title.clone())),
+                                    Some(Next::Cancel) => cancel = Some(item.url.clone()),
+                                    Some(Next::Read) => read = st.comic,
+                                    Some(Next::Want) | None => {}
                                 }
                                 let resp = resp.on_hover_text(&item.title);
                                 // Right-click or long-press (touch).
                                 resp.context_menu(|ui| {
-                                    if !is_series && !have && ui.button("Download").clicked() {
-                                        download = Some(item.url.clone());
+                                    if !is_series && matches!(st.file, FileStatus::NotDownloaded | FileStatus::Failed(_)) && ui.button("Download").clicked() {
+                                        download = Some((item.url.clone(), item.title.clone()));
                                     }
                                     if is_series && ui.button("Add series to library").on_hover_text("Puts the series on your shelf; download issues from its page").clicked() {
                                         shelve = Some((item.url.clone(), pull_title.clone()));
                                     }
-                                    if ui.button("Go to series").clicked() {
+                                    if ui.button("Series").clicked() {
                                         see_series = Some((item.url.clone(), pull_title.clone()));
                                     }
                                     if !series_source && ui.button("Link to a different series…").clicked() {
@@ -431,32 +445,40 @@ impl App {
         if let Some((url, title)) = shelve {
             self.shelve_source_series(&ctx, &url, &title, manga);
         }
-        if let Some(url) = download {
+        if let Some(id) = read {
+            self.open_comic(&ctx, id);
+        }
+        if let Some(url) = cancel {
+            self.browse.finding.remove(&url);
+            let keys: Vec<String> = self.downloads.iter().filter(|e| e.series.url == url && e.state.active()).map(|e| e.key.clone()).collect();
+            for k in keys {
+                self.cancel_download(&k);
+            }
+        }
+        if let Some((url, title)) = download
+            && self.browse.finding.insert(url.clone())
+        {
             let (src, tx, ctx) = (self.browse.source(), self.tx.clone(), ctx.clone());
-            self.status = "Finding the download…".into();
+            self.status = format!("Looking for {title}…");
             std::thread::spawn(move || {
-                let _ = tx.send(Msg::BrowseDownload(src.series(&url).map_err(net_hint)));
+                let res = src.series(&url).map_err(net_hint);
+                let _ = tx.send(Msg::BrowseDownload(url, res));
                 ctx.request_repaint();
             });
         }
     }
 
-    /// Issues (normalized series, number) and series with a file on this device, for the "In library" badges.
-    fn on_device(&self) -> (std::collections::HashSet<(String, String)>, std::collections::HashSet<String>) {
-        let mut issues = std::collections::HashSet::new();
-        let mut series = std::collections::HashSet::new();
-        for c in self.comics.iter().filter(|c| !c.streamed()) {
-            let s = sources::norm_series(&c.series);
-            if !c.number.is_empty() {
-                issues.insert((s.clone(), crate::metron::norm_number(&c.number)));
-            }
-            series.insert(s);
-        }
-        (issues, series)
+    /// Issues of a post with no file and no download under way: what "Download" gets.
+    fn not_downloaded(&self, s: &SeriesInfo) -> Vec<sources::Issue> {
+        s.issues.iter().filter(|i| matches!(self.post_status(s, i).file, FileStatus::NotDownloaded | FileStatus::Failed(_))).cloned().collect()
     }
 
-    /// A Browse card's "Download": queue every issue of the post not in the library yet.
-    pub fn browse_download(&mut self, res: Result<SeriesInfo, String>) {
+    /// A Browse card's "Download" (`url`: the card): queue every issue of the post not downloaded yet.
+    pub fn browse_download(&mut self, url: String, res: Result<SeriesInfo, String>) {
+        // Cancelled while the post loaded.
+        if !self.browse.finding.remove(&url) {
+            return;
+        }
         let s = match res {
             Ok(s) => s,
             Err(e) => {
@@ -464,7 +486,7 @@ impl App {
                 return;
             }
         };
-        let missing: Vec<_> = s.issues.iter().filter(|i| self.db.comic_by_source_key(&format!("{}:{}", s.source, i.id)).is_none()).cloned().collect();
+        let missing = self.not_downloaded(&s);
         if missing.is_empty() {
             self.status = format!("Nothing to download for {}.", s.title);
         }
@@ -505,9 +527,9 @@ impl App {
                         });
                         let (on, busy) = self.source_pull_state(&s.url);
                         if busy {
-                            ui.add_enabled(false, egui::Button::new("Finding…"));
+                            ui.add_enabled(false, egui::Button::new("Pull"));
                         } else {
-                            if ui.button("Go to series").on_hover_text("The series page: every issue, owned or missing").clicked() {
+                            if ui.button("Series").on_hover_text("The series page: every issue, on device or not").clicked() {
                                 see_series = Some((s.url.clone(), s.title.clone(), s.source == "weebcentral"));
                             }
                             if crate::pulls::pull_button(ui, on).clicked() {
@@ -548,11 +570,7 @@ impl App {
             });
             return;
         };
-        let downloaded: std::collections::HashMap<String, i64> = series
-            .issues
-            .iter()
-            .filter_map(|i| Some((i.id.clone(), self.db.comic_by_source_key(&format!("{}:{}", series.source, i.id))?)))
-            .collect();
+        let statuses: Vec<Status> = series.issues.iter().map(|i| self.post_status(&series, i)).collect();
         let mut open = None;
         let mut queue = Vec::new();
         let mut cancels = Vec::new();
@@ -579,72 +597,50 @@ impl App {
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            let missing: Vec<_> = series.issues.iter().filter(|i| !downloaded.contains_key(&i.id)).cloned().collect();
+            let on_device = statuses.iter().filter(|s| s.file.has_file()).count();
+            let missing = self.not_downloaded(&series);
             ui.horizontal_wrapped(|ui| {
-                ui.strong(format!("{} issues · {} in library", series.issues.len(), downloaded.len()));
-                if ui.add_enabled(!missing.is_empty(), egui::Button::new("Download all")).clicked() {
+                ui.strong(format!("{} issues · {on_device} on device", series.issues.len()));
+                if !missing.is_empty() && ui.button(format!("Download {} not downloaded", missing.len())).clicked() {
                     // Oldest first, so they land in reading order.
-                    queue.extend(series.issues.iter().rev().filter(|i| !downloaded.contains_key(&i.id)).cloned());
-                }
-                // "New" = newer than the newest issue already in the library.
-                let newest_have = series.issues.iter().position(|i| downloaded.contains_key(&i.id));
-                let new: Vec<_> = match newest_have {
-                    Some(pos) => series.issues[..pos].to_vec(),
-                    None => vec![],
-                };
-                if ui.add_enabled(!new.is_empty(), egui::Button::new(format!("Download new ({})", new.len()))).clicked() {
-                    queue.extend(new.into_iter().rev());
+                    queue.extend(missing.iter().rev().cloned());
                 }
             });
             ui.separator();
-            let row_h = ui.spacing().interact_size.y.max(28.0);
-            let action_w = if ui.available_width() < 600.0 { 160.0 } else { 230.0 };
+            // Fixed-height rows (a virtual list), with room for three lines of error when a download failed.
+            let failed = statuses.iter().any(|s| s.file.error().is_some());
+            let error_h = if failed { 3.0 * ui.text_style_height(&egui::TextStyle::Small) + 8.0 } else { 0.0 };
+            let row_h = 66.0f32.max(ui.spacing().interact_size.y + 4.0) + error_h;
             egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, series.issues.len(), |ui, range| {
-                for issue in &series.issues[range] {
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(row_h);
-                        let key = format!("{}:{}", series.source, issue.id);
-                        // Fixed-width status column, so the titles line up whatever each row shows.
-                        ui.allocate_ui_with_layout(vec2(action_w, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.set_min_width(action_w);
-                            if let Some(&comic_id) = downloaded.get(&issue.id) {
-                                if ui.button("Read").clicked() {
-                                    open = Some(comic_id);
-                                }
-                                ui.label(egui::RichText::new("In library").color(theme::ON_DEVICE));
-                            } else {
-                                let mut cancel = false;
-                                match self.dl_state(&key) {
-                                    Some(st @ (DlState::Queued | DlState::Running(..))) => {
-                                        cancel = crate::downloads::dl_progress(ui, &st.clone(), action_w);
-                                    }
-                                    Some(DlState::Failed(e)) => {
-                                        if ui.button("Retry").on_hover_text(e).clicked() {
-                                            queue.push(issue.clone());
+                for (issue, st) in series.issues[range.clone()].iter().zip(&statuses[range]) {
+                    let read = (st.read == ReadStatus::Read).then_some("Read");
+                    let line = [read, Some(issue.size.as_str()), Some(issue.date.as_str())].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                    let chip = st.file.label();
+                    let row = widgets::Row { title: &issue.title, subtitle: &line, chip: Some((&chip, st.file.color())), error: st.file.error(), ..Default::default() };
+                    let (thumb, _) = ui
+                        .allocate_ui_with_layout(vec2(ui.available_width(), row_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.set_min_height(row_h);
+                            widgets::list_row(ui, row, |ui| {
+                                // Other hosts need a browser (captchas, wait pages): hand them to it.
+                                if !issue.links.is_empty() {
+                                    ui.menu_button("…", |ui| {
+                                        for (label, url) in &issue.links {
+                                            if ui.button(label).on_hover_text(url).clicked() {
+                                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                            }
                                         }
-                                        ui.colored_label(theme::FAILED, "Failed");
-                                    }
-                                    // Done but no longer in the library (removed), cancelled, or never tried.
-                                    _ => {
-                                        if ui.button("Download").clicked() {
-                                            queue.push(issue.clone());
-                                        }
-                                    }
+                                    });
                                 }
-                                if cancel {
-                                    cancels.push(key.clone());
+                                match widgets::state_pill(ui, &st.file, st.read, None) {
+                                    Some(Next::Download | Next::Retry) => queue.push(issue.clone()),
+                                    Some(Next::Cancel) => cancels.push(crate::dl_key(&series, issue)),
+                                    Some(Next::Read) => open = st.comic,
+                                    Some(Next::Want) | None => {}
                                 }
-                            }
-                        });
-                        ui.label(&issue.title);
-                        ui.weak([issue.size.as_str(), issue.date.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
-                        // Other hosts need a browser (captchas, wait pages): hand them to it.
-                        for (label, url) in &issue.links {
-                            if ui.small_button(label).on_hover_text(url).clicked() {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                            }
-                        }
-                    });
+                            })
+                        })
+                        .inner;
+                    self.paint_cover(ui, &series.cover, thumb.rect);
                 }
             });
         });

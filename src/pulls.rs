@@ -1,51 +1,34 @@
 //! Tracker views backed by Metron: weekly releases, pull list, want list, series pages,
 //! linking library series to Metron, and auto-downloading pulled issues from GetComics.
 
-use crate::db::{now, Comic};
+use crate::db::now;
 use crate::lists::{add_to_list_menu, ListPick};
 use crate::anilist;
-use crate::metron::{self, norm_number, Date, MIssue, MSeries};
+use crate::metron::{self, Date, MIssue, MSeries};
 use crate::sources::{Issue, SeriesInfo};
 use crate::sortbar::{dir, filter_box, has, sort_bar};
-use crate::widgets::{self, CARD, COVER_H};
-use crate::{theme, App, DlState, Msg, View};
-use egui::{Color32, Sense, vec2};
+use crate::status::{FileStatus, ReadStatus, Status};
+use crate::widgets::{self, Next, CARD, COVER_H};
+use crate::{theme, App, Msg, View};
+use egui::{Sense, vec2};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-/// Which local comic (id, read) holds a Metron issue: linked directly, or same number in a linked series.
-#[derive(Default)]
-pub struct Owned {
-    by_issue: HashMap<i64, (i64, bool)>,
-    by_series_num: HashMap<(i64, String), (i64, bool)>,
+/// What a tracker issue's state button asked for.
+fn issue_step(is: &MIssue, st: &Status, next: Next, wanted: bool, acts: &mut Vec<Act>) {
+    match next {
+        Next::Download | Next::Retry => acts.push(Act::Download(is.clone())),
+        Next::Cancel => acts.push(Act::Cancel(is.id)),
+        Next::Read => acts.extend(st.comic.map(Act::Read)),
+        Next::Want => acts.push(Act::Want(is.id, !wanted)),
+    }
 }
 
-/// The "comic" of an issue owned outside the library or marked read by hand: there is no file to open.
-pub const NO_FILE: i64 = 0;
-
-impl Owned {
-    /// From library comics, then issues marked owned/read by hand (`marked`: issue id, read) that have no comic.
-    pub fn build(comics: &[Comic], marked: &[(i64, bool)]) -> Owned {
-        let mut o = Owned::default();
-        for &(id, read) in marked {
-            o.by_issue.insert(id, (NO_FILE, read));
-        }
-        for c in comics {
-            if let Some(id) = c.metron_issue_id {
-                o.by_issue.insert(id, (c.id, c.read));
-            }
-            if let Some(sid) = c.series_metron_id
-                && !c.number.is_empty()
-            {
-                o.by_series_num.insert((sid, norm_number(&c.number)), (c.id, c.read));
-            }
-        }
-        o
-    }
-
-    pub fn get(&self, is: &MIssue) -> Option<(i64, bool)> {
-        self.by_issue.get(&is.id).or_else(|| self.by_series_num.get(&(is.series_id, norm_number(&is.number)))).copied()
-    }
+/// A tracker issue row's second line: read, wanted, release date.
+fn issue_line(st: &Status, wanted: bool, date: &str) -> String {
+    let read = (st.read == ReadStatus::Read).then_some("Read");
+    let want = (wanted && !st.file.has_file()).then_some("Wanted");
+    [read, want, Some(date)].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -130,15 +113,15 @@ enum PullSort {
     Name,
     Latest,
     Next,
-    Missing,
+    NotDownloaded,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum StatusFilter {
     #[default]
     All,
-    Missing,
-    Owned,
+    NotDownloaded,
+    OnDevice,
     Read,
     Wanted,
     Upcoming,
@@ -158,7 +141,8 @@ pub struct PullsState {
     search_results: Option<Result<Vec<(MSeries, String)>, String>>,
     loading_series: HashSet<i64>,
     series_err: HashMap<i64, String>,
-    finding: HashSet<i64>,
+    /// Issues being looked up on GetComics before their download is queued.
+    pub(crate) finding: HashSet<i64>,
     /// Library series being linked to Metron: (local series id, its name).
     pub linking: Option<(i64, String)>,
     /// Browse series (by URL) being looked up on Metron/AniList to pull.
@@ -217,7 +201,8 @@ enum Act {
     Link(i64, i64),
     SelectIssue(Option<i64>),
     DownloadMany(Vec<MIssue>),
-    CancelDl(String),
+    /// Stop an issue's search or download.
+    Cancel(i64),
     Chapters(i64, Vec<(String, String)>),
 }
 
@@ -229,9 +214,9 @@ const AUTO_EVERY: f64 = 6.0 * 3600.0;
 pub(crate) const PULL_HINT: &str = "Follow this series: new releases show up under Pulls";
 pub(crate) const UNPULL_HINT: &str = "Click to stop pulling this series";
 
-/// "+ Pull" / "Pulled" toggle button (series pages).
+/// "Pull" / "Pulled" toggle button (series pages).
 pub(crate) fn pull_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
-    let b = if on { egui::Button::new(egui::RichText::new("Pulled").color(theme::INK_DARK)).fill(theme::PULLED) } else { egui::Button::new("+ Pull") };
+    let b = if on { egui::Button::new(egui::RichText::new("Pulled").color(theme::INK_DARK)).fill(theme::PULLED) } else { egui::Button::new("Pull") };
     ui.add(b).on_hover_text(if on { UNPULL_HINT } else { PULL_HINT })
 }
 
@@ -328,21 +313,6 @@ fn pick_by_subtitle(results: &[(MSeries, String)], name: &str, sub: &str, year: 
     [exact, with_prefix, ends].into_iter().find(|v| !v.is_empty()).and_then(|v| pick_run(&v, year))
 }
 
-/// Filled five-point star, drawn as a triangle fan (the default font has no star glyph).
-fn paint_star(painter: &egui::Painter, center: egui::Pos2, r: f32, color: Color32) {
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(center, color);
-    for k in 0..=10 {
-        let angle = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
-        let radius = if k % 2 == 0 { r } else { r * 0.45 };
-        mesh.colored_vertex(center + radius * vec2(angle.cos(), angle.sin()), color);
-        if k > 0 {
-            mesh.add_triangle(0, k, k + 1);
-        }
-    }
-    painter.add(egui::Shape::mesh(mesh));
-}
-
 /// 1-5 clickable stars; clicking the current rating clears it.
 pub fn stars(ui: &mut egui::Ui, rating: u8) -> Option<u8> {
     let mut out = None;
@@ -353,7 +323,7 @@ pub fn stars(ui: &mut egui::Ui, rating: u8) -> Option<u8> {
             let (rect, r) = ui.allocate_exact_size(vec2(size, size), Sense::click());
             let lit = n <= rating || r.hovered();
             let color = if lit { theme::PULLED } else { theme::HI };
-            paint_star(ui.painter(), rect.center(), size * 0.42, color);
+            widgets::paint_star(ui.painter(), rect.center(), size * 0.42, color);
             if r.on_hover_text(format!("{n} star{}", if n == 1 { "" } else { "s" })).clicked() {
                 out = Some(if n == rating { 0 } else { n });
             }
@@ -505,7 +475,7 @@ impl App {
     }
 
     /// Look the issue up on GetComics and queue the download (linked to Metron) if found.
-    fn find_and_download(&mut self, ctx: &egui::Context, is: MIssue, auto: bool) {
+    pub(crate) fn find_and_download(&mut self, ctx: &egui::Context, is: MIssue, auto: bool) {
         if anilist::is_manga(is.id) {
             self.download_volume(&is, auto);
             return;
@@ -514,7 +484,7 @@ impl App {
             return;
         }
         if !auto {
-            self.status = format!("Looking for {} on GetComics…", is.label());
+            self.status = format!("Looking for {}…", is.label());
         }
         self.spawn(ctx, move || {
             let res = crate::sources::find_issue(&is.series_name, is.year(), &is.number);
@@ -534,7 +504,7 @@ impl App {
             return;
         }
         if !auto {
-            self.status = format!("Looking for {} issue(s) on GetComics…", issues.len());
+            self.status = format!("Looking for {} issue(s)…", issues.len());
         }
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -612,7 +582,10 @@ impl App {
                 }
             }
             Msg::Found(is, auto, res) => {
-                self.pulls.finding.remove(&is.id);
+                // Not looked for any more: cancelled.
+                if !self.pulls.finding.remove(&is.id) {
+                    return;
+                }
                 match res {
                     Ok(Some(info)) if !info.issues.is_empty() => {
                         let issue = info.issues[0].clone();
@@ -668,7 +641,8 @@ impl App {
                 }
             }
         }
-        candidates.retain(|is| self.owned.get(is).is_none());
+        // No file yet, and not marked owned or read by hand.
+        candidates.retain(|is| self.matcher.issue(is).is_none() && !self.matcher.marked(is.id));
         for is in &candidates {
             self.db.record_attempt(is.id);
         }
@@ -708,7 +682,7 @@ impl App {
                     self.db.set_mark("issue", id, &m);
                 }
                 Act::Download(is) => self.find_and_download(ctx, is, false),
-                Act::CancelDl(key) => self.cancel_download(&key),
+                Act::Cancel(id) => self.cancel_issue(id),
                 Act::ImportFile(is) => {
                     // File under the library series already linked to this Metron series, so it groups with its issues.
                     let title = self.comics.iter().find(|c| c.series_metron_id == Some(is.series_id)).map(|c| c.series.clone()).unwrap_or_else(|| is.series_name.clone());
@@ -850,7 +824,7 @@ impl App {
                         ui.spinner();
                     }
                 });
-                ui.weak("Press + Pull to follow a series (new issues show up on This week). Click a cover to see all its issues first.");
+                ui.weak("Press Pull to follow a series (new issues show up on This week). Click a cover to see all its issues first.");
                 ui.separator();
                 self.search_results_ui(ui, None, &mut acts);
                 return;
@@ -943,7 +917,7 @@ impl App {
                                     placeholder: if cover.is_empty() { "No cover" } else { "" },
                                     ..Default::default()
                                 };
-                                let (resp, pill_clicked) = widgets::cover_card(ui, tex.as_ref(), &card);
+                                let (resp, pill_clicked, _) = widgets::cover_card(ui, tex.as_ref(), &card);
                                 if !ui.is_rect_visible(resp.rect) {
                                     continue;
                                 }
@@ -955,14 +929,11 @@ impl App {
                                     acts.push(Act::OpenSeries(s.id));
                                 }
                                 resp.context_menu(|ui| {
-                                    if ui.button("Open series").clicked() {
+                                    if ui.button("Series").clicked() {
                                         acts.push(Act::OpenSeries(s.id));
                                         ui.close();
                                     }
-                                    if ui
-                                        .button(if on { "Unpull series" } else { "Pull series" })
-                                        .clicked()
-                                    {
+                                    if ui.selectable_label(on, if on { "Pulled" } else { "Pull" }).clicked() {
                                         acts.push(Act::Pull(s.id, !on));
                                         ui.close();
                                     }
@@ -1018,8 +989,8 @@ impl App {
                 "Nothing pulled yet",
                 "Pulling a series follows it: new issues (comics) or volumes (manga) show up here, and can download automatically.\n\n\
                  1. In the bar above, choose Comics or Manga and type the series name, then press Find.\n\
-                 2. Press + Pull under the series you want.\n\
-                 You can also pull from Browse: open a series and press Pull series…",
+                 2. Press Pull under the series you want.\n\
+                 You can also pull from Browse: open a series and press Pull.",
                 &[],
             );
             return;
@@ -1040,7 +1011,7 @@ impl App {
             .collect();
         sort_issues(&mut new_this_week, IssueSort::Series, false);
 
-        // Next up per pulled series: the first released issue you haven't read (owned or not).
+        // Next up per pulled series: the first released issue you haven't read (with a file or not).
         let mut next_up: Vec<MIssue> = pulls
             .iter()
             .filter_map(|&(id, _)| {
@@ -1048,11 +1019,12 @@ impl App {
                     .series_issues(id)
                     .into_iter()
                     .filter(|i| !i.store_date.is_empty() && i.store_date <= t)
-                    .find(|i| !matches!(self.owned.get(i), Some((_, true))))
+                    .find(|i| self.matcher.read(i) != ReadStatus::Read)
             })
             .collect();
-        // Owned (ready to read) first, then by release date.
-        next_up.sort_by(|a, b| self.owned.get(a).is_none().cmp(&self.owned.get(b).is_none()).then(a.store_date.cmp(&b.store_date)));
+        // Ready to read first, then by release date.
+        let no_file = |i: &MIssue| self.matcher.issue(i).is_none();
+        next_up.sort_by(|a, b| no_file(a).cmp(&no_file(b)).then(a.store_date.cmp(&b.store_date)));
 
         let mut coming: Vec<MIssue> = self
             .db
@@ -1077,7 +1049,7 @@ impl App {
             });
             ui.add_space(8.0);
             ui.heading("Next up");
-            ui.weak("The next issue you haven't read in each pulled series. Owned ones first.");
+            ui.weak("The next issue you haven't read in each pulled series. Ones on device first.");
             if next_up.is_empty() {
                 ui.weak("You're all caught up.");
             }
@@ -1093,7 +1065,15 @@ impl App {
             }
             for is in &coming {
                 let label = is.label();
-                let (thumb, title) = widgets::list_row(ui, widgets::Row { title: &label, subtitle: &is.store_date, ..Default::default() }, |_| {});
+                let st = self.tracker_status(is);
+                let w = wanted.contains(&is.id);
+                let (line, chip) = (issue_line(&st, w, &is.store_date), st.file.label());
+                let row = widgets::Row { title: &label, subtitle: &line, chip: Some((&chip, st.file.color())), error: st.file.error(), ..Default::default() };
+                let (thumb, title) = widgets::list_row(ui, row, |ui| {
+                    if let Some(next) = widgets::state_pill(ui, &st.file, st.read, Some(w)) {
+                        issue_step(is, &st, next, w, acts);
+                    }
+                });
                 self.paint_cover(ui, &is.image, thumb.rect);
                 if title.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     acts.push(Act::OpenSeries(is.series_id));
@@ -1169,43 +1149,28 @@ impl App {
     }
 
     fn issue_card(&mut self, ui: &mut egui::Ui, is: &MIssue, pulled: bool, wanted: bool, lists: &[(i64, String, i64)], acts: &mut Vec<Act>) {
-        let owned = self.owned.get(is);
-        let dl = if owned.is_none() { self.issue_dl(is.id).map(|d| d.1) } else { None };
-        let status = match owned {
-            Some(_) => Some(("Owned", theme::ON_DEVICE)),
-            None if self.pulls.finding.contains(&is.id) => Some(("Searching", theme::SCRIM)),
-            None if matches!(dl, Some(DlState::Queued)) => Some(("Queued", theme::SCRIM)),
-            None if matches!(dl, Some(DlState::Running(..))) => Some(("Getting", theme::ACCENT)),
-            None if matches!(dl, Some(DlState::Failed(_))) => Some(("Failed", theme::FAILED)),
-            None if wanted => Some(("Wanted", theme::PULLED)),
-            None => None,
+        let st = self.tracker_status(is);
+        let status = match st.file.badge() {
+            None if wanted && st.file == FileStatus::NotDownloaded => Some(("Wanted", theme::PULLED)),
+            b => b,
         };
         let (size, _) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
         let tex = if ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) { self.thumb(&is.image) } else { None };
         let label = is.label();
-        let card = widgets::Card { title: &label, status, read: matches!(owned, Some((_, true))), pulled, ..Default::default() };
-        let (resp, _) = widgets::cover_card(ui, tex.as_ref(), &card);
+        let progress = if let ReadStatus::Reading(f) = st.read { Some(f) } else { None };
+        let card = widgets::Card { title: &label, status, read: st.read == ReadStatus::Read, progress, pulled, state: Some(&st.file), ..Default::default() };
+        let (resp, _, step) = widgets::cover_card(ui, tex.as_ref(), &card);
         if !ui.is_rect_visible(resp.rect) {
             return;
+        }
+        if let Some(next) = step {
+            issue_step(is, &st, next, wanted, acts);
         }
         let resp = resp.on_hover_text(format!("{}\nReleased {}", is.label(), is.store_date));
         if resp.clicked() {
             acts.push(Act::OpenSeries(is.series_id));
         }
         resp.context_menu(|ui| self.issue_menu(ui, is, pulled, wanted, lists, acts));
-    }
-
-    /// Progress of this issue's download, if one is queued, running or failed. True when something was shown.
-    fn dl_shown(&self, ui: &mut egui::Ui, issue_id: i64, width: f32, acts: &mut Vec<Act>) -> bool {
-        let Some((key, state)) = self.issue_dl(issue_id) else { return false };
-        if let DlState::Failed(e) = &state {
-            ui.colored_label(theme::FAILED, "Failed").on_hover_text(e);
-            return false;
-        }
-        if crate::downloads::dl_progress(ui, &state, width) {
-            acts.push(Act::CancelDl(key));
-        }
-        true
     }
 
     /// Actions for one issue, shared by cards (context menu) and the series page.
@@ -1218,29 +1183,31 @@ impl App {
         lists: &[(i64, String, i64)],
         acts: &mut Vec<Act>,
     ) {
-        let owned = self.owned.get(is);
-        if let Some((comic, _)) = owned {
-            if comic != NO_FILE && ui.button("Read").clicked() {
+        let st = self.tracker_status(is);
+        if let Some(comic) = st.comic {
+            if ui.button("Read").clicked() {
                 acts.push(Act::Read(comic));
                 ui.close();
             }
-        } else if ui.add_enabled(!self.pulls.finding.contains(&is.id), egui::Button::new("Download")).clicked() {
+        } else if matches!(st.file, FileStatus::NotDownloaded | FileStatus::Failed(_))
+            && ui.button(if st.file.error().is_some() { "Retry" } else { "Download" }).clicked()
+        {
             acts.push(Act::Download(is.clone()));
             ui.close();
         }
-        if owned.is_none() && cfg!(not(any(target_os = "android", target_os = "ios"))) && ui.button("Import file…").clicked() {
+        if st.comic.is_none() && cfg!(not(any(target_os = "android", target_os = "ios"))) && ui.button("Import file…").clicked() {
             acts.push(Act::ImportFile(is.clone()));
             ui.close();
         }
-        if ui.button("Open series").clicked() {
+        if ui.button("Series").clicked() {
             acts.push(Act::OpenSeries(is.series_id));
             ui.close();
         }
-        if ui.button(if pulled { "Unpull series" } else { "Pull series" }).clicked() {
+        if ui.selectable_label(pulled, if pulled { "Pulled" } else { "Pull" }).clicked() {
             acts.push(Act::Pull(is.series_id, !pulled));
             ui.close();
         }
-        if owned.is_none() && ui.button(if wanted { "Remove from want list" } else { "Want" }).clicked() {
+        if st.comic.is_none() && ui.button(if wanted { "Remove from want list" } else { "Want" }).clicked() {
             acts.push(Act::Want(is.id, !wanted));
             ui.close();
         }
@@ -1275,7 +1242,7 @@ impl App {
                     id,
                     auto,
                     name: self.db.series_info(id).map(|s| s.0.label()).unwrap_or_else(|| format!("Series {id}")),
-                    owned: released.iter().filter(|i| self.owned.get(i).is_some()).count(),
+                    owned: released.iter().filter(|i| self.matcher.issue(i).is_some()).count(),
                     released: released.len(),
                     latest: released.last().map(|i| (*i).clone()),
                     next: issues.iter().find(|i| i.store_date > today).cloned(),
@@ -1294,7 +1261,7 @@ impl App {
             sort_bar(
                 ui,
                 "pulls_sort",
-                &[(PullSort::Name, "Name"), (PullSort::Latest, "Latest release"), (PullSort::Next, "Next release"), (PullSort::Missing, "Missing issues")],
+                &[(PullSort::Name, "Name"), (PullSort::Latest, "Latest release"), (PullSort::Next, "Next release"), (PullSort::NotDownloaded, "Not downloaded")],
                 &mut self.pulls.pulls_sort,
                 &mut self.pulls.pulls_desc,
             );
@@ -1309,33 +1276,33 @@ impl App {
                 PullSort::Latest => date(&a.latest).cmp(&date(&b.latest)),
                 // Series with no known next issue go last.
                 PullSort::Next => (a.next.is_none(), date(&a.next)).cmp(&(b.next.is_none(), date(&b.next))),
-                PullSort::Missing => (a.released - a.owned).cmp(&(b.released - b.owned)),
+                PullSort::NotDownloaded => (a.released - a.owned).cmp(&(b.released - b.owned)),
             };
             dir(o, self.pulls.pulls_desc)
         });
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             egui::Grid::new("pulls").striped(true).num_columns(7).spacing([16.0, 8.0]).show(ui, |ui| {
-                for h in ["", "Series", "Owned", "Latest", "Next", "Auto-download", ""] {
+                for h in ["", "Series", "On device", "Latest", "Next", "Auto-download", ""] {
                     ui.strong(h);
                 }
                 ui.end_row();
                 for r in &rows {
                     let (rect, cover) = ui.allocate_exact_size(widgets::THUMB, Sense::click());
                     self.paint_cover(ui, &r.cover, rect);
-                    if cover.on_hover_text("Open series").clicked() {
+                    if cover.on_hover_text("Series").clicked() {
                         acts.push(Act::OpenSeries(r.id));
                     }
                     if ui.link(&r.name).clicked() {
                         acts.push(Act::OpenSeries(r.id));
                     }
-                    ui.label(format!("{} / {}", r.owned, r.released));
+                    ui.label(format!("{} of {}", r.owned, r.released));
                     ui.label(r.latest.as_ref().map(|i| format!("{} · {}", i.short(), i.store_date)).unwrap_or_default());
                     ui.label(r.next.as_ref().map(|i| format!("{} · {}", i.short(), i.store_date)).unwrap_or_else(|| "—".into()));
                     let mut a = r.auto;
                     if ui.checkbox(&mut a, "").changed() {
                         acts.push(Act::Auto(r.id, a));
                     }
-                    if ui.button("Unpull").clicked() {
+                    if pull_button(ui, true).clicked() {
                         acts.push(Act::Pull(r.id, false));
                     }
                     ui.end_row();
@@ -1366,22 +1333,16 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for is in &wanted {
                 let label = is.label();
-                let (thumb, title) = widgets::list_row(ui, widgets::Row { title: &label, subtitle: &is.store_date, ..Default::default() }, |ui| {
+                let st = self.tracker_status(is);
+                let (line, chip) = (issue_line(&st, false, &is.store_date), st.file.label());
+                let row = widgets::Row { title: &label, subtitle: &line, chip: Some((&chip, st.file.color())), error: st.file.error(), ..Default::default() };
+                let (thumb, title) = widgets::list_row(ui, row, |ui| {
                     if ui.button("Remove").clicked() {
                         acts.push(Act::Want(is.id, false));
                     }
-                    match self.owned.get(is) {
-                        Some((comic, _)) => {
-                            if comic != NO_FILE && ui.button("Read").clicked() {
-                                acts.push(Act::Read(comic));
-                            }
-                        }
-                        None if self.dl_shown(ui, is.id, 220.0, acts) => {}
-                        None => {
-                            if ui.add_enabled(!self.pulls.finding.contains(&is.id), egui::Button::new("Download")).clicked() {
-                                acts.push(Act::Download(is.clone()));
-                            }
-                        }
+                    // Upcoming: no step (Remove is the want toggle here).
+                    if let Some(next) = widgets::state_pill(ui, &st.file, st.read, None) {
+                        issue_step(is, &st, next, true, acts);
                     }
                 });
                 self.paint_cover(ui, &is.image, thumb.rect);
@@ -1426,7 +1387,7 @@ impl App {
         crate::sortbar::info_panel(ui, "mseries_info", 300.0).frame(crate::sortbar::toolbar_frame(ui).inner_margin(12)).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let released: Vec<&MIssue> = issues.iter().filter(|i| !i.store_date.is_empty() && i.store_date <= today).collect();
-                let owned = released.iter().filter(|i| self.owned.get(i).is_some()).count();
+                let on_device = released.iter().filter(|i| self.matcher.issue(i).is_some()).count();
                 let rect = crate::sortbar::info_head(ui, vec2(220.0, 330.0), |ui| {
                     if let Some(s) = &info {
                         let years = match (s.year_began, s.year_end) {
@@ -1439,19 +1400,19 @@ impl App {
                             ui.weak(&s.genres);
                         }
                     }
-                    ui.strong(format!("{owned} of {} released issues owned", released.len()));
+                    ui.strong(format!("{on_device} of {} on device", released.len()));
                 });
                 if let Some(first) = issues.first() {
                     self.paint_cover(ui, &first.image, rect);
                 }
                 let missing: Vec<MIssue> = released
                     .iter()
-                    .filter(|i| self.owned.get(i).is_none() && !self.pulls.finding.contains(&i.id))
+                    .filter(|i| matches!(self.tracker_status(i).file, FileStatus::NotDownloaded | FileStatus::Failed(_)))
                     .map(|i| (*i).clone())
                     .collect();
                 if !missing.is_empty()
                     && ui
-                        .button(format!("Download all missing ({})", missing.len()))
+                        .button(format!("Download {} not downloaded", missing.len()))
                         .on_hover_text(if anilist::is_manga(id) {
                             "Queues every volume whose chapters are on weebcentral (one at a time)"
                         } else {
@@ -1515,16 +1476,30 @@ impl App {
                 ui.label(if self.pulls.loading_series.contains(&id) { "Loading issues…" } else { "No issues cached." });
                 return;
             }
+            let statuses: HashMap<i64, Status> = issues.iter().map(|i| (i.id, self.tracker_status(i))).collect();
+            let shows = |f: StatusFilter, is: &MIssue| {
+                let st = &statuses[&is.id];
+                let upcoming = is.store_date.is_empty() || is.store_date > today;
+                match f {
+                    StatusFilter::All => true,
+                    StatusFilter::NotDownloaded => !st.file.has_file() && !upcoming,
+                    StatusFilter::OnDevice => st.file.has_file(),
+                    StatusFilter::Read => st.read == ReadStatus::Read,
+                    StatusFilter::Wanted => wanted.contains(&is.id),
+                    StatusFilter::Upcoming => upcoming,
+                }
+            };
             ui.horizontal_wrapped(|ui| {
                 for (f, label) in [
                     (StatusFilter::All, "All"),
-                    (StatusFilter::Missing, "Missing"),
-                    (StatusFilter::Owned, "Owned"),
+                    (StatusFilter::NotDownloaded, "Not downloaded"),
+                    (StatusFilter::OnDevice, "On device"),
                     (StatusFilter::Read, "Read"),
                     (StatusFilter::Wanted, "Wanted"),
                     (StatusFilter::Upcoming, "Upcoming"),
                 ] {
-                    ui.selectable_value(&mut self.pulls.issue_status, f, label);
+                    let n = issues.iter().filter(|is| shows(f, is)).count();
+                    ui.selectable_value(&mut self.pulls.issue_status, f, format!("{label} ({n})"));
                 }
                 ui.separator();
                 ui.checkbox(&mut self.pulls.issues_newest_first, "Newest first");
@@ -1546,31 +1521,23 @@ impl App {
                                 });
                             });
                             ui.weak(format!("Released {}", if sel.store_date.is_empty() { "TBA" } else { &sel.store_date }));
+                            let st = &statuses[&sel.id];
+                            ui.colored_label(st.file.color(), st.file.label());
+                            if let Some(e) = st.file.error() {
+                                ui.colored_label(theme::FAILED, e);
+                            }
                             ui.horizontal_wrapped(|ui| {
-                                let owned = self.owned.get(&sel);
-                                match owned {
-                                    Some((comic, _)) => {
-                                        if comic != NO_FILE && ui.button("Read").clicked() {
-                                            acts.push(Act::Read(comic));
-                                        }
-                                    }
-                                    None if self.dl_shown(ui, sel.id, 220.0, &mut acts) => {}
-                                    None if !sel.store_date.is_empty()
-                                        && sel.store_date <= today
-                                        && ui.add_enabled(!self.pulls.finding.contains(&sel.id), egui::Button::new("Download")).clicked() =>
-                                    {
-                                        acts.push(Act::Download(sel.clone()));
-                                    }
-                                    None => {}
+                                let w = wanted.contains(&sel.id);
+                                if let Some(next) = widgets::state_pill(ui, &st.file, st.read, Some(w)) {
+                                    issue_step(&sel, st, next, w, &mut acts);
                                 }
-                                if owned.is_none()
+                                if st.comic.is_none()
                                     && cfg!(not(any(target_os = "android", target_os = "ios")))
                                     && ui.button("Import file…").on_hover_text("Have this issue as a file already? Pick it to link it here").clicked()
                                 {
                                     acts.push(Act::ImportFile(sel.clone()));
                                 }
-                                let w = wanted.contains(&sel.id);
-                                if owned.is_none() && ui.selectable_label(w, "Want").clicked() {
+                                if st.comic.is_none() && st.file != FileStatus::Upcoming && ui.selectable_label(w, "Want").clicked() {
                                     acts.push(Act::Want(sel.id, !w));
                                 }
                                 if let Some(pick) = add_to_list_menu(ui, &lists) {
@@ -1580,24 +1547,18 @@ impl App {
                             if let Some(r) = stars(ui, self.db.mark("issue", sel.id).rating) {
                                 acts.push(Act::Rate("issue", sel.id, r));
                             }
-                            // Owned / read by hand. A library comic is owned already; its read state is the comic's.
+                            // Read: the comic's own state, else marked by hand. Own a copy never changes the status.
                             ui.horizontal(|ui| {
                                 let m = self.db.mark("issue", sel.id);
-                                match self.owned.get(&sel) {
-                                    Some((comic, read)) if comic != NO_FILE => {
-                                        ui.weak("In your library");
-                                        if ui.selectable_label(read, "Read").clicked() {
-                                            acts.push(Act::ComicRead(comic, !read));
-                                        }
-                                    }
-                                    _ => {
-                                        if ui.selectable_label(m.owned, "Owned").on_hover_text("You have it outside this library (paper, another app)").clicked() {
-                                            acts.push(Act::MarkIssue(sel.id, Some(!m.owned), None));
-                                        }
-                                        if ui.selectable_label(m.read, "Read").clicked() {
-                                            acts.push(Act::MarkIssue(sel.id, None, Some(!m.read)));
-                                        }
-                                    }
+                                let read = st.read == ReadStatus::Read;
+                                if ui.selectable_label(read, "Read").clicked() {
+                                    acts.push(match st.comic {
+                                        Some(comic) => Act::ComicRead(comic, !read),
+                                        None => Act::MarkIssue(sel.id, None, Some(!m.read)),
+                                    });
+                                }
+                                if ui.selectable_label(m.owned, "Own a copy").on_hover_text("A copy outside this app (paper, another app): auto-download skips it").clicked() {
+                                    acts.push(Act::MarkIssue(sel.id, Some(!m.owned), None));
                                 }
                             });
                             egui::ScrollArea::vertical().id_salt("sel_issue").max_height(220.0).show(ui, |ui| {
@@ -1611,21 +1572,7 @@ impl App {
                 ui.add_space(8.0);
             }
             let status = self.pulls.issue_status;
-            let mut view: Vec<&MIssue> = issues
-                .iter()
-                .filter(|is| {
-                    let owned = self.owned.get(is);
-                    let upcoming = is.store_date.is_empty() || is.store_date > today;
-                    match status {
-                        StatusFilter::All => true,
-                        StatusFilter::Missing => owned.is_none() && !upcoming,
-                        StatusFilter::Owned => owned.is_some(),
-                        StatusFilter::Read => matches!(owned, Some((_, true))),
-                        StatusFilter::Wanted => wanted.contains(&is.id),
-                        StatusFilter::Upcoming => upcoming,
-                    }
-                })
-                .collect();
+            let mut view: Vec<&MIssue> = issues.iter().filter(|is| shows(status, is)).collect();
             if self.pulls.issues_newest_first {
                 view.reverse();
             }
@@ -1633,26 +1580,23 @@ impl App {
                 ui.label("No issues match.");
                 return;
             }
-            let row_h = 66.0f32.max(ui.spacing().interact_size.y + 4.0);
+            // Room for three lines of error under failed rows.
+            let failed = view.iter().any(|is| statuses[&is.id].file.error().is_some());
+            let error_h = if failed { 3.0 * ui.text_style_height(&egui::TextStyle::Small) + 8.0 } else { 0.0 };
+            let row_h = 66.0f32.max(ui.spacing().interact_size.y + 4.0) + error_h;
             // Rows can't wrap (fixed-height virtual list): narrower panes drop the stars (rating is in the issue
             // card) and fold Want / Add to list into a "…" menu; phones also drop the date.
             let narrow = ui.available_width() < 900.0;
             let tiny = ui.available_width() < 500.0;
             egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, view.len(), |ui, range| {
                 for &is in &view[range] {
-                    let owned = self.owned.get(is);
+                    let st = &statuses[&is.id];
                     let is_wanted = wanted.contains(&is.id);
-                    let chip = match owned {
-                        Some((_, true)) => ("Read", theme::TEXT),
-                        Some((_, false)) => ("Owned", theme::ON_DEVICE),
-                        None if is.store_date.is_empty() || is.store_date > today => ("Upcoming", theme::WEAK),
-                        None if is_wanted => ("Wanted", theme::PULLED),
-                        None => ("Missing", theme::WEAK),
-                    };
                     let selected = self.pulls.selected_issue == Some(is.id);
                     let label = is.label();
-                    let date = if tiny { "" } else { is.store_date.as_str() };
-                    let row = widgets::Row { title: &label, subtitle: date, chip: Some(chip), selected, ..Default::default() };
+                    let line = issue_line(st, is_wanted, if tiny { "" } else { is.store_date.as_str() });
+                    let chip = st.file.label();
+                    let row = widgets::Row { title: &label, subtitle: &line, chip: Some((&chip, st.file.color())), error: st.file.error(), selected };
                     // Fixed height: rows of a virtual list.
                     let (thumb, title) = ui
                         .allocate_ui_with_layout(vec2(ui.available_width(), row_h), egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -1662,7 +1606,8 @@ impl App {
                                     if let Some(pick) = add_to_list_menu(ui, &lists) {
                                         acts.push(Act::AddToList(pick, is.id));
                                     }
-                                    if owned.is_none() && ui.selectable_label(is_wanted, "Want").clicked() {
+                                    // Upcoming rows have Want as their state button.
+                                    if st.comic.is_none() && st.file != FileStatus::Upcoming && ui.selectable_label(is_wanted, "Want").clicked() {
                                         acts.push(Act::Want(is.id, !is_wanted));
                                     }
                                 };
@@ -1671,26 +1616,9 @@ impl App {
                                 } else {
                                     more(ui);
                                 }
-                                let released = !is.store_date.is_empty() && is.store_date <= today;
-                                let dl_w = if tiny { 120.0 } else { 170.0 };
-                                ui.allocate_ui_with_layout(vec2(dl_w, row_h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.set_min_width(dl_w);
-                                    match owned {
-                                        Some((comic, _)) => {
-                                            if comic != NO_FILE && ui.button("Read").clicked() {
-                                                acts.push(Act::Read(comic));
-                                            }
-                                        }
-                                        None if self.dl_shown(ui, is.id, dl_w, &mut acts) => {}
-                                        None if released => {
-                                            let busy = self.pulls.finding.contains(&is.id);
-                                            if ui.add_enabled(!busy, egui::Button::new(if busy { "Searching…" } else { "Download" })).clicked() {
-                                                acts.push(Act::Download(is.clone()));
-                                            }
-                                        }
-                                        None => {}
-                                    }
-                                });
+                                if let Some(next) = widgets::state_pill(ui, &st.file, st.read, Some(is_wanted)) {
+                                    issue_step(is, st, next, is_wanted, &mut acts);
+                                }
                                 if !narrow && let Some(r) = stars(ui, self.db.mark("issue", is.id).rating) {
                                     acts.push(Act::Rate("issue", is.id, r));
                                 }
@@ -1959,21 +1887,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ownership_by_link_or_series_number() {
-        let comics = vec![
-            Comic { id: 1, number: "001".into(), series_metron_id: Some(7), ..Default::default() },
-            Comic { id: 2, read: true, metron_issue_id: Some(99), ..Default::default() },
-        ];
-        let o = Owned::build(&comics, &[(77, true)]);
-        let issue = |id, series_id, number: &str| MIssue { id, series_id, number: number.into(), ..Default::default() };
-        assert_eq!(o.get(&issue(5, 7, "1")), Some((1, false)), "same number in linked series");
-        assert_eq!(o.get(&issue(99, 3, "4")), Some((2, true)), "direct link");
-        assert_eq!(o.get(&issue(6, 7, "2")), None);
-        assert_eq!(o.get(&issue(5, 8, "1")), None, "other series");
-        assert_eq!(o.get(&issue(77, 9, "3")), Some((NO_FILE, true)), "marked read by hand, no file");
-    }
 
     #[test]
     fn series_filter_and_sort() {

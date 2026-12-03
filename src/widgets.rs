@@ -1,5 +1,6 @@
 //! Pieces drawn the same way on every screen: cover cards, list rows, inline confirmations and empty states.
 
+use crate::status::{FileStatus, ReadStatus};
 use crate::theme;
 use egui::{Color32, FontId, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2};
 
@@ -29,7 +30,7 @@ pub struct Card<'a> {
     pub status: Option<(&'a str, Color32)>,
     /// Top-right check mark.
     pub read: bool,
-    /// Bottom-right kind badge: a row of books (a series) instead of an open book (one comic).
+    /// Bottom-left kind badge (unless the pull pill is there): a row of books (a series) instead of an open book.
     pub series: bool,
     /// Reading progress along the bottom edge, 0 to 1.
     pub progress: Option<f32>,
@@ -37,20 +38,22 @@ pub struct Card<'a> {
     pub pulled: bool,
     /// A second card edge behind the cover, for groups and series.
     pub stacked: bool,
-    /// "+ Pull" / "Pulled" pill at the bottom left: (id, pulled, looking the series up).
+    /// "Pull" / "Pulled" pill at the bottom left: (id, pulled, looking the series up).
     pub pill: Option<(egui::Id, bool, bool)>,
     /// Text on the cover while there is no image.
     pub placeholder: &'a str,
+    /// Round next-step button at the bottom right (see [`next_step`]).
+    pub state: Option<&'a FileStatus>,
 }
 
-/// A cover card in a grid. Returns the card's response (click, context menu, hover text are the caller's) and
-/// whether the pull pill was clicked. Badge slots: status top-left, read top-right, kind bottom-right, progress
-/// along the bottom. The bottom-right corner above the progress strip is kept for a state button.
-pub fn cover_card(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, card: &Card) -> (egui::Response, bool) {
+/// A cover card in a grid. Returns the card's response (click, context menu, hover text are the caller's),
+/// whether the pull pill was clicked, and the state button's step if it was clicked. Badge slots: status top-left,
+/// read top-right, kind or pull pill bottom-left, state button bottom-right, progress along the bottom.
+pub fn cover_card(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, card: &Card) -> (egui::Response, bool, Option<Next>) {
     let (size, cover_h) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if !ui.is_rect_visible(rect) {
-        return (resp, false);
+        return (resp, false, None);
     }
     let cover = Rect::from_min_size(rect.min, vec2(size.x, cover_h));
     // Taller than the card: the stacked edge peeks out above it.
@@ -70,7 +73,9 @@ pub fn cover_card(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, card: &C
         painter.circle_filled(c, 10.0, theme::SCRIM);
         painter.add(egui::Shape::line(vec![c + vec2(-4.5, 0.0), c + vec2(-1.5, 3.5), c + vec2(4.5, -3.5)], Stroke::new(2.0, theme::TEXT)));
     }
-    kind_badge(&painter, cover, card.series);
+    if card.pill.is_none() {
+        kind_badge(&painter, cover, card.series);
+    }
     if let Some(frac) = card.progress {
         let bar = Rect::from_min_size(cover.left_bottom() - vec2(0.0, 4.0), vec2(size.x, 4.0));
         painter.rect_filled(bar, 0.0, theme::SCRIM);
@@ -98,7 +103,7 @@ pub fn cover_card(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, card: &C
 
     let mut pill_clicked = false;
     if let Some((id, on, busy)) = card.pill {
-        let label = if busy { "Finding…" } else if on { "Pulled" } else { "+ Pull" };
+        let label = if on { "Pulled" } else { "Pull" };
         let font = FontId::proportional(theme::SMALL);
         let w = painter.layout_no_wrap(label.to_owned(), font.clone(), theme::TEXT).size().x + 20.0;
         let r = Rect::from_min_size(cover.left_bottom() + vec2(6.0, -30.0), vec2(w, 24.0));
@@ -113,7 +118,170 @@ pub fn cover_card(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, card: &C
         painter.text(r.center(), egui::Align2::CENTER_CENTER, label, font, ink);
         pill_clicked = !busy && b.on_hover_text(if on { crate::pulls::UNPULL_HINT } else { crate::pulls::PULL_HINT }).clicked();
     }
-    (resp, pill_clicked)
+
+    let mut step = None;
+    if let Some(status) = card.state
+        && let Some(next) = next_step(status)
+    {
+        let r = Rect::from_center_size(cover.right_bottom() + vec2(-20.0, -22.0), vec2(28.0, 28.0));
+        let b = ui.interact(r, resp.id.with("state"), Sense::click());
+        let fill = match status {
+            FileStatus::Failed(_) => theme::FAILED,
+            _ if b.hovered() => theme::HI,
+            _ => theme::SCRIM,
+        };
+        painter.circle_filled(r.center(), 14.0, fill);
+        paint_icon(&painter, r.center(), 6.0, icon(status, next), theme::TEXT);
+        if b.on_hover_text(next.label()).clicked() {
+            step = Some(next);
+        }
+    }
+    (resp, pill_clicked, step)
+}
+
+/// What a state button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    Download,
+    Cancel,
+    Retry,
+    Read,
+    /// Toggle the want mark (upcoming issues, rows only).
+    Want,
+}
+
+impl Next {
+    fn label(self) -> &'static str {
+        match self {
+            Next::Download => "Download",
+            Next::Cancel => "Cancel",
+            Next::Retry => "Retry",
+            Next::Read => "Read",
+            Next::Want => "Want",
+        }
+    }
+}
+
+/// The next step for an issue with this status; covers offer nothing for upcoming issues.
+pub fn next_step(s: &FileStatus) -> Option<Next> {
+    match s {
+        FileStatus::OnDevice | FileStatus::OnNetwork => Some(Next::Read),
+        FileStatus::Queued | FileStatus::Downloading(_) => Some(Next::Cancel),
+        FileStatus::Failed(_) => Some(Next::Retry),
+        FileStatus::NotDownloaded => Some(Next::Download),
+        FileStatus::Upcoming => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Down,
+    Play,
+    /// A progress ring (0 to 1) around a cross.
+    Cancel(f32),
+    Retry,
+    Star,
+}
+
+fn icon(s: &FileStatus, next: Next) -> Icon {
+    match (next, s) {
+        (Next::Cancel, FileStatus::Downloading(f)) => Icon::Cancel(*f),
+        (Next::Cancel, _) => Icon::Cancel(0.0),
+        (Next::Download, _) => Icon::Down,
+        (Next::Retry, _) => Icon::Retry,
+        (Next::Read, _) => Icon::Play,
+        (Next::Want, _) => Icon::Star,
+    }
+}
+
+/// Points along a circle from angle `a` to `b` (radians, 0 = right, clockwise on screen).
+fn arc(c: egui::Pos2, r: f32, a: f32, b: f32) -> Vec<egui::Pos2> {
+    (0..=24).map(|i| a + (b - a) * i as f32 / 24.0).map(|t| c + r * vec2(t.cos(), t.sin())).collect()
+}
+
+/// Line icons drawn with shapes (no font glyphs); `r` is half their size.
+fn paint_icon(p: &egui::Painter, c: egui::Pos2, r: f32, icon: Icon, color: Color32) {
+    let s = Stroke::new(1.8, color);
+    let top = -std::f32::consts::FRAC_PI_2;
+    match icon {
+        Icon::Down => {
+            p.line_segment([c + vec2(0.0, -r), c + vec2(0.0, r * 0.4)], s);
+            p.add(egui::Shape::line(vec![c + vec2(-r * 0.6, -r * 0.15), c + vec2(0.0, r * 0.45), c + vec2(r * 0.6, -r * 0.15)], s));
+            p.line_segment([c + vec2(-r * 0.8, r), c + vec2(r * 0.8, r)], s);
+        }
+        Icon::Play => {
+            let tri = vec![c + vec2(-r * 0.5, -r * 0.8), c + vec2(r * 0.8, 0.0), c + vec2(-r * 0.5, r * 0.8)];
+            p.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+        }
+        Icon::Cancel(frac) => {
+            let ring = r * 1.6;
+            p.circle_stroke(c, ring, Stroke::new(2.5, Color32::from_white_alpha(64)));
+            if frac > 0.0 {
+                p.add(egui::Shape::line(arc(c, ring, top, top + std::f32::consts::TAU * frac.min(1.0)), Stroke::new(2.5, theme::ACCENT)));
+            }
+            let d = r * 0.55;
+            p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], s);
+            p.line_segment([c + vec2(d, -d), c + vec2(-d, d)], s);
+        }
+        Icon::Retry => {
+            p.add(egui::Shape::line(arc(c, r * 0.85, top, top + 5.0), s));
+            let tip = c + vec2(0.0, -r * 0.85);
+            p.add(egui::Shape::line(vec![tip + vec2(-r * 0.5, -r * 0.45), tip, tip + vec2(-r * 0.45, r * 0.5)], s));
+        }
+        Icon::Star => paint_star(p, c, r, color),
+    }
+}
+
+/// Filled five-point star, drawn as a triangle fan (the default font has no star glyph).
+pub fn paint_star(painter: &egui::Painter, center: egui::Pos2, r: f32, color: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, color);
+    for k in 0..=10 {
+        let angle = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
+        let radius = if k % 2 == 0 { r } else { r * 0.45 };
+        mesh.colored_vertex(center + radius * vec2(angle.cos(), angle.sin()), color);
+        if k > 0 {
+            mesh.add_triangle(0, k, k + 1);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// A list row's state button: Read / Continue, Download, a progress ring with cancel, Retry, or for upcoming
+/// issues Want (`want`: Some(wanted now) where the want list applies). Returns the step when clicked.
+pub fn state_pill(ui: &mut egui::Ui, s: &FileStatus, read: ReadStatus, want: Option<bool>) -> Option<Next> {
+    let next = match (next_step(s), want) {
+        (Some(n), _) => n,
+        (None, Some(_)) => Next::Want,
+        (None, None) => return None,
+    };
+    let text = match (next, s) {
+        (Next::Read, _) if matches!(read, ReadStatus::Reading(_)) => "Continue".to_string(),
+        (Next::Cancel, FileStatus::Downloading(f)) => format!("{:.0}%", f * 100.0),
+        (Next::Cancel, _) => "Queued".into(),
+        (Next::Want, _) if want == Some(true) => "Wanted".into(),
+        (n, _) => n.label().into(),
+    };
+    let (fill, ink) = match next {
+        Next::Download => (theme::ACCENT, Color32::WHITE),
+        Next::Retry => (theme::FAILED, Color32::WHITE),
+        Next::Want if want == Some(true) => (theme::PULLED, theme::INK_DARK),
+        _ => (theme::RAISED, theme::TEXT),
+    };
+    let galley = ui.painter().layout_no_wrap(text, egui::TextStyle::Button.resolve(ui.style()), ink);
+    let pad = ui.spacing().button_padding.x;
+    let icon_r = 6.0;
+    let size = vec2(pad * 2.0 + icon_r * 2.0 + 6.0 + galley.size().x, ui.spacing().interact_size.y);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let stroke = Stroke::new(1.0, if resp.hovered() { theme::TEXT } else { theme::LINE });
+        ui.painter().rect(rect, theme::RADIUS, fill, stroke, egui::StrokeKind::Inside);
+        let c = pos2(rect.left() + pad + icon_r, rect.center().y);
+        paint_icon(ui.painter(), c, if next == Next::Cancel { icon_r * 0.7 } else { icon_r }, icon(s, next), ink);
+        ui.painter().galley(pos2(c.x + icon_r + 6.0, rect.center().y - galley.size().y / 2.0), galley, ink);
+    }
+    let hint = if next == Next::Cancel { "Cancel" } else { next.label() };
+    resp.on_hover_text(hint).clicked().then_some(next)
 }
 
 /// A small filled label on a cover.
@@ -124,9 +292,9 @@ fn badge(painter: &egui::Painter, at: egui::Pos2, text: &str, fill: Color32) {
     painter.galley(r.center() - g.size() / 2.0, g, theme::TEXT);
 }
 
-/// Bottom-right corner of a cover: an open book for a single comic, a row of books for a series.
+/// Bottom-left corner of a cover: an open book for a single comic, a row of books for a series.
 fn kind_badge(painter: &egui::Painter, cover: Rect, series: bool) {
-    let badge = Rect::from_min_size(cover.right_bottom() + vec2(-28.0, -31.0), vec2(22.0, 20.0));
+    let badge = Rect::from_min_size(cover.left_bottom() + vec2(6.0, -31.0), vec2(22.0, 20.0));
     painter.rect_filled(badge, 4.0, theme::SCRIM);
     let icon = if series { "📚" } else { "📖" };
     painter.text(badge.center(), egui::Align2::CENTER_CENTER, icon, FontId::proportional(theme::SMALL), theme::TEXT);
@@ -174,12 +342,15 @@ pub fn list_row(ui: &mut egui::Ui, row: Row, actions: impl FnOnce(&mut egui::Ui)
                                     job.append(" · ", 0.0, egui::TextFormat::simple(small.clone(), theme::WEAK));
                                 }
                             }
-                            job.append(row.subtitle, 0.0, egui::TextFormat::simple(small, theme::WEAK));
+                            job.append(row.subtitle, 0.0, egui::TextFormat::simple(small.clone(), theme::WEAK));
                             if !job.is_empty() {
                                 ui.add(egui::Label::new(job).truncate());
                             }
                             if let Some(err) = row.error {
-                                ui.add(egui::Label::new(RichText::new(err).small().color(theme::FAILED)).wrap());
+                                // At most three lines, so rows of a fixed-height list keep their size.
+                                let mut job = egui::text::LayoutJob::simple(err.to_owned(), small, theme::FAILED, ui.available_width());
+                                job.wrap.max_rows = 3;
+                                ui.add(egui::Label::new(job)).on_hover_text(err);
                             }
                             title
                         })
