@@ -152,7 +152,10 @@ impl Cut<'_> {
         // (a figure bursting out, a sword tip): try again letting a gutter line be partly art. Then border lines between
         // panels drawn edge to edge, then slanted gutters (rarest).
         let big = self.framed && (x1 - x0) * (y1 - y0) * 6 >= self.w * self.h;
-        let passes: &[Pass] = if big {
+        // Slants only on light gutters: on black-gutter pages a slanted line finds "gutters" through dark night skies.
+        let passes: &[Pass] = if big && self.bg < 128 {
+            &[Pass::Straight(1), Pass::Straight(8), Pass::Straight(20), Pass::Lines]
+        } else if big {
             &[Pass::Straight(1), Pass::Straight(8), Pass::Straight(20), Pass::Lines, Pass::Tilted(1), Pass::Tilted(8), Pass::Tilted(20)]
         } else {
             &[Pass::Straight(1), Pass::Lines]
@@ -170,7 +173,9 @@ impl Cut<'_> {
                 Pass::Lines => continue,
             };
             // The loosest cut must leave real panels, not slivers (a title box on an ad, a caption).
-            let sizable = |p: &Part| ink <= 8 || (p.0.2 - p.0.0 >= self.w / 5 && p.0.3 - p.0.1 >= self.h / 8);
+            // Slanted cuts too: a slight tilt finds thin "gutters" in lettering and spray.
+            let loose = ink > 8 || matches!(pass, Pass::Tilted(_));
+            let sizable = |p: &Part| !loose || (p.0.2 - p.0.0 >= self.w / 5 && p.0.3 - p.0.1 >= self.h / 8);
             let Some((parts, columns)) = cut.filter(|c| c.0.iter().all(sizable)) else { continue };
             let mut found = Vec::new();
             for (bounds, planes) in parts {
@@ -179,6 +184,16 @@ impl Cut<'_> {
             }
             // A guess (border lines, slants) that leaves one panel or none was wrong: try the next.
             if found.len() < 2 && !matches!(pass, Pass::Straight(_)) {
+                continue;
+            }
+            // A slanted strip's box can be big while the strip is thin: judge what it leaves.
+            // Nor may its panels mostly cover each other (a slant through lightning, not between panels).
+            let area = |p: &Bounds| (p.2 - p.0) * (p.3 - p.1);
+            let overlap = |a: &Bounds, b: &Bounds| a.2.min(b.2).saturating_sub(a.0.max(b.0)) * a.3.min(b.3).saturating_sub(a.1.max(b.1));
+            if matches!(pass, Pass::Tilted(_))
+                && (!found.iter().all(|p| p.2 - p.0 >= self.w / 5 && p.3 - p.1 >= self.h / 8)
+                    || found.iter().enumerate().any(|(i, a)| found[i + 1..].iter().any(|b| overlap(a, b) * 2 > area(a).min(area(b)))))
+            {
                 continue;
             }
             // Columns cut through crossing art aren't real columns (no row gutter reached across them): read their

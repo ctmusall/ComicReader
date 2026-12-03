@@ -113,7 +113,8 @@ impl Loader {
                 while let Some((i, h)) = queue.pop() {
                     queue.extend(req_rx.try_iter());
                     let img = book.page(i, h).map(|img| Decoded {
-                        panels: [panels::detect(&img, false), panels::detect(&img, true)],
+                        // The cover is one picture: its logo and credits boxes aren't panels.
+                        panels: if i == 0 { Default::default() } else { [panels::detect(&img, false), panels::detect(&img, true)] },
                         image: ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()),
                     });
                     if res_tx.send((i, h, img)).is_err() {
