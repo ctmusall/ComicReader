@@ -267,12 +267,18 @@ fn subtitle(name: &str) -> Option<&str> {
     (crate::sources::norm_series(sub).len() >= 4).then_some(sub)
 }
 
-/// A series whose (folded) name ends with the subtitle, as a whole word.
-fn pick_by_subtitle(results: &[(MSeries, String)], sub: &str, year: Option<i64>) -> Option<MSeries> {
-    let want = crate::sources::norm_series(sub);
-    let ends = |n: String| n == want || n.ends_with(&format!(" {want}"));
-    let same: Vec<&MSeries> = results.iter().map(|r| &r.0).filter(|s| ends(crate::sources::norm_series(&s.name))).collect();
-    pick_run(&same, year)
+/// From a search for the subtitle: the series with the full name if it is there, else one whose (folded) name
+/// ends with the subtitle and contains every word before it, else any that ends with the subtitle.
+/// "TMNT - Saturday Morning Adventures" must not land on "Dungeons & Dragons: Saturday Morning Adventures".
+fn pick_by_subtitle(results: &[(MSeries, String)], name: &str, sub: &str, year: Option<i64>) -> Option<MSeries> {
+    let norm = crate::sources::norm_series;
+    let (full, want) = (norm(name), norm(sub));
+    let prefix: Vec<String> = norm(&name[..name.len() - sub.len()]).split(' ').filter(|w| !w.is_empty()).map(String::from).collect();
+    let ends: Vec<&MSeries> = results.iter().map(|r| &r.0).filter(|s| { let n = norm(&s.name); n == want || n.ends_with(&format!(" {want}")) }).collect();
+    let exact: Vec<&MSeries> = ends.iter().copied().filter(|s| norm(&s.name) == full).collect();
+    let with_prefix: Vec<&MSeries> =
+        ends.iter().copied().filter(|s| { let n = norm(&s.name); prefix.iter().all(|w| n.split(' ').any(|x| x == w)) }).collect();
+    [exact, with_prefix, ends].into_iter().find(|v| !v.is_empty()).and_then(|v| pick_run(&v, year))
 }
 
 /// A fixed-width row cell with its content left-aligned and vertically centered.
@@ -1799,7 +1805,7 @@ impl App {
             // Metron's name search is a substring match, so "Tales of X - Coastal Chaos" misses "Tales of X: Coastal Chaos"
             // (or "X: Coastal Chaos"): search the subtitle and take a series whose name ends with it.
             let res = match (res, subtitle(&name)) {
-                (Ok(None), Some(sub)) => metron::search_series(&token, sub).map(|r| pick_by_subtitle(&r, sub, year)),
+                (Ok(None), Some(sub)) => metron::search_series(&token, sub).map(|r| pick_by_subtitle(&r, &name, sub, year)),
                 (res, _) => res,
             };
             Msg::PullFound(url, open, res)
@@ -1861,7 +1867,17 @@ mod tests {
         assert_eq!(subtitle(name), Some("Coastal Chaos"));
         assert_eq!(subtitle("Batman"), None);
         let found = vec![s(5, "TMNT: Coastal Chaos", 2026), s(6, "Coastal Chaos Annual Special", 2026), s(7, "Chaos", 2026)];
-        assert_eq!(pick_by_subtitle(&found, "Coastal Chaos", Some(2026)).map(|s| s.id), Some(5));
+        assert_eq!(pick_by_subtitle(&found, name, "Coastal Chaos", Some(2026)).map(|s| s.id), Some(5));
+        // What Metron returns for "Saturday Morning Adventures": the newest run before 2026 is the wrong one.
+        let sma = vec![
+            s(15036, "Dungeons & Dragons: Saturday Morning Adventures", 2023),
+            s(6884, "Dungeons & Dragons: Saturday Morning Adventures II", 2024),
+            s(11745, "Teenage Mutant Ninja Turtles: Saturday Morning Adventures", 2022),
+            s(5811, "Teenage Mutant Ninja Turtles: Saturday Morning Adventures", 2023),
+            s(7817, "Teenage Mutant Ninja Turtles / Usagi Yojimbo: Saturday Morning Adventures", 2024),
+        ];
+        let name = "Teenage Mutant Ninja Turtles \u{2013} Saturday Morning Adventures";
+        assert_eq!(pick_by_subtitle(&sma, name, subtitle(name).unwrap(), Some(2026)).map(|s| s.id), Some(5811));
         assert_eq!(pick_series(&[s(-9, "Sousou no Frieren", 2020)], "Frieren - Beyond Journey's End", None, true).map(|s| s.id), Some(-9), "manga fall back to the best match");
     }
 
