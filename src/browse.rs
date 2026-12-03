@@ -1,8 +1,9 @@
 //! Browse (online listings/search) and Series (issue list + downloads) views.
 
 use crate::sources::{self, ListPage, ListSort, SeriesInfo};
-use crate::{app_dir, App, DlState, Msg, View};
-use egui::{Color32, Rect, Sense, vec2};
+use crate::widgets::{self, CARD, COVER_H};
+use crate::{app_dir, theme, App, DlState, Msg, View};
+use egui::{Rect, vec2};
 use std::hash::{Hash, Hasher};
 use std::sync::mpsc::{channel, Sender};
 
@@ -156,16 +157,12 @@ pub fn spawn_thumb_loader(tx: Sender<Msg>, ctx: egui::Context) -> Sender<String>
     req_tx
 }
 
-const CARD: egui::Vec2 = vec2(150.0, 285.0);
-
 /// Cards that fill the browse area (full rows only, at least one row), below the tool bar.
 fn per_page_for(area: egui::Vec2) -> u32 {
     let cols = ((area.x + 8.0) / (CARD.x + 8.0)).floor().max(1.0);
     let rows = ((area.y - 40.0) / (CARD.y + 8.0)).ceil().max(1.0);
     (cols * rows) as u32
 }
-const COVER_H: f32 = 220.0;
-
 impl App {
     pub(crate) fn thumb(&mut self, url: &str) -> Option<egui::TextureHandle> {
         if url.is_empty() {
@@ -182,13 +179,8 @@ impl App {
     }
 
     pub(crate) fn paint_cover(&mut self, ui: &egui::Ui, url: &str, rect: Rect) {
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, Color32::from_gray(40));
-        if let Some(tex) = self.thumb(url) {
-            let s = tex.size_vec2();
-            let scale = (rect.width() / s.x).min(rect.height() / s.y);
-            painter.image(tex.id(), Rect::from_center_size(rect.center(), s * scale), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-        }
+        let tex = self.thumb(url);
+        widgets::paint_cover(&ui.painter_at(rect), rect, tex.as_ref());
     }
 
     /// The source picker: the title of the phone app bar, the start of the strip on wide windows.
@@ -334,16 +326,16 @@ impl App {
                 Some(Ok(l)) if grouped => series_cards(&l.items),
                 Some(Ok(l)) => l.items.iter().map(|i| (i.clone(), None, i.title.clone())).collect::<Vec<_>>(),
                 Some(Err(e)) => {
-                    ui.colored_label(Color32::from_rgb(230, 120, 100), e);
+                    ui.colored_label(theme::FAILED, e);
                     return;
                 }
                 None => return,
             };
             if items.is_empty() {
-                ui.label("No results.");
+                widgets::empty_state(ui, "No results", "", &[]);
                 return;
             }
-            let (card, cover_h) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
+            let (card, _) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
             let cols = ((ui.available_width() + 8.0) / (card.x + 8.0))
                 .floor()
                 .max(1.0) as usize;
@@ -358,60 +350,27 @@ impl App {
                     for row in range {
                         ui.horizontal(|ui| {
                             for (item, group, pull_title) in items.iter().skip(row * cols).take(cols) {
-                                let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
-                                let cover = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
-                                self.paint_cover(ui, &item.cover, cover);
                                 // Manga listings are whole series; comic posts are issues unless grouped into a series card.
                                 let is_series = series_source || group.is_some();
-                                crate::sortbar::kind_badge(&ui.painter_at(cover), cover, is_series);
                                 let have = if is_series {
                                     have_series.contains(&sources::norm_series(&sources::series_name(&item.title)))
                                 } else {
                                     let (s, n) = sources::split_title(&item.title);
                                     !n.is_empty() && have_issues.contains(&(sources::norm_series(&s), crate::metron::norm_number(&n)))
                                 };
-                                if have {
-                                    let b = Rect::from_min_size(cover.left_top() + vec2(6.0, 6.0), vec2(72.0, 20.0));
-                                    let p = ui.painter_at(cover);
-                                    p.rect_filled(b, 4.0, Color32::from_rgb(40, 140, 70));
-                                    p.text(b.center(), egui::Align2::CENTER_CENTER, "In library", egui::FontId::proportional(12.0), Color32::WHITE);
-                                }
-                                if resp.hovered() {
-                                    ui.painter().rect_stroke(
-                                        cover,
-                                        4.0,
-                                        egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                let text = Rect::from_min_max(
-                                    egui::pos2(rect.left(), cover.bottom() + 4.0),
-                                    rect.max,
-                                );
-                                let p = ui.painter_at(text);
-                                let g = p.layout(
-                                    item.title.clone(),
-                                    egui::FontId::proportional(13.0),
-                                    ui.visuals().strong_text_color(),
-                                    card.x,
-                                );
-                                let h = g.size().y;
-                                p.galley(text.min, g, Color32::WHITE);
-                                let g2 = p.layout(
-                                    item.subtitle.clone(),
-                                    egui::FontId::proportional(11.0),
-                                    ui.visuals().weak_text_color(),
-                                    card.x,
-                                );
-                                p.galley(text.min + vec2(0.0, h + 2.0), g2, Color32::WHITE);
                                 let (on, busy) = self.source_pull_state(&item.url);
-                                if crate::pulls::pull_pill(
-                                    ui,
-                                    cover,
-                                    ("browse_pull", &item.url),
-                                    on,
-                                    busy,
-                                ) {
+                                let tex = self.thumb(&item.cover);
+                                let c = widgets::Card {
+                                    title: &item.title,
+                                    subtitle: &item.subtitle,
+                                    status: have.then_some(("In library", theme::ON_DEVICE)),
+                                    series: is_series,
+                                    stacked: is_series,
+                                    pill: Some((ui.scope_id().with(("browse_pull", &item.url)), on, busy)),
+                                    ..Default::default()
+                                };
+                                let (resp, pill_clicked) = widgets::cover_card(ui, tex.as_ref(), &c);
+                                if pill_clicked {
                                     pull = Some((item.url.clone(), pull_title.clone()));
                                 }
                                 let resp = resp.on_hover_text(&item.title);
@@ -582,7 +541,7 @@ impl App {
         let Some(series) = self.browse.series.clone() else {
             egui::CentralPanel::default().show(ui, |ui| {
                 if let Some(e) = &self.browse.series_err {
-                    ui.colored_label(Color32::from_rgb(230, 120, 100), e);
+                    ui.colored_label(theme::FAILED, e);
                 } else {
                     ui.spinner();
                 }
@@ -652,7 +611,7 @@ impl App {
                                 if ui.button("Read").clicked() {
                                     open = Some(comic_id);
                                 }
-                                ui.label(egui::RichText::new("In library").color(Color32::from_rgb(90, 180, 110)));
+                                ui.label(egui::RichText::new("In library").color(theme::ON_DEVICE));
                             } else {
                                 let mut cancel = false;
                                 match self.dl_state(&key) {
@@ -663,7 +622,7 @@ impl App {
                                         if ui.button("Retry").on_hover_text(e).clicked() {
                                             queue.push(issue.clone());
                                         }
-                                        ui.colored_label(Color32::from_rgb(230, 120, 100), "Failed");
+                                        ui.colored_label(theme::FAILED, "Failed");
                                     }
                                     // Done but no longer in the library (removed), cancelled, or never tried.
                                     _ => {

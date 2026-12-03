@@ -7,8 +7,9 @@ use crate::anilist;
 use crate::metron::{self, norm_number, Date, MIssue, MSeries};
 use crate::sources::{Issue, SeriesInfo};
 use crate::sortbar::{dir, filter_box, has, sort_bar};
-use crate::{App, DlState, Msg, View};
-use egui::{Color32, Rect, Sense, vec2};
+use crate::widgets::{self, CARD, COVER_H};
+use crate::{theme, App, DlState, Msg, View};
+use egui::{Color32, Sense, vec2};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -220,44 +221,18 @@ enum Act {
     Chapters(i64, Vec<(String, String)>),
 }
 
-const CARD: egui::Vec2 = vec2(150.0, 268.0);
-const COVER_H: f32 = 220.0;
 const WEEK_TTL_CURRENT: i64 = 12 * 3600;
 const WEEK_TTL_PAST: i64 = 7 * 24 * 3600;
 const SERIES_TTL: i64 = 24 * 3600;
 const AUTO_EVERY: f64 = 6.0 * 3600.0;
 
-const PULLED_GOLD: Color32 = Color32::from_rgb(250, 200, 60);
-const PULL_HINT: &str = "Follow this series: new releases show up under Pulls";
-const UNPULL_HINT: &str = "Click to stop pulling this series";
+pub(crate) const PULL_HINT: &str = "Follow this series: new releases show up under Pulls";
+pub(crate) const UNPULL_HINT: &str = "Click to stop pulling this series";
 
 /// "+ Pull" / "Pulled" toggle button (series pages).
 pub(crate) fn pull_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
-    let b = if on { egui::Button::new(egui::RichText::new("Pulled").color(Color32::BLACK)).fill(PULLED_GOLD) } else { egui::Button::new("+ Pull") };
+    let b = if on { egui::Button::new(egui::RichText::new("Pulled").color(theme::INK_DARK)).fill(theme::PULLED) } else { egui::Button::new("+ Pull") };
     ui.add(b).on_hover_text(if on { UNPULL_HINT } else { PULL_HINT })
-}
-
-/// "+ Pull" / "Pulled" pill painted over the bottom of a cover, without taking layout space
-/// (a placed widget would shift the next card). Returns true when clicked.
-pub(crate) fn pull_pill(ui: &mut egui::Ui, cover: Rect, salt: impl std::hash::Hash + std::fmt::Debug, on: bool, busy: bool) -> bool {
-    let rect = Rect::from_min_size(cover.left_bottom() + vec2(6.0, -30.0), vec2(cover.width() - 12.0, 24.0));
-    let b = ui.interact(rect, ui.scope_id().with(salt), if busy { Sense::hover() } else { Sense::click() });
-    let fill = if on {
-        PULLED_GOLD
-    } else if b.hovered() && !busy {
-        ui.visuals().widgets.hovered.weak_bg_fill
-    } else {
-        ui.visuals().widgets.inactive.weak_bg_fill
-    };
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, fill);
-    let (label, color) = match (busy, on) {
-        (true, _) => ("Finding…", ui.visuals().weak_text_color()),
-        (false, true) => ("Pulled", Color32::BLACK),
-        (false, false) => ("+ Pull", ui.visuals().strong_text_color()),
-    };
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(14.0), color);
-    !busy && b.on_hover_text(if on { UNPULL_HINT } else { PULL_HINT }).clicked()
 }
 
 /// What to do with a Browse series once it is matched to a tracker series.
@@ -353,14 +328,6 @@ fn pick_by_subtitle(results: &[(MSeries, String)], name: &str, sub: &str, year: 
     [exact, with_prefix, ends].into_iter().find(|v| !v.is_empty()).and_then(|v| pick_run(&v, year))
 }
 
-/// A fixed-width row cell with its content left-aligned and vertically centered.
-fn cell(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui) -> egui::Response) {
-    ui.allocate_ui_with_layout(vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.set_min_width(width);
-        add(ui);
-    });
-}
-
 /// Filled five-point star, drawn as a triangle fan (the default font has no star glyph).
 fn paint_star(painter: &egui::Painter, center: egui::Pos2, r: f32, color: Color32) {
     let mut mesh = egui::Mesh::default();
@@ -385,7 +352,7 @@ pub fn stars(ui: &mut egui::Ui, rating: u8) -> Option<u8> {
         for n in 1..=5u8 {
             let (rect, r) = ui.allocate_exact_size(vec2(size, size), Sense::click());
             let lit = n <= rating || r.hovered();
-            let color = if lit { Color32::from_rgb(250, 200, 60) } else { Color32::from_gray(80) };
+            let color = if lit { theme::PULLED } else { theme::HI };
             paint_star(ui.painter(), rect.center(), size * 0.42, color);
             if r.on_hover_text(format!("{n} star{}", if n == 1 { "" } else { "s" })).clicked() {
                 out = Some(if n == rating { 0 } else { n });
@@ -910,7 +877,7 @@ impl App {
         match &self.pulls.search_results {
             None => {}
             Some(Err(e)) => {
-                ui.colored_label(Color32::from_rgb(230, 120, 100), e);
+                ui.colored_label(theme::FAILED, e);
             }
             Some(Ok(v)) if v.is_empty() => {
                 ui.label("No series found.");
@@ -946,18 +913,13 @@ impl App {
                         .max_height(420.0)
                         .show(ui, |ui| {
                             for (s, cover) in &v {
-                                ui.horizontal(|ui| {
-                                    let (rect, _) =
-                                        ui.allocate_exact_size(vec2(40.0, 60.0), Sense::hover());
-                                    self.paint_cover(ui, cover, rect);
-                                    ui.vertical(|ui| {
-                                        ui.strong(s.label());
-                                        ui.weak(sub(s));
-                                        if ui.button("Link to this series").clicked() {
-                                            acts.push(Act::Link(local, s.id));
-                                        }
-                                    });
+                                let (label, line) = (s.label(), sub(s));
+                                let (thumb, _) = widgets::list_row(ui, widgets::Row { title: &label, subtitle: &line, ..Default::default() }, |ui| {
+                                    if ui.button("Link to this series").clicked() {
+                                        acts.push(Act::Link(local, s.id));
+                                    }
                                 });
+                                self.paint_cover(ui, cover, thumb.rect);
                             }
                         });
                     return;
@@ -968,63 +930,24 @@ impl App {
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             for (s, cover) in &v {
-                                let (card, cover_h) =
-                                    crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
-                                let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
-                                if !ui.is_rect_visible(rect) {
+                                let on = pulled.contains(&s.id);
+                                let tex = self.thumb(cover);
+                                let (label, line) = (s.label(), sub(s));
+                                let card = widgets::Card {
+                                    title: &label,
+                                    subtitle: &line,
+                                    series: true,
+                                    stacked: true,
+                                    pulled: on,
+                                    pill: Some((ui.scope_id().with(("pull", s.id)), on, false)),
+                                    placeholder: if cover.is_empty() { "No cover" } else { "" },
+                                    ..Default::default()
+                                };
+                                let (resp, pill_clicked) = widgets::cover_card(ui, tex.as_ref(), &card);
+                                if !ui.is_rect_visible(resp.rect) {
                                     continue;
                                 }
-                                let cover_rect =
-                                    Rect::from_min_size(rect.min, vec2(card.x, cover_h));
-                                self.paint_cover(ui, cover, cover_rect);
-                                let painter = ui.painter_at(rect);
-                                crate::sortbar::kind_badge(&painter, cover_rect, true);
-                                let on = pulled.contains(&s.id);
-                                if on {
-                                    painter.rect_stroke(
-                                        cover_rect,
-                                        4.0,
-                                        egui::Stroke::new(3.0, Color32::from_rgb(250, 200, 60)),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                } else if resp.hovered() {
-                                    painter.rect_stroke(
-                                        cover_rect,
-                                        4.0,
-                                        egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                if cover.is_empty() {
-                                    painter.text(
-                                        cover_rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        "No cover",
-                                        egui::FontId::proportional(12.0),
-                                        Color32::GRAY,
-                                    );
-                                }
-                                let text = Rect::from_min_max(
-                                    egui::pos2(rect.left(), cover_rect.bottom() + 4.0),
-                                    rect.max,
-                                );
-                                let p = painter.with_clip_rect(text);
-                                let g = p.layout(
-                                    s.label(),
-                                    egui::FontId::proportional(13.0),
-                                    ui.visuals().strong_text_color(),
-                                    card.x,
-                                );
-                                let h = g.size().y;
-                                p.galley(text.min, g, Color32::WHITE);
-                                let g2 = p.layout(
-                                    sub(s),
-                                    egui::FontId::proportional(11.0),
-                                    ui.visuals().weak_text_color(),
-                                    card.x,
-                                );
-                                p.galley(text.min + vec2(0.0, h + 2.0), g2, Color32::WHITE);
-                                if pull_pill(ui, cover_rect, ("pull", s.id), on, false) {
+                                if pill_clicked {
                                     acts.push(Act::Pull(s.id, !on));
                                 }
                                 let resp = resp.on_hover_text(s.label());
@@ -1090,12 +1013,15 @@ impl App {
         self.ensure_week(&ctx, this_week.add_days(7), false);
         let pulls = self.db.pulls();
         if pulls.is_empty() {
-            ui.heading("Nothing pulled yet");
-            ui.label("Pulling a series follows it: new issues (comics) or volumes (manga) show up here, and can download automatically.");
-            ui.add_space(6.0);
-            ui.label("1. In the bar above, choose Comics or Manga and type the series name, then press Find.");
-            ui.label("2. Press + Pull under the series you want.");
-            ui.label("You can also pull from Browse: open a series and press Pull series…");
+            widgets::empty_state(
+                ui,
+                "Nothing pulled yet",
+                "Pulling a series follows it: new issues (comics) or volumes (manga) show up here, and can download automatically.\n\n\
+                 1. In the bar above, choose Comics or Manga and type the series name, then press Find.\n\
+                 2. Press + Pull under the series you want.\n\
+                 You can also pull from Browse: open a series and press Pull series…",
+                &[],
+            );
             return;
         }
         let pulled: HashSet<i64> = pulls.iter().map(|p| p.0).collect();
@@ -1166,14 +1092,12 @@ impl App {
                 ui.weak("No upcoming issues known for the next four weeks.");
             }
             for is in &coming {
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(vec2(32.0, 48.0), Sense::hover());
-                    self.paint_cover(ui, &is.image, rect);
-                    ui.add_sized([96.0, 18.0], egui::Label::new(egui::RichText::new(&is.store_date).weak()));
-                    if ui.link(is.label()).clicked() {
-                        acts.push(Act::OpenSeries(is.series_id));
-                    }
-                });
+                let label = is.label();
+                let (thumb, title) = widgets::list_row(ui, widgets::Row { title: &label, subtitle: &is.store_date, ..Default::default() }, |_| {});
+                self.paint_cover(ui, &is.image, thumb.rect);
+                if title.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    acts.push(Act::OpenSeries(is.series_id));
+                }
             }
         });
     }
@@ -1210,7 +1134,7 @@ impl App {
             }
         });
         if let Some(e) = &self.pulls.week_err {
-            ui.colored_label(Color32::from_rgb(230, 120, 100), e);
+            ui.colored_label(theme::FAILED, e);
         }
         let issues = self.db.issues_between(&start.to_string(), &start.add_days(6).to_string());
         let pulled: HashSet<i64> = self.db.pulls().into_iter().map(|p| p.0).collect();
@@ -1218,7 +1142,9 @@ impl App {
         let f = self.pulls.filter.to_lowercase();
         let issues: Vec<MIssue> = issues.into_iter().filter(|i| f.is_empty() || i.label().to_lowercase().contains(&f)).collect();
         if issues.is_empty() && !self.pulls.loading_weeks.contains(&start) {
-            ui.label("No releases cached for this week. Press Refresh to load them.");
+            if widgets::empty_state(ui, "No releases", "No releases cached for this week. Press Refresh to load them.", &["Refresh"]).is_some() {
+                acts.push(Act::RefreshWeek);
+            }
             return;
         }
         let mut issues = issues;
@@ -1243,65 +1169,25 @@ impl App {
     }
 
     fn issue_card(&mut self, ui: &mut egui::Ui, is: &MIssue, pulled: bool, wanted: bool, lists: &[(i64, String, i64)], acts: &mut Vec<Act>) {
-        let (card, cover_h) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
-        let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
-        if !ui.is_rect_visible(rect) {
-            return;
-        }
-        let cover = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
-        self.paint_cover(ui, &is.image, cover);
-        let painter = ui.painter_at(rect);
-        crate::sortbar::kind_badge(&painter, cover, false);
         let owned = self.owned.get(is);
         let dl = if owned.is_none() { self.issue_dl(is.id).map(|d| d.1) } else { None };
-        let badge = match owned {
-            Some((_, true)) => Some(("Read", Color32::from_rgb(40, 140, 70))),
-            Some((_, false)) => Some(("Owned", Color32::from_rgb(60, 110, 190))),
-            None if self.pulls.finding.contains(&is.id) => {
-                Some(("Searching", Color32::from_gray(90)))
-            }
-            None if matches!(dl, Some(DlState::Queued)) => Some(("Queued", Color32::from_gray(90))),
-            None if matches!(dl, Some(DlState::Running(..))) => Some(("Getting", Color32::from_rgb(60, 110, 190))),
-            None if matches!(dl, Some(DlState::Failed(_))) => Some(("Failed", Color32::from_rgb(190, 70, 60))),
-            None if wanted => Some(("Wanted", Color32::from_rgb(190, 120, 40))),
+        let status = match owned {
+            Some(_) => Some(("Owned", theme::ON_DEVICE)),
+            None if self.pulls.finding.contains(&is.id) => Some(("Searching", theme::SCRIM)),
+            None if matches!(dl, Some(DlState::Queued)) => Some(("Queued", theme::SCRIM)),
+            None if matches!(dl, Some(DlState::Running(..))) => Some(("Getting", theme::ACCENT)),
+            None if matches!(dl, Some(DlState::Failed(_))) => Some(("Failed", theme::FAILED)),
+            None if wanted => Some(("Wanted", theme::PULLED)),
             None => None,
         };
-        if let Some((text, color)) = badge {
-            let b = Rect::from_min_size(cover.left_top() + vec2(6.0, 6.0), vec2(62.0, 20.0));
-            painter.rect_filled(b, 4.0, color);
-            painter.text(
-                b.center(),
-                egui::Align2::CENTER_CENTER,
-                text,
-                egui::FontId::proportional(12.0),
-                Color32::WHITE,
-            );
+        let (size, _) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
+        let tex = if ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) { self.thumb(&is.image) } else { None };
+        let label = is.label();
+        let card = widgets::Card { title: &label, status, read: matches!(owned, Some((_, true))), pulled, ..Default::default() };
+        let (resp, _) = widgets::cover_card(ui, tex.as_ref(), &card);
+        if !ui.is_rect_visible(resp.rect) {
+            return;
         }
-        if pulled {
-            painter.rect_stroke(
-                cover,
-                4.0,
-                egui::Stroke::new(3.0, Color32::from_rgb(250, 200, 60)),
-                egui::StrokeKind::Inside,
-            );
-        } else if resp.hovered() {
-            painter.rect_stroke(
-                cover,
-                4.0,
-                egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let text = Rect::from_min_max(egui::pos2(rect.left(), cover.bottom() + 4.0), rect.max);
-        let p = painter.with_clip_rect(text);
-        let g = p.layout(
-            is.label(),
-            egui::FontId::proportional(13.0),
-            ui.visuals().strong_text_color(),
-            card.x,
-        );
-        p.galley(text.min, g, Color32::WHITE);
-
         let resp = resp.on_hover_text(format!("{}\nReleased {}", is.label(), is.store_date));
         if resp.clicked() {
             acts.push(Act::OpenSeries(is.series_id));
@@ -1313,7 +1199,7 @@ impl App {
     fn dl_shown(&self, ui: &mut egui::Ui, issue_id: i64, width: f32, acts: &mut Vec<Act>) -> bool {
         let Some((key, state)) = self.issue_dl(issue_id) else { return false };
         if let DlState::Failed(e) = &state {
-            ui.colored_label(Color32::from_rgb(230, 120, 100), "Failed").on_hover_text(e);
+            ui.colored_label(theme::FAILED, "Failed").on_hover_text(e);
             return false;
         }
         if crate::downloads::dl_progress(ui, &state, width) {
@@ -1366,7 +1252,7 @@ impl App {
     fn my_pulls_ui(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let pulls = self.db.pulls();
         if pulls.is_empty() {
-            ui.label("You aren't pulling any series yet. Use Pull on a release, a series page, or Find a series above.");
+            widgets::empty_state(ui, "No pulls yet", "You aren't pulling any series yet. Use Pull on a release, a series page, or Find a series above.", &[]);
             return;
         }
         let today = Date::today().to_string();
@@ -1434,7 +1320,7 @@ impl App {
                 }
                 ui.end_row();
                 for r in &rows {
-                    let (rect, cover) = ui.allocate_exact_size(vec2(56.0, 84.0), Sense::click());
+                    let (rect, cover) = ui.allocate_exact_size(widgets::THUMB, Sense::click());
                     self.paint_cover(ui, &r.cover, rect);
                     if cover.on_hover_text("Open series").clicked() {
                         acts.push(Act::OpenSeries(r.id));
@@ -1461,7 +1347,7 @@ impl App {
     fn want_ui(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let mut wanted: Vec<MIssue> = self.db.wanted().into_iter().filter_map(|id| self.db.issue(id)).collect();
         if wanted.is_empty() {
-            ui.label("Your want list is empty. Use Want on an issue you don't own.");
+            widgets::empty_state(ui, "Nothing wanted", "Your want list is empty. Use Want on an issue you don't own.", &[]);
             return;
         }
         ui.horizontal_wrapped(|ui| {
@@ -1479,9 +1365,11 @@ impl App {
         sort_issues(&mut wanted, self.pulls.want_sort, self.pulls.want_desc);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for is in &wanted {
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(vec2(40.0, 60.0), Sense::hover());
-                    self.paint_cover(ui, &is.image, rect);
+                let label = is.label();
+                let (thumb, title) = widgets::list_row(ui, widgets::Row { title: &label, subtitle: &is.store_date, ..Default::default() }, |ui| {
+                    if ui.button("Remove").clicked() {
+                        acts.push(Act::Want(is.id, false));
+                    }
                     match self.owned.get(is) {
                         Some((comic, _)) => {
                             if comic != NO_FILE && ui.button("Read").clicked() {
@@ -1495,14 +1383,11 @@ impl App {
                             }
                         }
                     }
-                    if ui.button("Remove").clicked() {
-                        acts.push(Act::Want(is.id, false));
-                    }
-                    if ui.link(is.label()).clicked() {
-                        acts.push(Act::OpenSeries(is.series_id));
-                    }
-                    ui.weak(&is.store_date);
                 });
+                self.paint_cover(ui, &is.image, thumb.rect);
+                if title.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    acts.push(Act::OpenSeries(is.series_id));
+                }
             }
         });
     }
@@ -1618,7 +1503,7 @@ impl App {
                     ui.label(&s.description);
                 }
                 if let Some(e) = self.pulls.series_err.get(&id) {
-                    ui.colored_label(Color32::from_rgb(230, 120, 100), e);
+                    ui.colored_label(theme::FAILED, e);
                 }
             });
         });
@@ -1653,7 +1538,7 @@ impl App {
                         ui.add_space(8.0);
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(sel.label()).strong().size(16.0));
+                                ui.label(egui::RichText::new(sel.label()).strong().size(theme::sized(ui, theme::TITLE)));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.button("Close").clicked() {
                                         acts.push(Act::SelectIssue(None));
@@ -1755,70 +1640,67 @@ impl App {
             let tiny = ui.available_width() < 500.0;
             egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, view.len(), |ui, range| {
                 for &is in &view[range] {
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(row_h);
-                        let (rect, thumb) = ui.allocate_exact_size(vec2(40.0, 60.0), Sense::click());
-                        self.paint_cover(ui, &is.image, rect);
-                        if thumb.on_hover_text("Details").clicked() {
-                            acts.push(Act::SelectIssue(Some(is.id)));
-                        }
-                        let owned = self.owned.get(is);
-                        let is_wanted = wanted.contains(&is.id);
-                        let (chip, color) = match owned {
-                            Some((_, true)) => ("Read", Color32::from_rgb(90, 180, 110)),
-                            Some((_, false)) => ("Owned", Color32::from_rgb(110, 160, 230)),
-                            None if is.store_date.is_empty() || is.store_date > today => ("Upcoming", Color32::GRAY),
-                            None if is_wanted => ("Wanted", Color32::from_rgb(230, 160, 70)),
-                            None => ("Missing", Color32::from_rgb(230, 120, 100)),
-                        };
-                        // Left-aligned fixed-width cells (add_sized centers text, so "Read" and "Missing" started at
-                        // different places).
-                        cell(ui, 70.0, row_h, |ui| ui.label(egui::RichText::new(chip).color(color)));
-                        let selected = self.pulls.selected_issue == Some(is.id);
-                        if ui.add_sized([90.0, 24.0], egui::Button::selectable(selected, is.short())).on_hover_text("Details and credits").clicked() {
-                            acts.push(Act::SelectIssue(if selected { None } else { Some(is.id) }));
-                        }
-                        if !tiny {
-                            // Fixed width: an issue without a date would shift the rest of its row.
-                            cell(ui, 84.0, row_h, |ui| ui.weak(&is.store_date));
-                        }
-                        if !narrow && let Some(r) = stars(ui, self.db.mark("issue", is.id).rating) {
-                            acts.push(Act::Rate("issue", is.id, r));
-                        }
-                        let released = !is.store_date.is_empty() && is.store_date <= today;
-                        let dl_w = if tiny { 120.0 } else { 170.0 };
-                        ui.allocate_ui_with_layout(vec2(dl_w, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.set_min_width(dl_w);
-                            match owned {
-                                Some((comic, _)) => {
-                                    if comic != NO_FILE && ui.button("Read").clicked() {
-                                        acts.push(Act::Read(comic));
+                    let owned = self.owned.get(is);
+                    let is_wanted = wanted.contains(&is.id);
+                    let chip = match owned {
+                        Some((_, true)) => ("Read", theme::TEXT),
+                        Some((_, false)) => ("Owned", theme::ON_DEVICE),
+                        None if is.store_date.is_empty() || is.store_date > today => ("Upcoming", theme::WEAK),
+                        None if is_wanted => ("Wanted", theme::PULLED),
+                        None => ("Missing", theme::WEAK),
+                    };
+                    let selected = self.pulls.selected_issue == Some(is.id);
+                    let label = is.label();
+                    let date = if tiny { "" } else { is.store_date.as_str() };
+                    let row = widgets::Row { title: &label, subtitle: date, chip: Some(chip), selected, ..Default::default() };
+                    // Fixed height: rows of a virtual list.
+                    let (thumb, title) = ui
+                        .allocate_ui_with_layout(vec2(ui.available_width(), row_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.set_min_height(row_h);
+                            widgets::list_row(ui, row, |ui| {
+                                let mut more = |ui: &mut egui::Ui| {
+                                    if let Some(pick) = add_to_list_menu(ui, &lists) {
+                                        acts.push(Act::AddToList(pick, is.id));
                                     }
-                                }
-                                None if self.dl_shown(ui, is.id, dl_w, &mut acts) => {}
-                                None if released => {
-                                    let busy = self.pulls.finding.contains(&is.id);
-                                    if ui.add_enabled(!busy, egui::Button::new(if busy { "Searching…" } else { "Download" })).clicked() {
-                                        acts.push(Act::Download(is.clone()));
+                                    if owned.is_none() && ui.selectable_label(is_wanted, "Want").clicked() {
+                                        acts.push(Act::Want(is.id, !is_wanted));
                                     }
+                                };
+                                if narrow {
+                                    ui.menu_button("…", more);
+                                } else {
+                                    more(ui);
                                 }
-                                None => {}
-                            }
-                        });
-                        let mut more = |ui: &mut egui::Ui| {
-                            if owned.is_none() && ui.selectable_label(is_wanted, "Want").clicked() {
-                                acts.push(Act::Want(is.id, !is_wanted));
-                            }
-                            if let Some(pick) = add_to_list_menu(ui, &lists) {
-                                acts.push(Act::AddToList(pick, is.id));
-                            }
-                        };
-                        if narrow {
-                            ui.menu_button("…", more);
-                        } else {
-                            more(ui);
-                        }
-                    });
+                                let released = !is.store_date.is_empty() && is.store_date <= today;
+                                let dl_w = if tiny { 120.0 } else { 170.0 };
+                                ui.allocate_ui_with_layout(vec2(dl_w, row_h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.set_min_width(dl_w);
+                                    match owned {
+                                        Some((comic, _)) => {
+                                            if comic != NO_FILE && ui.button("Read").clicked() {
+                                                acts.push(Act::Read(comic));
+                                            }
+                                        }
+                                        None if self.dl_shown(ui, is.id, dl_w, &mut acts) => {}
+                                        None if released => {
+                                            let busy = self.pulls.finding.contains(&is.id);
+                                            if ui.add_enabled(!busy, egui::Button::new(if busy { "Searching…" } else { "Download" })).clicked() {
+                                                acts.push(Act::Download(is.clone()));
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                });
+                                if !narrow && let Some(r) = stars(ui, self.db.mark("issue", is.id).rating) {
+                                    acts.push(Act::Rate("issue", is.id, r));
+                                }
+                            })
+                        })
+                        .inner;
+                    self.paint_cover(ui, &is.image, thumb.rect);
+                    if thumb.on_hover_text("Details").clicked() || title.on_hover_text("Details and credits").clicked() {
+                        acts.push(Act::SelectIssue(if selected { None } else { Some(is.id) }));
+                    }
                 }
             });
         });
@@ -1897,7 +1779,7 @@ impl App {
         let mut acts = Vec::new();
         crate::sortbar::card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("Link “{name}” to Metron")).strong().size(egui::TextStyle::Body.resolve(ui.style()).size + 2.0));
+                ui.label(egui::RichText::new(format!("Link “{name}” to Metron")).strong().size(theme::sized(ui, theme::TITLE)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Cancel").clicked() {
                         open = false;
@@ -2009,25 +1891,20 @@ impl App {
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
                 for (i, (s, cover)) in c.candidates.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        let (rect, thumb) = ui.allocate_exact_size(vec2(40.0, 60.0), Sense::click());
-                        self.paint_cover(ui, cover, rect);
-                        ui.vertical(|ui| {
-                            ui.strong(&s.name);
-                            let years = if s.year_began > 0 { s.year_began.to_string() } else { String::new() };
-                            let issues = if s.issue_count > 0 { format!("{} issues", s.issue_count) } else { String::new() };
-                            let line: Vec<&str> = [s.publisher.as_str(), years.as_str(), issues.as_str()].into_iter().filter(|x| !x.is_empty()).collect();
-                            ui.weak(line.join(" · "));
-                            ui.horizontal(|ui| {
-                                if ui.button("This one").clicked() || thumb.clicked() {
-                                    picked = Some(s.clone());
-                                }
-                                if i == 0 && c.candidates.len() > 1 {
-                                    ui.weak("Best guess");
-                                }
-                            });
-                        });
+                    let years = if s.year_began > 0 { s.year_began.to_string() } else { String::new() };
+                    let issues = if s.issue_count > 0 { format!("{} issues", s.issue_count) } else { String::new() };
+                    let line = [s.publisher.as_str(), years.as_str(), issues.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+                    let best = i == 0 && c.candidates.len() > 1;
+                    let row = widgets::Row { title: &s.name, subtitle: &line, chip: best.then_some(("Best guess", theme::ACCENT)), ..Default::default() };
+                    let (thumb, _) = widgets::list_row(ui, row, |ui| {
+                        if ui.button("This one").clicked() {
+                            picked = Some(s.clone());
+                        }
                     });
+                    self.paint_cover(ui, cover, thumb.rect);
+                    if thumb.clicked() {
+                        picked = Some(s.clone());
+                    }
                     ui.separator();
                 }
             });

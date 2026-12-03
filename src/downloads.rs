@@ -19,7 +19,7 @@ pub struct DownloadsView {
     show: Show,
     newest_first: bool,
 }
-use egui::Color32;
+use crate::{theme, widgets};
 
 enum Action {
     Cancel(String),
@@ -98,7 +98,7 @@ impl App {
             ui.weak(format!("{active} active · {} total", self.downloads.len()));
             ui.separator();
             if self.downloads.is_empty() {
-                ui.weak("Nothing downloaded yet. Use Download on a comic in Browse or Pulls.");
+                widgets::empty_state(ui, "No downloads", "Nothing downloaded yet. Use Download on a comic in Browse or Pulls.", &[]);
             }
             let t = self.dl_view.text.to_lowercase();
             let show = self.dl_view.show;
@@ -120,18 +120,9 @@ impl App {
             }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 for e in &rows {
-                    crate::sortbar::card(ui, |ui| ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 60.0), egui::Sense::hover());
-                        self.paint_cover(ui, &e.series.cover, rect);
-                        ui.vertical(|ui| {
-                            ui.label(&e.issue.title);
-                            ui.weak(&e.series.title);
-                            // Shown, not a tooltip: touch screens can't hover.
-                            if let DlState::Failed(err) = &e.state {
-                                ui.add(egui::Label::new(egui::RichText::new(err).small().color(Color32::from_rgb(230, 120, 100))).wrap());
-                            }
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let error = if let DlState::Failed(err) = &e.state { Some(err.as_str()) } else { None };
+                    let row = widgets::Row { title: &e.issue.title, subtitle: &e.series.title, error, ..Default::default() };
+                    let thumb = crate::sortbar::card(ui, |ui| widgets::list_row(ui, row, |ui| {
                             let key = e.key.clone();
                             match &e.state {
                                 DlState::Queued => {
@@ -150,7 +141,7 @@ impl App {
                                     } else {
                                         (0.0, format!("{:.0} MB", mb(*d)))
                                     };
-                                    ui.add(egui::ProgressBar::new(frac).desired_width(160.0).text(text));
+                                    ui.add(egui::ProgressBar::new(frac).fill(theme::ACCENT).desired_width(160.0).text(text));
                                 }
                                 DlState::Done => {
                                     if ui.button("Remove from list").clicked() {
@@ -159,7 +150,7 @@ impl App {
                                     if ui.button("Read").clicked() {
                                         actions.push(Action::Read(key));
                                     }
-                                    ui.colored_label(Color32::from_rgb(90, 180, 110), "Done");
+                                    ui.colored_label(theme::ON_DEVICE, "Done");
                                 }
                                 DlState::Failed(err) => {
                                     if ui.button("Remove from list").clicked() {
@@ -172,7 +163,7 @@ impl App {
                                     if ui.button("Retry").clicked() {
                                         actions.push(Action::Retry(key));
                                     }
-                                    ui.colored_label(Color32::from_rgb(230, 120, 100), "Failed").on_hover_text(err);
+                                    ui.colored_label(theme::FAILED, "Failed").on_hover_text(err);
                                 }
                                 DlState::Cancelled => {
                                     if ui.button("Remove from list").clicked() {
@@ -188,8 +179,8 @@ impl App {
                                     ui.weak("Cancelled");
                                 }
                             }
-                        });
-                    }));
+                    }).0);
+                    self.paint_cover(ui, &e.series.cover, thumb.rect);
                     ui.add_space(6.0);
                 }
             });
@@ -231,8 +222,18 @@ impl App {
 }
 
 /// Queued spinner or progress bar for an active download, with a cancel button. True when cancel was clicked.
+/// Reads left to right in right-to-left layouts too (list row actions).
 pub(crate) fn dl_progress(ui: &mut egui::Ui, state: &DlState, width: f32) -> bool {
+    if !matches!(state, DlState::Queued | DlState::Running(..)) {
+        return false;
+    }
+    let rtl = ui.layout().prefer_right_to_left();
+    let cancel = rtl && ui.small_button("Cancel").clicked();
     match state {
+        DlState::Queued if rtl => {
+            ui.label("Queued");
+            ui.spinner();
+        }
         DlState::Queued => {
             ui.spinner();
             ui.label("Queued");
@@ -240,9 +241,9 @@ pub(crate) fn dl_progress(ui: &mut egui::Ui, state: &DlState, width: f32) -> boo
         DlState::Running(d, t) => {
             let mb = |b: usize| b as f32 / 1_048_576.0;
             let (frac, text) = if *t > 0 { (*d as f32 / *t as f32, format!("{:.0} / {:.0} MB", mb(*d), mb(*t))) } else { (0.0, format!("{:.0} MB", mb(*d))) };
-            ui.add(egui::ProgressBar::new(frac).desired_width((width - 60.0).max(40.0)).text(text));
+            ui.add(egui::ProgressBar::new(frac).fill(theme::ACCENT).desired_width((width - 60.0).max(40.0)).text(text));
         }
-        _ => return false,
+        _ => {}
     }
-    ui.small_button("Cancel").clicked()
+    cancel || (!rtl && ui.small_button("Cancel").clicked())
 }

@@ -3,8 +3,9 @@
 use crate::db::Comic;
 use crate::lists::{add_to_list_menu, ListPick};
 use crate::sortbar::{self, dir, sort_bar};
-use crate::{app_dir, App, View};
-use egui::{Color32, Rect, Sense, Vec2, pos2, vec2};
+use crate::widgets::{self, CARD, COVER_H};
+use crate::{app_dir, theme, App, View};
+use egui::{Rect, Sense, vec2};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Filter {
@@ -190,8 +191,6 @@ enum Action {
     RemoveDownload(i64),
 }
 
-const CARD: Vec2 = vec2(150.0, 268.0);
-const COVER_H: f32 = 220.0;
 /// Covers decoded per frame, so scrolling a big library stays smooth.
 const COVER_LOADS_PER_FRAME: usize = 6;
 
@@ -242,9 +241,7 @@ impl App {
                 if crate::MOBILE {
                     self.empty_library_mobile(ui, &ctx);
                 } else {
-                    ui.centered_and_justified(|ui| {
-                        ui.label("Your library is empty.\nImport CBZ / CBR / PDF / EPUB files, or download issues from Browse.");
-                    });
+                    widgets::empty_state(ui, "Your library is empty", "Import CBZ / CBR / PDF / EPUB files, or download issues from Browse.", &[]);
                 }
                 return;
             }
@@ -501,33 +498,25 @@ impl App {
 
     /// Mobile has no file picker: comics come from the library folder (after granting access) or from Browse.
     fn empty_library_mobile(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let line = format!("Copy comics into {}, or download them from Browse.", self.lib_dir.display());
+        match widgets::empty_state(ui, "Your library is empty", &line, &["🔍 Browse comics", "⟳ Rescan folders"]) {
+            Some(0) => self.view = crate::View::Browse,
+            Some(_) => self.rescan(ctx),
+            None => {}
+        }
         ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.25);
-            ui.heading("Your library is empty");
-            ui.add_space(8.0);
-            ui.label(format!(
-                "Copy comics into {}, or download them from Browse.",
-                self.lib_dir.display()
-            ));
-            ui.add_space(16.0);
+            if ui.button("🖧 Add a network folder").clicked() {
+                self.view = crate::View::Settings;
+            }
             #[cfg(target_os = "android")]
             if !crate::android::has_storage_access() {
+                ui.add_space(8.0);
                 ui.label("First allow Panel Peeper to read that folder.");
                 if ui.button("Allow file access").clicked()
                     && let Err(e) = crate::android::request_storage_access()
                 {
                     self.status = format!("Could not open the permission page: {e}");
                 }
-                ui.add_space(8.0);
-            }
-            if ui.button("⟳ Rescan folders").clicked() {
-                self.rescan(ctx);
-            }
-            if ui.button("🖧 Add a network folder").clicked() {
-                self.view = crate::View::Settings;
-            }
-            if ui.button("🔍 Browse comics").clicked() {
-                self.view = crate::View::Browse;
             }
         });
     }
@@ -603,7 +592,7 @@ impl App {
             return None;
         }
         let mut clicked = None;
-        let (card, cover_h) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
+        let (card, _) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
         let cols = ((ui.available_width() + 8.0) / (card.x + 8.0))
             .floor()
             .max(1.0) as usize;
@@ -616,63 +605,16 @@ impl App {
                 for row in range {
                     ui.horizontal(|ui| {
                         for (name, members) in groups.iter().skip(row * cols).take(cols) {
-                            let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
-                            if !ui.is_rect_visible(rect) {
-                                continue;
-                            }
-                            let cover_rect = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
-                            let painter = ui.painter_at(rect.expand2(vec2(0.0, 6.0)));
-                            // Stacked look: a second card edge behind the cover.
-                            painter.rect_filled(
-                                cover_rect.translate(vec2(4.0, -4.0)),
-                                4.0,
-                                Color32::from_gray(60),
-                            );
-                            painter.rect_filled(cover_rect, 4.0, Color32::from_gray(40));
-                            let shelved_cover = members.is_empty().then(|| self.shelved.iter().find(|s| s.1 == *name).map(|s| s.2.clone()).unwrap_or_default());
-                            if let Some(url) = &shelved_cover {
-                                self.paint_cover(ui, url, cover_rect);
-                            } else if let Some(tex) = self.cover(ui.ctx(), self.comics[members[0]].id, loads) {
-                                let s = tex.size_vec2();
-                                let scale =
-                                    (cover_rect.width() / s.x).min(cover_rect.height() / s.y);
-                                painter.image(
-                                    tex.id(),
-                                    Rect::from_center_size(cover_rect.center(), s * scale),
-                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
-                            }
-                            crate::sortbar::kind_badge(&painter, cover_rect, true);
-                            if resp.hovered() {
-                                painter.rect_stroke(
-                                    cover_rect,
-                                    4.0,
-                                    egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
+                            let tex = if members.is_empty() {
+                                let url = self.shelved.iter().find(|s| s.1 == *name).map(|s| s.2.clone()).unwrap_or_default();
+                                self.thumb(&url)
+                            } else {
+                                self.cover(ui.ctx(), self.comics[members[0]].id, loads)
+                            };
                             let unread = members.iter().filter(|&&i| !self.comics[i].read).count();
-                            let text_rect = Rect::from_min_max(
-                                pos2(rect.left(), cover_rect.bottom() + 4.0),
-                                rect.max,
-                            );
-                            let title = painter.layout(
-                                name.clone(),
-                                egui::FontId::proportional(13.0),
-                                ui.visuals().strong_text_color(),
-                                card.x,
-                            );
-                            let h = title.size().y;
-                            let p = painter.with_clip_rect(text_rect);
-                            p.galley(text_rect.min, title, Color32::WHITE);
-                            let sub = painter.layout(
-                                if members.is_empty() { "Nothing downloaded".to_string() } else { format!("{} · {unread} unread", members.len()) },
-                                egui::FontId::proportional(11.0),
-                                ui.visuals().weak_text_color(),
-                                card.x,
-                            );
-                            p.galley(text_rect.min + vec2(0.0, h + 2.0), sub, Color32::WHITE);
+                            let sub = if members.is_empty() { "Nothing downloaded".to_string() } else { format!("{} · {unread} unread", members.len()) };
+                            let card = widgets::Card { title: name, subtitle: &sub, series: true, stacked: true, ..Default::default() };
+                            let (resp, _) = widgets::cover_card(ui, tex.as_ref(), &card);
                             if resp.on_hover_text(name).clicked() {
                                 clicked = Some(name.clone());
                             }
@@ -692,18 +634,8 @@ impl App {
         rect: Rect,
         loads: &mut usize,
     ) {
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, Color32::from_gray(40));
-        if let Some(tex) = self.cover(ui.ctx(), id, loads) {
-            let s = tex.size_vec2();
-            let scale = (rect.width() / s.x).min(rect.height() / s.y);
-            painter.image(
-                tex.id(),
-                Rect::from_center_size(rect.center(), s * scale),
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
+        let tex = self.cover(ui.ctx(), id, loads);
+        widgets::paint_cover(&ui.painter_at(rect), rect, tex.as_ref());
     }
 
     fn cover(
@@ -733,73 +665,21 @@ impl App {
     }
 
     fn card(&mut self, ui: &mut egui::Ui, c: &Comic, loads: &mut usize, actions: &mut Vec<Action>) {
-        let (card, cover_h) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
-        let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
-        if !ui.is_rect_visible(rect) {
+        // Covers load only for cards on screen (the home rows scroll sideways).
+        let (size, _) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
+        let tex = if ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, size)) { self.cover(ui.ctx(), c.id, loads) } else { None };
+        let title = c.display_title();
+        let card = widgets::Card {
+            title: &title,
+            status: c.streamed().then_some(("🖧", theme::ON_NETWORK)),
+            read: c.read,
+            progress: (!c.read && c.last_page > 0 && c.page_count > 0).then(|| (c.last_page + 1) as f32 / c.page_count as f32),
+            ..Default::default()
+        };
+        let (resp, _) = widgets::cover_card(ui, tex.as_ref(), &card);
+        if !ui.is_rect_visible(resp.rect) {
             return;
         }
-        let cover_rect = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(cover_rect, 4.0, Color32::from_gray(40));
-        if let Some(tex) = self.cover(ui.ctx(), c.id, loads) {
-            let s = tex.size_vec2();
-            let scale = (cover_rect.width() / s.x).min(cover_rect.height() / s.y);
-            let r = Rect::from_center_size(cover_rect.center(), s * scale);
-            painter.image(
-                tex.id(),
-                r,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
-        crate::sortbar::kind_badge(&painter, cover_rect, false);
-        // Progress bar / read badge.
-        if c.read {
-            let badge =
-                Rect::from_min_size(cover_rect.right_top() + vec2(-46.0, 6.0), vec2(40.0, 20.0));
-            painter.rect_filled(badge, 4.0, Color32::from_rgb(40, 140, 70));
-            painter.text(
-                badge.center(),
-                egui::Align2::CENTER_CENTER,
-                "Read",
-                egui::FontId::proportional(12.0),
-                Color32::WHITE,
-            );
-        } else if c.last_page > 0 && c.page_count > 0 {
-            let frac = (c.last_page + 1) as f32 / c.page_count as f32;
-            let bar =
-                Rect::from_min_size(cover_rect.left_bottom() - vec2(0.0, 5.0), vec2(card.x, 5.0));
-            painter.rect_filled(bar, 0.0, Color32::from_black_alpha(160));
-            painter.rect_filled(
-                Rect::from_min_size(bar.min, vec2(card.x * frac, 5.0)),
-                0.0,
-                Color32::from_rgb(70, 140, 230),
-            );
-        }
-        if c.streamed() {
-            let badge = Rect::from_min_size(cover_rect.left_top() + vec2(6.0, 6.0), vec2(22.0, 20.0));
-            painter.rect_filled(badge, 4.0, Color32::from_black_alpha(170));
-            painter.text(badge.center(), egui::Align2::CENTER_CENTER, "🖧", egui::FontId::proportional(13.0), Color32::WHITE);
-        }
-        if resp.hovered() {
-            painter.rect_stroke(
-                cover_rect,
-                4.0,
-                egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let text_rect = Rect::from_min_max(pos2(rect.left(), cover_rect.bottom() + 4.0), rect.max);
-        let galley = painter.layout(
-            c.display_title(),
-            egui::FontId::proportional(13.0),
-            ui.visuals().text_color(),
-            card.x,
-        );
-        painter
-            .with_clip_rect(text_rect)
-            .galley(text_rect.min, galley, Color32::WHITE);
-
         let resp = resp.on_hover_text(c.display_title());
         if resp.clicked() {
             actions.push(Action::Open(c.id));
@@ -864,10 +744,10 @@ impl App {
         }
         ui.add_space(6.0);
         if c.read {
-            ui.colored_label(Color32::from_rgb(90, 180, 110), "Read");
+            ui.strong("Read");
         } else if c.page_count > 0 {
             let frac = if c.last_page > 0 { (c.last_page + 1) as f32 / c.page_count as f32 } else { 0.0 };
-            ui.add(egui::ProgressBar::new(frac).desired_width(w).text(format!("Page {} of {}", c.last_page + 1, c.page_count)));
+            ui.add(egui::ProgressBar::new(frac).fill(theme::ACCENT).desired_width(w).text(format!("Page {} of {}", c.last_page + 1, c.page_count)));
         }
         if let Some(r) = crate::pulls::stars(ui, self.db.mark("comic", c.id).rating) {
             actions.push(Action::Rate(c.id, r));
@@ -1058,34 +938,22 @@ impl App {
 
     /// Inline remove confirmation at the top of the comic page.
     fn remove_card(&mut self, ui: &mut egui::Ui, c: &Comic) {
-        let mut choice = None;
-        egui::Frame::NONE
-            .fill(sortbar::card_fill(ui))
-            .stroke(egui::Stroke::new(1.0, Color32::from_rgb(200, 80, 70)))
-            .corner_radius(8)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(egui::RichText::new(format!("Remove {}?", c.display_title())).strong());
-                if c.streamed() {
-                    ui.label("The file stays on the network folder; a rescan adds it back.");
-                } else {
-                    ui.label("Removing from the library keeps the file on disk. A file in your library folder comes back on the next scan.");
-                    ui.label("Deleting the file is permanent and cannot be undone.");
-                }
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Remove from library").clicked() {
-                        choice = Some(false);
-                    }
-                    if !c.streamed() && ui.button(egui::RichText::new("Remove and delete file").color(Color32::from_rgb(230, 90, 80))).clicked() {
-                        choice = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.lib.confirm_remove = None;
-                    }
-                });
-            });
+        let title = format!("Remove {}?", c.display_title());
+        let answer = if c.streamed() {
+            widgets::confirm(ui, &title, "The file stays on the network folder; a rescan adds it back.", &["Remove from library"])
+        } else {
+            let detail = "Removing from the library keeps the file on disk. A file in your library folder comes back on the next scan.\n\
+                          Deleting the file is permanent and cannot be undone.";
+            widgets::confirm(ui, &title, detail, &["Remove from library", "Remove and delete file"])
+        };
+        let choice = match answer {
+            widgets::Confirm::Pick(i) => Some(i == 1),
+            widgets::Confirm::Cancel => {
+                self.lib.confirm_remove = None;
+                None
+            }
+            widgets::Confirm::Waiting => None,
+        };
         if let Some(delete_file) = choice {
             if delete_file {
                 let p = std::path::Path::new(&c.path);

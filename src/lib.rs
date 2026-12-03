@@ -15,6 +15,8 @@ mod reader;
 mod remote;
 mod sortbar;
 mod sources;
+mod theme;
+mod widgets;
 
 use db::{Comic, Db, SeriesMeta};
 use egui::{ColorImage, TextureHandle};
@@ -25,6 +27,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
+
+/// "Panel Peeper 0.7.7": the rail, the phone More sheet and Settings > About.
+const VERSION_LINE: &str = concat!("Panel Peeper ", env!("CARGO_PKG_VERSION"));
 
 /// True on Android and iOS: no file dialogs, no "show in folder", no command-line file.
 pub const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
@@ -767,8 +772,13 @@ impl App {
                     if ui.button("Rescan").clicked() {
                         self.scan_remote(&ctx, vec![f.clone()]);
                     }
-                    if self.remote_confirm == Some(f.id) {
-                        if ui.button("Remove: comics not downloaded leave the library").clicked() {
+                    if self.remote_confirm != Some(f.id) && ui.button("Remove").clicked() {
+                        self.remote_confirm = Some(f.id);
+                    }
+                });
+                if self.remote_confirm == Some(f.id) {
+                    match widgets::confirm(ui, "Remove this network folder?", "Comics not downloaded from it leave the library.", &["Remove"]) {
+                        widgets::Confirm::Pick(_) => {
                             for id in self.db.remove_remote_folder(f.id) {
                                 let _ = std::fs::remove_file(app_dir().join("covers").join(format!("{id}.jpg")));
                                 self.covers.remove(&id);
@@ -777,13 +787,10 @@ impl App {
                             self.load_remote_folders();
                             self.comics_dirty = true;
                         }
-                        if ui.button("Cancel").clicked() {
-                            self.remote_confirm = None;
-                        }
-                    } else if ui.button("Remove").clicked() {
-                        self.remote_confirm = Some(f.id);
+                        widgets::Confirm::Cancel => self.remote_confirm = None,
+                        widgets::Confirm::Waiting => {}
                     }
-                });
+                }
             }
             ui.add_space(4.0);
             let mut add = false;
@@ -916,25 +923,7 @@ impl App {
             return;
         }
         self.touch_applied = Some(touch);
-        ctx.global_style_mut(|s| {
-            if touch {
-                s.spacing.interact_size = egui::vec2(44.0, 44.0);
-                s.spacing.item_spacing = egui::vec2(10.0, 10.0);
-                s.spacing.button_padding = egui::vec2(14.0, 10.0);
-                s.spacing.scroll.bar_width = 14.0;
-                for font in s.text_styles.values_mut() {
-                    font.size = font.size.max(17.0);
-                }
-            } else {
-                let d = egui::Style::default();
-                s.spacing = d.spacing.clone();
-                s.text_styles = d.text_styles.clone();
-                s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-                s.spacing.button_padding = egui::vec2(8.0, 4.0);
-                s.spacing.window_margin = egui::Margin::same(12);
-                s.spacing.interact_size.y = 24.0;
-            }
-        });
+        theme::apply(ctx, touch);
     }
 
     /// Main navigation: a left rail on wide windows (desktop, tablets), a bottom tab bar on phones.
@@ -978,7 +967,7 @@ impl App {
                                     .sense(egui::Sense::click()),
                             );
                             if !collapsed {
-                                ui.label(egui::RichText::new("Panel Peeper").strong().size(16.0));
+                                ui.label(egui::RichText::new("Panel Peeper").strong().size(theme::TITLE));
                             }
                             r
                     };
@@ -1001,8 +990,12 @@ impl App {
                     self.nav_items(ui);
                     if collapsed {
                         status_toast(ui.ctx(), &self.status);
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                            ui.label(egui::RichText::new(env!("CARGO_PKG_VERSION")).size(theme::SMALL).color(theme::WEAK));
+                        });
                     } else {
                         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                            ui.label(egui::RichText::new(VERSION_LINE).size(theme::SMALL).color(theme::WEAK));
                             if !self.status.is_empty() {
                                 ui.add(
                                     egui::Label::new(
@@ -1121,25 +1114,25 @@ impl App {
                     rect.center_top() + egui::vec2(0.0, 18.0),
                     egui::Align2::CENTER_CENTER,
                     glyph,
-                    egui::FontId::proportional(20.0),
+                    egui::FontId::proportional(theme::HEADING),
                     color,
                 );
                 ui.painter().text(
                     rect.center_bottom() - egui::vec2(0.0, 9.0),
                     egui::Align2::CENTER_CENTER,
                     label,
-                    egui::FontId::proportional(12.0),
+                    egui::FontId::proportional(theme::SMALL),
                     color,
                 );
                 if !badge.is_empty() {
                     let c = rect.center_top() + egui::vec2(16.0, 8.0);
                     ui.painter()
-                        .circle_filled(c, 8.0, egui::Color32::from_rgb(200, 60, 60));
+                        .circle_filled(c, 8.0, theme::ACCENT);
                     ui.painter().text(
                         c,
                         egui::Align2::CENTER_CENTER,
                         badge,
-                        egui::FontId::proportional(10.0),
+                        egui::FontId::proportional(theme::SMALL),
                         egui::Color32::WHITE,
                     );
                 }
@@ -1157,7 +1150,7 @@ impl App {
             let modal = egui::Modal::new(more_id.with("modal")).show(ui.ctx(), |ui| {
                 ui.set_width(width);
                 let mut item = |ui: &mut egui::Ui, (selected, glyph, label, _, view): (bool, &str, &str, String, View)| {
-                    let text = egui::RichText::new(format!("{glyph}   {label}")).size(18.0);
+                    let text = egui::RichText::new(format!("{glyph}   {label}")).size(theme::TITLE);
                     if ui.add(egui::Button::selectable(selected, text).min_size(egui::vec2(width, 48.0))).clicked() {
                         go = Some(view);
                     }
@@ -1167,6 +1160,8 @@ impl App {
                 if self.reader.is_some() {
                     item(ui, (false, "▶", "Resume reading", String::new(), View::Reader));
                 }
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| ui.label(egui::RichText::new(VERSION_LINE).size(theme::SMALL).color(theme::WEAK)));
             });
             if go.is_some() || modal.should_close() {
                 ui.data_mut(|d| d.remove_temp::<bool>(more_id));
@@ -1193,7 +1188,7 @@ impl App {
                 // the app icon by the grow atoms on both sides; no gap, or the atom gaps overflow the rail.
                 ui.add_sized(
                     egui::vec2(width, 36.0),
-                    egui::Button::selectable(selected, (egui::Atom::grow(), egui::RichText::new(text).size(18.0), egui::Atom::grow())).gap(0.0),
+                    egui::Button::selectable(selected, (egui::Atom::grow(), egui::RichText::new(text).size(theme::HEADING), egui::Atom::grow())).gap(0.0),
                 )
                 .on_hover_text(label)
             } else {
@@ -1425,6 +1420,23 @@ impl App {
                             }
                         });
                     });
+                    ui.end_row();
+                });
+            });
+            ui.add_space(10.0);
+            sortbar::titled_card(ui, "About", |ui| {
+                sortbar::form(ui, "set_about", |ui| {
+                    ui.label("Version");
+                    ui.label(VERSION_LINE);
+                    ui.end_row();
+                    ui.label("Platform");
+                    ui.label(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH));
+                    ui.end_row();
+                    ui.label("Data folder");
+                    ui.monospace(app_dir().display().to_string());
+                    ui.end_row();
+                    ui.label("Comics");
+                    ui.label(self.comics.len().to_string());
                     ui.end_row();
                 });
             });

@@ -2,15 +2,6 @@
 
 use std::cmp::Ordering;
 
-/// Bottom-right corner of a cover: an open book for a single comic, a row of books for a series.
-/// Sits above the 5 px progress bar that library cards draw along the bottom edge.
-pub fn kind_badge(painter: &egui::Painter, cover: egui::Rect, series: bool) {
-    let badge = egui::Rect::from_min_size(cover.right_bottom() + egui::vec2(-28.0, -31.0), egui::vec2(22.0, 20.0));
-    painter.rect_filled(badge, 4.0, egui::Color32::from_black_alpha(170));
-    let icon = if series { "📚" } else { "📖" };
-    painter.text(badge.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(13.0), egui::Color32::WHITE);
-}
-
 /// "Sort: <field>" dropdown plus an Ascending/Descending toggle. Returns true when either changed.
 pub fn sort_bar<T: Copy + PartialEq>(ui: &mut egui::Ui, id: &str, options: &[(T, &str)], current: &mut T, desc: &mut bool) -> bool {
     let mut changed = false;
@@ -38,8 +29,8 @@ pub fn filter_box(ui: &mut egui::Ui, text: &mut String, hint: &str) -> bool {
 }
 
 /// Card fill: one step up from the window background, so grouped content reads as a surface.
-pub fn card_fill(ui: &egui::Ui) -> egui::Color32 {
-    if ui.visuals().dark_mode { egui::Color32::from_gray(36) } else { egui::Color32::WHITE }
+pub fn card_fill(_ui: &egui::Ui) -> egui::Color32 {
+    crate::theme::SURFACE
 }
 
 /// A raised, rounded surface that groups related controls or information. Fills the available width.
@@ -59,8 +50,7 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 /// A card with a heading line.
 pub fn titled_card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     card(ui, |ui| {
-        let size = egui::TextStyle::Body.resolve(ui.style()).size + 2.0;
-        ui.label(egui::RichText::new(title).strong().size(size));
+        ui.label(egui::RichText::new(title).strong().size(crate::theme::sized(ui, crate::theme::TITLE)));
         ui.add_space(4.0);
         add(ui)
     })
@@ -176,7 +166,7 @@ pub fn app_bar(ui: &mut egui::Ui, id: &str, spec: BarSpec, mut add: impl FnMut(&
     let sheet_id = ui.make_persistent_id(id).with("options_open");
     let mut searching = spec.search && ui.data(|d| d.get_temp::<bool>(search_id).unwrap_or(false));
     let mut open = ui.data(|d| d.get_temp::<bool>(sheet_id).unwrap_or(false));
-    let icon = |ui: &mut egui::Ui, glyph: &str| ui.add(egui::Button::new(egui::RichText::new(glyph).size(20.0)).frame(false).min_size(egui::vec2(44.0, 44.0)));
+    let icon = |ui: &mut egui::Ui, glyph: &str| ui.add(egui::Button::new(egui::RichText::new(glyph).size(crate::theme::HEADING)).frame(false).min_size(egui::vec2(44.0, 44.0)));
     ui.horizontal(|ui| {
         ui.set_min_height(44.0);
         if searching {
@@ -237,7 +227,7 @@ pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, wide: f32,
 /// Less-used actions: a "…" menu on phones, plain buttons in the strip on wide windows.
 pub fn overflow(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     if in_narrow_bar(ui) {
-        ui.menu_button(egui::RichText::new("…").size(20.0), add);
+        ui.menu_button(egui::RichText::new("…").size(crate::theme::HEADING), add);
     } else {
         add(ui);
     }
@@ -360,7 +350,7 @@ pub fn tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, current: &mut T, options: &[
     ui.horizontal(|ui| {
         for (v, label) in options {
             let b =
-                egui::Button::selectable(*current == *v, egui::RichText::new(*label).size(15.0))
+                egui::Button::selectable(*current == *v, egui::RichText::new(*label).size(crate::theme::TITLE))
                     .min_size(egui::vec2(w, 40.0));
             if ui.add_sized(egui::vec2(w, 40.0), b).clicked() {
                 *current = *v;
