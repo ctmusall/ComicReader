@@ -76,6 +76,76 @@ pub enum ReaderEvent {
     Progress { page: usize, finished: bool },
     SettingsChanged(ReaderSettings),
     Close,
+    /// Open another library comic (the previous or next issue).
+    Open(i64),
+}
+
+/// Reader options, drawn the same in the reader's sheet and Settings › Reader. `fit_width`: the reader's zoom
+/// (Settings has none).
+pub fn options_ui(ui: &mut egui::Ui, s: &mut ReaderSettings, fit_width: Option<&mut bool>) {
+    fn seg<T: PartialEq + Copy>(ui: &mut egui::Ui, v: &mut T, opts: &[(T, &str, &str)]) {
+        ui.horizontal_wrapped(|ui| {
+            for &(o, label, hint) in opts {
+                let r = ui.selectable_value(v, o, label);
+                if !hint.is_empty() {
+                    r.on_hover_text(hint);
+                }
+            }
+        });
+    }
+    // A switch beside its label on phones too, where the form puts labels above their controls.
+    fn switch_row(ui: &mut egui::Ui, label: &str, on: &mut bool, hint: &str) {
+        let r = if crate::compact(ui.ctx()) {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                crate::widgets::switch(ui, on)
+            })
+            .inner
+        } else {
+            ui.label(label);
+            crate::widgets::switch(ui, on)
+        };
+        if !hint.is_empty() {
+            r.on_hover_text(hint);
+        }
+        ui.end_row();
+    }
+    const LIGHTS: [(Ambience, &str, &str); 4] = [
+        (Ambience::Off, "Off", ""),
+        (Ambience::Beach, "Beach", "Sun and passing clouds"),
+        (Ambience::Meadow, "Meadow", "Shade, leaves in the wind"),
+        (Ambience::Woods, "Woods", "Golden light, sun shafts"),
+    ];
+    crate::sortbar::form(ui, "reader_options", |ui| {
+        ui.label("Layout");
+        seg(ui, &mut s.mode, &[(Mode::Single, "Single", ""), (Mode::Dual, "Dual", ""), (Mode::DualCover, "Dual + cover", "")]);
+        ui.end_row();
+        ui.label("Direction");
+        seg(ui, &mut s.rtl, &[(false, "Left to right", ""), (true, "Right to left", "")]);
+        ui.end_row();
+        switch_row(ui, "Panel by panel", &mut s.panels, "Zoom to each panel in turn; pages without clear gutters show whole");
+        if let Some(fit) = fit_width {
+            ui.label("Zoom");
+            seg(ui, fit, &[(false, "Fit page", ""), (true, "Fit width", "")]);
+            ui.end_row();
+        }
+        ui.label("Page turn");
+        seg(ui, &mut s.anim, &[(Anim::Curl, "Curl", ""), (Anim::Slide, "Slide", ""), (Anim::None, "None", "")]);
+        ui.end_row();
+        switch_row(ui, "Spine shadow", &mut s.shadow, "");
+        ui.label("Light");
+        ui.vertical(|ui| {
+            seg(ui, &mut s.ambience, &LIGHTS);
+            let desc = LIGHTS.iter().find(|l| l.0 == s.ambience).map_or("", |l| l.2);
+            if !desc.is_empty() {
+                ui.weak(desc);
+            }
+        });
+        ui.end_row();
+        if s.ambience != Ambience::Off {
+            switch_row(ui, "Sound", &mut s.sound, "");
+        }
+    });
 }
 
 /// Decodes pages on a worker thread that owns the `Book`. Newest requests are served first,
@@ -198,6 +268,17 @@ pub struct Reader {
     /// (`panel_free`) until the next panel step.
     panel_set: Option<(f32, Vec2)>,
     panel_free: bool,
+    /// Zoom is fit to width (kept across pages); otherwise fit to the page.
+    fit_w: bool,
+    /// The options sheet is open.
+    sheet: bool,
+    /// Tried to go past the last page: the app shows its end-of-issue card.
+    pub end: bool,
+    /// Show the tap zones until the first tap or key.
+    pub hint: bool,
+    /// Set by the app each frame: where Back goes ("Library"), and the previous and next issues (comic id, button label).
+    pub back: &'static str,
+    pub issues: [Option<(i64, String)>; 2],
 }
 
 const TURN_SECS: f32 = 0.45;
@@ -252,6 +333,12 @@ impl Reader {
             panel_from: None,
             panel_set: None,
             panel_free: false,
+            fit_w: false,
+            sheet: false,
+            end: false,
+            hint: false,
+            back: "Library",
+            issues: [None, None],
         };
         r.page = r.spread_at(start_page.min(pages.saturating_sub(1))).0;
         Ok(r)
@@ -292,6 +379,7 @@ impl Reader {
         let p = self.spread_at(p).0;
         if p != self.page {
             self.page = p;
+            self.end = false;
             self.zoom = 1.0;
             self.pan = Vec2::ZERO;
             (self.panel, self.panel_set, self.panel_free, self.panel_from) = (0, None, false, None);
@@ -443,11 +531,17 @@ impl Reader {
         if self.turn.is_some() || self.slide.is_some() {
             return;
         }
+        if !forward {
+            self.end = false;
+        }
         if self.settings.panels {
             self.step_panel(forward, now);
             return;
         }
-        let Some(target) = (if forward { self.next_start() } else { self.prev_start() }) else { return };
+        let Some(target) = (if forward { self.next_start() } else { self.prev_start() }) else {
+            self.end |= forward;
+            return;
+        };
         let fold_left = forward;
         if self.curl_ok(fold_left) {
             let leaf = self.leaf_rect(avail);
@@ -542,7 +636,10 @@ impl Reader {
         } else if !forward && i > 0 {
             self.panel = i - 1;
         } else {
-            let Some(p) = (if forward { self.next_start() } else { self.prev_start() }) else { return };
+            let Some(p) = (if forward { self.next_start() } else { self.prev_start() }) else {
+                self.end |= forward;
+                return;
+            };
             self.set_page(p);
             // Straight onto the new page's first (or last) panel: zooming out to the whole page first reads as a jump.
             self.panel = if forward { 0 } else { usize::MAX };
@@ -633,6 +730,10 @@ impl Reader {
         let resp = ui.interact(avail, ui.scope_id().with("reader"), Sense::click_and_drag());
         self.handle_input(&ctx, &resp, avail, now);
         self.apply_panel(avail, now, &ctx);
+        // Fit width holds across pages and option changes, which reset the zoom; pinching in from it doesn't.
+        if self.fit_w && self.zoom <= 1.0 && !self.settings.panels && self.turn.is_none() && self.slide.is_none() {
+            self.fit_width(avail);
+        }
 
         // ---- draw
         let (_, n) = self.spread_at(self.page);
@@ -681,27 +782,9 @@ impl Reader {
             ctx.request_repaint_after(std::time::Duration::from_millis(33)); // ~30 fps is plenty for drifting light
         }
 
-        // Menu button in the top-right margin toggles the bars (easy to hit by touch); it sits below the top bar while that shows.
-        let shown = self.toolbar || now < self.bars_until;
-        let y = avail.top() + 8.0 + if shown { self.bar_h.0 } else { 0.0 };
-        egui::Area::new(ui.scope_id().with("reader_menu"))
-            .pivot(egui::Align2::RIGHT_TOP)
-            .fixed_pos(pos2(avail.right() - 8.0, y))
-            .order(egui::Order::Foreground)
-            .show(&ctx, |ui| {
-                let btn = egui::Button::new(
-                    egui::RichText::new(if shown { "Hide" } else { "Menu" })
-                        .size(16.0)
-                        .color(Color32::WHITE),
-                )
-                .fill(Color32::from_black_alpha(140))
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .min_size(vec2(60.0, 36.0));
-                if ui.add(btn).clicked() {
-                    self.toolbar = !shown;
-                    self.bars_until = 0.0;
-                }
-            });
+        if self.hint {
+            self.paint_hint(&painter, avail);
+        }
         // Bars hide while reading; hovering near the top/bottom edge shows them.
         if self.bars_until < 0.0 {
             self.bars_until = now + 2.5; // show briefly when a comic opens
@@ -712,11 +795,24 @@ impl Reader {
         if near_edge && !ctx.input(|i| i.any_touches()) {
             self.bars_until = self.bars_until.max(now + 1.0);
         }
+        let before = self.settings.encode();
         if self.toolbar || now < self.bars_until {
             self.toolbar_ui(&ctx, avail);
             if !self.toolbar {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64((self.bars_until - now).max(0.05)));
             }
+        }
+        // Drawn apart from the bars, which may hide while it is open.
+        if self.sheet {
+            self.options_sheet(&ctx);
+        }
+        if before != self.settings.encode() {
+            self.turn = None;
+            self.slide = None;
+            (self.zoom, self.pan) = (1.0, Vec2::ZERO);
+            (self.panel_set, self.panel_free, self.panel_from) = (None, false, None);
+            self.page = self.spread_at(self.page).0;
+            self.events.push(ReaderEvent::SettingsChanged(self.settings));
         }
         std::mem::take(&mut self.events)
     }
@@ -758,6 +854,14 @@ impl Reader {
 
     fn handle_input(&mut self, ctx: &egui::Context, resp: &egui::Response, avail: Rect, now: f64) {
         let rtl = self.settings.rtl;
+        // The first tap or key only puts the tap-zone hint away.
+        if self.hint {
+            let key = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
+            if key || resp.clicked() || resp.secondary_clicked() || resp.drag_stopped() {
+                self.hint = false;
+            }
+            return;
+        }
         // Keyboard
         let (next_key, prev_key) = if rtl { (Key::ArrowLeft, Key::ArrowRight) } else { (Key::ArrowRight, Key::ArrowLeft) };
         let keys = ctx.input(|i| {
@@ -766,13 +870,14 @@ impl Reader {
                 i.key_pressed(prev_key) || i.key_pressed(Key::PageUp),
                 i.key_pressed(Key::Home),
                 i.key_pressed(Key::End),
-                i.key_pressed(Key::Escape) || i.key_pressed(Key::BrowserBack),
+                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::BrowserBack),
                 i.viewport().fullscreen.unwrap_or(false),
             )
         });
-        let (next, prev, home, end, esc, fullscreen) = keys;
+        let (next, prev, home, end, esc, back, fullscreen) = keys;
         // Escape/Back with the options sheet or a menu open closes that, not the reader.
-        let esc = esc && ctx.memory(|m| m.top_modal_layer().is_none()) && !egui::Popup::is_any_open(ctx);
+        let free = ctx.memory(|m| m.top_modal_layer().is_none()) && !egui::Popup::is_any_open(ctx);
         if next {
             self.turn(true, now, avail);
         }
@@ -785,12 +890,18 @@ impl Reader {
         if end {
             self.set_page(self.pages.saturating_sub(1));
         }
-        if esc {
+        if back && free {
+            self.events.push(ReaderEvent::Close);
+        }
+        if esc && free {
             if fullscreen {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             } else {
-                self.events.push(ReaderEvent::Close);
+                self.toggle_bars(now);
             }
+        }
+        if resp.secondary_clicked() {
+            self.toggle_bars(now);
         }
 
         // Pinch (touch) or ctrl+wheel zoom.
@@ -868,7 +979,7 @@ impl Reader {
             } else if pos.x > avail.right() - third && !zoomed {
                 self.turn(!rtl, now, avail);
             } else {
-                self.toolbar = !self.toolbar;
+                self.toggle_bars(now);
             }
         }
 
@@ -927,174 +1038,144 @@ impl Reader {
         }
     }
 
+    /// Show the bars if hidden (pinned until toggled again), else hide them.
+    fn toggle_bars(&mut self, now: f64) {
+        self.toolbar = !(self.toolbar || now < self.bars_until);
+        self.bars_until = 0.0;
+    }
+
+    /// "Page 3 of 20", "Page 2–3 of 20" for a spread; without "Page" when `short`.
+    fn page_label(&self, short: bool) -> String {
+        let (s, n) = self.spread_at(self.page);
+        let pages = if n == 2 { format!("{}–{}", s + 1, s + 2) } else { (s + 1).to_string() };
+        format!("{}{pages} of {}", if short { "" } else { "Page " }, self.pages)
+    }
+
+    /// Where taps go: the three zones, mirrored right to left, until the first tap.
+    fn paint_hint(&self, painter: &egui::Painter, avail: Rect) {
+        use crate::theme;
+        painter.rect_filled(avail, 0.0, theme::SCRIM);
+        let third = avail.width() / 3.0;
+        let (left, right) = if self.settings.rtl { ("‹ Next", "Previous ›") } else { ("‹ Previous", "Next ›") };
+        for (i, label) in [left, "Menu", right].into_iter().enumerate() {
+            let x = avail.left() + third * i as f32;
+            if i > 0 {
+                painter.line_segment([pos2(x, avail.top()), pos2(x, avail.bottom())], egui::Stroke::new(1.0, theme::LINE));
+            }
+            painter.text(pos2(x + third / 2.0, avail.center().y), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(theme::HEADING), theme::TEXT);
+        }
+        let at = avail.center() + vec2(0.0, 48.0);
+        painter.text(at, egui::Align2::CENTER_TOP, "Tap anywhere to start", egui::FontId::proportional(theme::BODY), theme::WEAK);
+    }
+
     fn toolbar_ui(&mut self, ctx: &egui::Context, avail: Rect) {
-        let mut changed = false;
-        let before = self.settings.encode();
+        use crate::theme;
+        let narrow = crate::compact(ctx) || avail.width() < 700.0;
         let top = egui::Area::new(egui::Id::unique("reader_top"))
             .fixed_pos(avail.left_top())
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_black_alpha(200))
-                    .inner_margin(8.0)
-                    .show(ui, |ui| {
-                        ui.set_width(avail.width() - 16.0);
-                        crate::sortbar::toolbar(ui, "reader_tools", |ui, part| {
-                            if part == crate::sortbar::Part::Main {
-                                if ui.button("‹ Back").clicked() {
-                                    self.events.push(ReaderEvent::Close);
-                                }
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&self.title)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .truncate(),
-                                );
-                                return;
+                egui::Frame::new().fill(theme::SCRIM).inner_margin(8.0).show(ui, |ui| {
+                    ui.set_width(avail.width() - 16.0);
+                    ui.horizontal(|ui| {
+                        let back = if narrow { crate::sortbar::icon_button(ui, "‹") } else { ui.button(format!("‹ {}", self.back)) };
+                        if back.clicked() {
+                            self.events.push(ReaderEvent::Close);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            crate::sortbar::activity_button(ui);
+                            if crate::sortbar::icon_button(ui, "⚙").on_hover_text("Reader options").clicked() {
+                                self.sheet = true;
                             }
-                            crate::sortbar::group(ui, "Layout", |ui| {
-                                ui.selectable_value(
-                                    &mut self.settings.mode,
-                                    Mode::Single,
-                                    "Single",
-                                );
-                                ui.selectable_value(&mut self.settings.mode, Mode::Dual, "Dual");
-                                ui.selectable_value(
-                                    &mut self.settings.mode,
-                                    Mode::DualCover,
-                                    "Dual + cover",
-                                );
-                                ui.toggle_value(&mut self.settings.rtl, "Right-to-left");
-                                ui.toggle_value(&mut self.settings.panels, "Panel by panel")
-                                    .on_hover_text("Zoom to each panel in turn; pages without clear gutters show whole");
-                            });
-                            crate::sortbar::group(ui, "Zoom", |ui| {
-                                if ui.button("Fit page").clicked() {
-                                    self.zoom = 1.0;
-                                    self.pan = Vec2::ZERO;
-                                }
-                                if ui.button("Fit width").clicked() {
-                                    self.fit_width(avail);
-                                }
-                            });
-                            crate::sortbar::group(ui, "Page turn", |ui| {
-                                egui::ComboBox::from_id_salt("anim")
-                                    .selected_text(format!("Turn: {:?}", self.settings.anim))
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.settings.anim,
-                                            Anim::Curl,
-                                            "Curl",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.settings.anim,
-                                            Anim::Slide,
-                                            "Slide",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.settings.anim,
-                                            Anim::None,
-                                            "None",
-                                        );
-                                    });
-                                ui.toggle_value(&mut self.settings.shadow, "Spine shadow");
-                            });
-                            crate::sortbar::group(ui, "Reading spot", |ui| {
-                                egui::ComboBox::from_id_salt("ambience")
-                                    .selected_text(format!("Light: {:?}", self.settings.ambience))
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.settings.ambience,
-                                            Ambience::Off,
-                                            "Off",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.settings.ambience,
-                                            Ambience::Beach,
-                                            "Beach (sun, passing clouds)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.settings.ambience,
-                                            Ambience::Meadow,
-                                            "Meadow (shade, leaves in the wind)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.settings.ambience,
-                                            Ambience::Woods,
-                                            "Woods (golden light, sun shafts)",
-                                        );
-                                    });
-                                if self.settings.ambience != Ambience::Off {
-                                    ui.toggle_value(&mut self.settings.sound, "Sound");
-                                }
-                            });
-                            if !crate::MOBILE {
-                                let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                                crate::sortbar::group(ui, "Window", |ui| {
-                                    if ui
-                                        .button(if fs {
-                                            "Exit full screen"
-                                        } else {
-                                            "Full screen"
-                                        })
-                                        .clicked()
-                                    {
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                                            !fs,
-                                        ));
-                                    }
-                                });
+                            if panels_button(ui, self.settings.panels).clicked() {
+                                self.settings.panels = !self.settings.panels;
                             }
+                            ui.label(egui::RichText::new(self.page_label(narrow)).color(theme::WEAK));
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(egui::RichText::new(&self.title).strong().color(theme::TEXT)).truncate());
+                            });
                         });
                     });
+                });
             });
+        let [prev, next] = self.issues.clone();
         let bottom = egui::Area::new(egui::Id::unique("reader_bottom"))
-            .fixed_pos(pos2(avail.left(), avail.bottom() - 56.0))
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(avail.left_bottom())
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_black_alpha(200))
-                    .inner_margin(8.0)
-                    .show(ui, |ui| {
-                        ui.set_width(avail.width() - 16.0);
-                        ui.horizontal(|ui| {
-                            let (s, n) = self.spread_at(self.page);
-                            let label = if n == 2 {
-                                format!("{}-{} / {}", s + 1, s + 2, self.pages)
-                            } else {
-                                format!("{} / {}", s + 1, self.pages)
-                            };
-                            ui.label(egui::RichText::new(label).color(Color32::WHITE));
-                            let mut p = self.page + 1;
-                            ui.spacing_mut().slider_width =
-                                (ui.available_width() - 24.0).max(100.0);
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut p, 1..=self.pages.max(1))
-                                        .show_value(false),
-                                )
-                                .changed()
+                egui::Frame::new().fill(theme::SCRIM).inner_margin(8.0).show(ui, |ui| {
+                    ui.set_width(avail.width() - 16.0);
+                    ui.horizontal(|ui| {
+                        if let Some((id, label)) = prev
+                            && ui.button(format!("‹ {label}")).on_hover_text("Previous issue").clicked()
+                        {
+                            self.events.push(ReaderEvent::Open(id));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some((id, label)) = next
+                                && ui.button(format!("{label} ›")).on_hover_text("Next issue").clicked()
                             {
+                                self.events.push(ReaderEvent::Open(id));
+                            }
+                            ui.label(egui::RichText::new(self.page_label(true)).color(theme::TEXT));
+                            let mut p = self.page + 1;
+                            ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(60.0);
+                            if ui.add(egui::Slider::new(&mut p, 1..=self.pages.max(1)).show_value(false)).changed() {
                                 self.set_page(p - 1);
                             }
                         });
                     });
+                });
             });
         self.bar_h = (top.response.rect.height(), bottom.response.rect.height());
-        if before != self.settings.encode() {
-            changed = true;
-        }
-        if changed {
-            self.turn = None;
-            self.slide = None;
+    }
+
+    /// Reader options in a sheet, on every layout.
+    fn options_sheet(&mut self, ctx: &egui::Context) {
+        let screen = ctx.content_rect();
+        let fit_before = self.fit_w;
+        let modal = egui::Modal::new(egui::Id::unique("reader_options")).show(ctx, |ui| {
+            ui.set_width((screen.width() - 48.0).min(480.0));
+            ui.heading("Reader options");
+            egui::ScrollArea::vertical().max_height(screen.height() * 0.7).show(ui, |ui| {
+                options_ui(ui, &mut self.settings, Some(&mut self.fit_w));
+                if !crate::MOBILE {
+                    let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                    if ui.button(if fs { "Exit full screen" } else { "Full screen" }).on_hover_text("F11").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.vertical_centered_justified(|ui| ui.button("Done").clicked()).inner
+        });
+        if self.fit_w != fit_before {
             (self.zoom, self.pan) = (1.0, Vec2::ZERO);
-            (self.panel_set, self.panel_free, self.panel_from) = (None, false, None);
-            self.page = self.spread_at(self.page).0;
-            self.events.push(ReaderEvent::SettingsChanged(self.settings));
+        }
+        if modal.inner || modal.should_close() {
+            self.sheet = false;
         }
     }
+}
+
+/// Panel by panel on or off: a page of three panels, lit while on.
+fn panels_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
+    use crate::theme;
+    let side = ui.spacing().interact_size.y.max(32.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if on || resp.hovered() {
+            p.rect_filled(rect, theme::RADIUS, if on { theme::HI } else { theme::RAISED });
+        }
+        let s = egui::Stroke::new(1.5, if on { theme::ACCENT } else { theme::TEXT });
+        let r = Rect::from_center_size(rect.center(), vec2(14.0, 18.0));
+        p.rect_stroke(r, 2.0, s, egui::StrokeKind::Middle);
+        p.line_segment([pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)], s);
+        p.line_segment([pos2(r.center().x, r.top()), pos2(r.center().x, r.center().y)], s);
+    }
+    resp.on_hover_text(if on { "Panel by panel: on" } else { "Panel by panel: off" })
 }
 
 #[cfg(test)]

@@ -1,7 +1,9 @@
 //! Custom lists (reading orders, favourites…) of local comics and Metron issues.
 
-use crate::App;
-use egui::Color32;
+use crate::metron::MIssue;
+use crate::status::{FileStatus, ReadStatus, Status};
+use crate::widgets::Next;
+use crate::{theme, widgets, App};
 
 /// Choice from an "Add to list" menu.
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +52,9 @@ enum Act {
     Remove(i64),
     ReadComic(i64),
     OpenSeries(i64),
+    Download(MIssue),
+    Cancel(i64),
+    Want(i64, bool),
 }
 
 impl App {
@@ -81,24 +86,22 @@ impl App {
         self.status = format!("Added to “{name}”");
     }
 
-    pub fn lists_ui(&mut self, ui: &mut egui::Ui) {
+    /// The list that is open, if it still exists.
+    pub fn open_list(&self) -> Option<(i64, String)> {
+        self.lists.selected.and_then(|id| self.lists.cache.iter().find(|l| l.0 == id)).map(|l| (l.0, l.1.clone()))
+    }
+
+    pub fn close_list(&mut self) {
+        self.lists.selected = None;
+    }
+
+    /// Library's Lists tab under its app bar. Phones: the list of lists fills the screen until one is opened; the
+    /// app bar then shows the list's name and a back button.
+    pub fn lists_body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut acts = Vec::new();
-        // Phones: the list of lists fills the screen until one is opened; the opened list has a back button.
         let compact = crate::compact(ui.ctx());
-        let open = self
-            .lists
-            .selected
-            .filter(|id| self.lists.cache.iter().any(|l| l.0 == *id));
-        if let Some(id) = open.filter(|_| compact) {
-            let name = self.lists.cache.iter().find(|l| l.0 == id).map(|l| l.1.clone()).unwrap_or_default();
-            egui::Panel::top("lists_back").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
-                let spec = crate::sortbar::BarSpec { back: true, ..Default::default() };
-                if crate::sortbar::app_bar(ui, "lists_back", spec, |ui, part| if part == crate::sortbar::Part::Title { crate::sortbar::title(ui, &name) }).back {
-                    self.lists.selected = None;
-                }
-            });
-        }
+        let open = self.open_list().map(|l| l.0);
         let side = if compact && open.is_none() {
             egui::Panel::left("lists_side")
                 .exact_size(ui.available_width())
@@ -109,7 +112,6 @@ impl App {
         if !compact || open.is_none() {
             side.frame(crate::sortbar::toolbar_frame(ui).inner_margin(12))
                 .show(ui, |ui| {
-                    ui.heading("Lists");
                     ui.horizontal(|ui| {
                         let edit = ui.add(
                             egui::TextEdit::singleline(&mut self.lists.new_name)
@@ -138,9 +140,7 @@ impl App {
                             }
                         }
                         if self.lists.cache.is_empty() {
-                            ui.weak(
-                                "No lists yet. Create one here, or use “Add to list” on any comic.",
-                            );
+                            widgets::empty_state(ui, "No lists yet", "Create one here, or use “Add to list” on any comic.", &[]);
                         }
                     });
                 });
@@ -148,7 +148,9 @@ impl App {
 
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(list) = self.lists.selected.filter(|id| self.lists.cache.iter().any(|l| l.0 == *id)) else {
-                ui.label("Select a list.");
+                if !self.lists.cache.is_empty() {
+                    widgets::empty_state(ui, "No list open", "Select a list.", &[]);
+                }
                 return;
             };
             ui.horizontal_wrapped(|ui| {
@@ -157,84 +159,88 @@ impl App {
                 if r.lost_focus() && !self.lists.rename.trim().is_empty() {
                     acts.push(Act::Rename(list));
                 }
-                if self.lists.confirm_delete {
-                    ui.label("Delete this list? Comics stay in your library.");
-                    if ui.button(egui::RichText::new("Delete").color(Color32::from_rgb(230, 90, 80))).clicked() {
-                        acts.push(Act::Delete(list));
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.lists.confirm_delete = false;
-                    }
-                } else if ui.button("Delete list").clicked() {
+                if !self.lists.confirm_delete && ui.button("Delete list").clicked() {
                     self.lists.confirm_delete = true;
                 }
             });
+            if self.lists.confirm_delete {
+                match widgets::confirm(ui, "Delete this list?", "Comics stay in your library.", &["Delete"]) {
+                    widgets::Confirm::Pick(_) => acts.push(Act::Delete(list)),
+                    widgets::Confirm::Cancel => self.lists.confirm_delete = false,
+                    widgets::Confirm::Waiting => {}
+                }
+            }
             ui.separator();
             let items = self.db.list_items(list);
             if items.is_empty() {
-                ui.weak("Empty. Add comics with “Add to list” from the Library, Pulls or a series page.");
+                widgets::empty_state(ui, "Empty list", "Add comics with “Add to list” from the Library, Pulls or a series page.", &[]);
             }
             let mut loads = 0;
+            let wanted: Vec<i64> = self.db.wanted();
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 for (n, it) in items.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{}.", n + 1));
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 60.0), egui::Sense::hover());
-                        match it.kind.as_str() {
-                            "comic" => self.paint_comic_cover(ui, it.reference, rect, &mut loads),
-                            _ => {
-                                let image = self.db.issue(it.reference).map(|i| i.image).unwrap_or_default();
-                                self.paint_cover(ui, &image, rect);
+                    // Title, status, the tracker issue, and the series the title opens.
+                    let (title, st, issue, series) = match it.kind.as_str() {
+                        "comic" => match self.comics.iter().find(|c| c.id == it.reference) {
+                            Some(c) => {
+                                let file = if c.streamed() { FileStatus::OnNetwork } else { FileStatus::OnDevice };
+                                (c.display_title(), Some(Status { file, read: crate::status::read_status(c), comic: Some(c.id) }), None, None)
                             }
+                            None => (String::new(), None, None, None),
+                        },
+                        _ => match self.db.issue(it.reference) {
+                            Some(is) => (is.label(), Some(self.tracker_status(&is)), Some(is.clone()), Some(is.series_id)),
+                            None => (format!("Metron issue {}", it.reference), None, None, None),
+                        },
+                    };
+                    let title = format!("{}. {title}", n + 1);
+                    let want = issue.as_ref().map(|is| wanted.contains(&is.id));
+                    let (chip, subtitle) = match &st {
+                        Some(st) => {
+                            let date = issue.as_ref().filter(|_| !st.file.has_file()).map(|i| i.store_date.as_str()).unwrap_or_default();
+                            let read = if st.read == ReadStatus::Read { "Read" } else { "" };
+                            (st.file.label(), [read, date].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "))
                         }
-                        if ui.add_enabled(n > 0, egui::Button::new("Up")).clicked() {
-                            acts.push(Act::Move(it.position, true));
+                        None if it.kind == "comic" => ("Removed from library".to_string(), String::new()),
+                        None => (String::new(), String::new()),
+                    };
+                    let color = st.as_ref().map_or(theme::WEAK, |s| s.file.color());
+                    let error = st.as_ref().and_then(|s| s.file.error());
+                    let row = widgets::Row { title: &title, subtitle: &subtitle, chip: (!chip.is_empty()).then_some((&chip, color)), error, ..Default::default() };
+                    let (thumb, title) = widgets::list_row(ui, row, |ui| {
+                        if ui.button("Remove").clicked() {
+                            acts.push(Act::Remove(it.position));
                         }
                         if ui.add_enabled(n + 1 < items.len(), egui::Button::new("Down")).clicked() {
                             acts.push(Act::Move(it.position, false));
                         }
-                        if ui.button("Remove").clicked() {
-                            acts.push(Act::Remove(it.position));
+                        if ui.add_enabled(n > 0, egui::Button::new("Up")).clicked() {
+                            acts.push(Act::Move(it.position, true));
                         }
-                        match it.kind.as_str() {
-                            "comic" => match self.comics.iter().find(|c| c.id == it.reference) {
-                                Some(c) => {
-                                    if ui.button("Read").clicked() {
-                                        acts.push(Act::ReadComic(c.id));
-                                    }
-                                    ui.label(c.display_title());
-                                    ui.weak(if c.read { "read" } else { "in library" });
-                                }
-                                None => {
-                                    ui.weak("(removed from library)");
-                                }
-                            },
-                            _ => match self.db.issue(it.reference) {
-                                Some(is) => {
-                                    match self.owned.get(&is) {
-                                        Some((comic, read)) => {
-                                            if comic != crate::pulls::NO_FILE && ui.button("Read").clicked() {
-                                                acts.push(Act::ReadComic(comic));
-                                            }
-                                            if ui.link(is.label()).clicked() {
-                                                acts.push(Act::OpenSeries(is.series_id));
-                                            }
-                                            ui.weak(if read { "read" } else { "owned" });
-                                        }
-                                        None => {
-                                            if ui.link(is.label()).clicked() {
-                                                acts.push(Act::OpenSeries(is.series_id));
-                                            }
-                                            ui.weak(format!("not owned · {}", is.store_date));
-                                        }
-                                    }
-                                }
-                                None => {
-                                    ui.weak(format!("Metron issue {}", it.reference));
-                                }
-                            },
+                        if let Some(st) = &st
+                            && let Some(next) = widgets::state_pill(ui, &st.file, st.read, want)
+                        {
+                            match (next, &issue) {
+                                (Next::Read, _) => acts.extend(st.comic.map(Act::ReadComic)),
+                                (Next::Download | Next::Retry, Some(is)) => acts.push(Act::Download(is.clone())),
+                                (Next::Cancel, Some(is)) => acts.push(Act::Cancel(is.id)),
+                                (Next::Want, Some(is)) => acts.push(Act::Want(is.id, want != Some(true))),
+                                _ => {}
+                            }
                         }
                     });
+                    match it.kind.as_str() {
+                        "comic" => self.paint_comic_cover(ui, it.reference, thumb.rect, &mut loads),
+                        _ => {
+                            let image = self.db.issue(it.reference).map(|i| i.image).unwrap_or_default();
+                            self.paint_cover(ui, &image, thumb.rect);
+                        }
+                    }
+                    if let Some(s) = series
+                        && title.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                    {
+                        acts.push(Act::OpenSeries(s));
+                    }
                 }
             });
         });
@@ -276,6 +282,13 @@ impl App {
                 }
                 Act::ReadComic(id) => self.open_comic(&ctx, id),
                 Act::OpenSeries(id) => self.open_metron_series(&ctx, id),
+                Act::Download(is) => self.find_and_download(&ctx, is, false),
+                Act::Cancel(id) => self.cancel_issue(id),
+                Act::Want(id, on) => {
+                    let mut m = self.db.mark("issue", id);
+                    m.want = on;
+                    self.db.set_mark("issue", id, &m);
+                }
             }
         }
         // Keep the rename box in sync when a list was picked from elsewhere (e.g. "New list…").

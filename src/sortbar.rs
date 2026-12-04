@@ -2,15 +2,6 @@
 
 use std::cmp::Ordering;
 
-/// Bottom-right corner of a cover: an open book for a single comic, a row of books for a series.
-/// Sits above the 5 px progress bar that library cards draw along the bottom edge.
-pub fn kind_badge(painter: &egui::Painter, cover: egui::Rect, series: bool) {
-    let badge = egui::Rect::from_min_size(cover.right_bottom() + egui::vec2(-28.0, -31.0), egui::vec2(22.0, 20.0));
-    painter.rect_filled(badge, 4.0, egui::Color32::from_black_alpha(170));
-    let icon = if series { "📚" } else { "📖" };
-    painter.text(badge.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(13.0), egui::Color32::WHITE);
-}
-
 /// "Sort: <field>" dropdown plus an Ascending/Descending toggle. Returns true when either changed.
 pub fn sort_bar<T: Copy + PartialEq>(ui: &mut egui::Ui, id: &str, options: &[(T, &str)], current: &mut T, desc: &mut bool) -> bool {
     let mut changed = false;
@@ -20,11 +11,16 @@ pub fn sort_bar<T: Copy + PartialEq>(ui: &mut egui::Ui, id: &str, options: &[(T,
             changed |= ui.selectable_value(current, *value, *name).changed();
         }
     });
-    if ui.button(if *desc { "Descending" } else { "Ascending" }).on_hover_text("Reverse the order").clicked() {
-        *desc = !*desc;
-        changed = true;
+    changed | dir_toggle(ui, desc, "Descending", "Ascending")
+}
+
+/// The one sort-direction toggle, next to Sort: shows `on` while set, `off` otherwise. Returns true when flipped.
+pub fn dir_toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -> bool {
+    let flip = ui.button(if *value { on } else { off }).on_hover_text("Reverse the order").clicked();
+    if flip {
+        *value = !*value;
     }
-    changed
+    flip
 }
 
 /// Text filter box with a Clear button once it has text.
@@ -38,8 +34,8 @@ pub fn filter_box(ui: &mut egui::Ui, text: &mut String, hint: &str) -> bool {
 }
 
 /// Card fill: one step up from the window background, so grouped content reads as a surface.
-pub fn card_fill(ui: &egui::Ui) -> egui::Color32 {
-    if ui.visuals().dark_mode { egui::Color32::from_gray(36) } else { egui::Color32::WHITE }
+pub fn card_fill(_ui: &egui::Ui) -> egui::Color32 {
+    crate::theme::SURFACE
 }
 
 /// A raised, rounded surface that groups related controls or information. Fills the available width.
@@ -59,8 +55,7 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 /// A card with a heading line.
 pub fn titled_card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     card(ui, |ui| {
-        let size = egui::TextStyle::Body.resolve(ui.style()).size + 2.0;
-        ui.label(egui::RichText::new(title).strong().size(size));
+        ui.label(egui::RichText::new(title).strong().size(crate::theme::sized(ui, crate::theme::TITLE)));
         ui.add_space(4.0);
         add(ui)
     })
@@ -88,11 +83,14 @@ pub fn scaled_card(ctx: &egui::Context, card: egui::Vec2, cover_h: f32) -> (egui
     if !crate::compact(ctx) {
         return (card, cover_h);
     }
-    // Central panel margins and the gaps between cards.
-    let avail = ctx.content_rect().width() - 32.0;
+    // Central panel margins (8 a side), the scroll bar and the gaps between cards, from the live style: touch
+    // sizing widens the gaps, and a fixed guess let the last column spill past the screen edge.
+    let style = ctx.global_style();
+    let gap = style.spacing.item_spacing.x;
+    let avail = ctx.content_rect().width() - 16.0 - style.spacing.scroll.bar_width - 4.0;
     // 3 across a phone held upright (2 on tiny ones); on its side, as many ~140 point cards as fit.
     let cols = if avail < 330.0 { 2.0 } else { (avail / 140.0).floor().max(3.0) };
-    let w = ((avail - 8.0 * (cols - 1.0)) / cols).floor();
+    let w = ((avail - gap * (cols - 1.0)) / cols).floor();
     let s = w / card.x;
     (
         egui::vec2(w, cover_h * s + (card.y - cover_h) * 1.35),
@@ -100,11 +98,9 @@ pub fn scaled_card(ctx: &egui::Context, card: egui::Vec2, cover_h: f32) -> (egui
     )
 }
 
-/// Which part of a toolbar ([`toolbar`], [`app_bar`]) is asking for.
+/// Which part of an [`app_bar`] is asking for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Part {
-    /// [`toolbar`]: always visible (back button and title in the reader).
-    Main,
     /// Filters, sort and settings, laid out in [`group`]s: in the strip on wide windows, in a sheet on phones.
     More,
     /// [`app_bar`] on phones: the title (a heading, or a picker such as the browse source).
@@ -133,8 +129,8 @@ pub fn in_narrow_bar(ui: &egui::Ui) -> bool {
 /// What [`app_bar`] lays out besides the title.
 #[derive(Clone, Copy, Default)]
 pub struct BarSpec {
-    /// A "‹" back button before the title (phones).
-    pub back: bool,
+    /// A back button before the title, naming where it goes: "‹ Library" on wide windows, "‹" on phones.
+    pub back: Option<&'static str>,
     /// A search field (`Part::Search`); phones open it with 🔍.
     pub search: bool,
     /// Options in a sheet (`Part::More`); phones open it with ⚙.
@@ -149,34 +145,56 @@ pub struct Bar {
     pub search_closed: bool,
 }
 
-/// A view's top bar. Wide windows: one wrapped strip of search, actions and options. Phones: one row with the
-/// title and icon buttons (🔍 search, ⚙ options sheet, actions); 🔍 turns the whole row into the search field.
+/// The Activity button at the right end of every app bar: the count and progress the app stored this frame;
+/// a click opens or closes the Activity panel.
+pub fn activity_button(ui: &mut egui::Ui) {
+    let (count, progress) = ui.data(|d| d.get_temp::<(usize, f32)>(egui::Id::NULL.with("activity"))).unwrap_or_default();
+    let open_id = egui::Id::NULL.with("activity_open");
+    let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    if crate::widgets::activity_button(ui, count, progress, open).clicked() {
+        ui.data_mut(|d| d.insert_temp(open_id, !open));
+    }
+}
+
+/// A frameless 44 point button showing one glyph (phone bars).
+pub fn icon_button(ui: &mut egui::Ui, glyph: &str) -> egui::Response {
+    ui.add(egui::Button::new(egui::RichText::new(glyph).size(crate::theme::HEADING)).frame(false).min_size(egui::vec2(44.0, 44.0)))
+}
+
+/// A view's top bar: back, title, search, actions, options, then Activity at the right end. Wide windows: one
+/// wrapped strip with the options inline. Phones: one row with the title and icon buttons (🔍 search, ⚙ options
+/// sheet, actions); 🔍 turns the whole row into the search field.
 pub fn app_bar(ui: &mut egui::Ui, id: &str, spec: BarSpec, mut add: impl FnMut(&mut egui::Ui, Part)) -> Bar {
     let mut bar = Bar::default();
     let narrow = bar_narrow(ui);
     ui.data_mut(|d| d.insert_temp(narrow_id(), narrow));
-    if !narrow {
-        ui.horizontal_wrapped(|ui| {
-            // Detail pages: back and title on wide windows too.
-            if spec.back {
-                bar.back = ui.button("‹ Back").clicked();
-                add(ui, Part::Title);
-            }
-            if spec.search {
-                add(ui, Part::Search);
-            }
-            add(ui, Part::Actions);
-            if spec.sheet {
-                add(ui, Part::More);
-            }
-        });
-        return bar;
-    }
     let search_id = ui.make_persistent_id(id).with("search_open");
     let sheet_id = ui.make_persistent_id(id).with("options_open");
     let mut searching = spec.search && ui.data(|d| d.get_temp::<bool>(search_id).unwrap_or(false));
     let mut open = ui.data(|d| d.get_temp::<bool>(sheet_id).unwrap_or(false));
-    let icon = |ui: &mut egui::Ui, glyph: &str| ui.add(egui::Button::new(egui::RichText::new(glyph).size(20.0)).frame(false).min_size(egui::vec2(44.0, 44.0)));
+    let icon = icon_button;
+    if !narrow {
+        // Options go in the same sheet as on phones: inline they wrapped into three rows of unlabelled choices.
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                activity_button(ui);
+                if spec.sheet && icon(ui, "⚙").on_hover_text("Options").clicked() {
+                    open = true;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
+                    if let Some(parent) = spec.back {
+                        bar.back = ui.button(format!("‹ {parent}")).clicked();
+                    }
+                    add(ui, Part::Title);
+                    if spec.search {
+                        add(ui, Part::Search);
+                    }
+                    add(ui, Part::Actions);
+                });
+            });
+        });
+        searching = false;
+    } else {
     ui.horizontal(|ui| {
         ui.set_min_height(44.0);
         if searching {
@@ -189,10 +207,11 @@ pub fn app_bar(ui: &mut egui::Ui, id: &str, spec: BarSpec, mut add: impl FnMut(&
             });
             return;
         }
-        if spec.back && icon(ui, "‹").clicked() {
+        if spec.back.is_some() && icon(ui, "‹").clicked() {
             bar.back = true;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            activity_button(ui);
             if spec.sheet && icon(ui, "⚙").clicked() {
                 open = true;
             }
@@ -204,6 +223,7 @@ pub fn app_bar(ui: &mut egui::Ui, id: &str, spec: BarSpec, mut add: impl FnMut(&
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| add(ui, Part::Title));
         });
     });
+    }
     if open {
         let screen = ui.ctx().content_rect();
         let modal = egui::Modal::new(sheet_id.with("sheet")).show(ui.ctx(), |ui| {
@@ -237,58 +257,15 @@ pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, wide: f32,
 /// Less-used actions: a "…" menu on phones, plain buttons in the strip on wide windows.
 pub fn overflow(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     if in_narrow_bar(ui) {
-        ui.menu_button(egui::RichText::new("…").size(20.0), add);
+        ui.menu_button(egui::RichText::new("…").size(crate::theme::HEADING), add);
     } else {
         add(ui);
     }
 }
 
-/// A view title in the phone app bar.
+/// A view's title in its app bar.
 pub fn title(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(egui::RichText::new(text).heading()).truncate());
-}
-
-/// A view's toolbar. `add` is called once per [`Part`]. Wide windows show both parts in one wrapped strip. Phones
-/// show `Main` with an "Options" button that opens `More` in a sheet, one labeled group per section.
-pub fn toolbar(ui: &mut egui::Ui, id: &str, mut add: impl FnMut(&mut egui::Ui, Part)) {
-    if !crate::compact(ui.ctx()) {
-        ui.horizontal_wrapped(|ui| {
-            add(ui, Part::Main);
-            add(ui, Part::More);
-        });
-        return;
-    }
-    let open_id = ui.make_persistent_id(id).with("options_open");
-    let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
-    ui.horizontal(|ui| {
-        // The button is laid out right to left first so `Main` gets whatever width is left.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Options").clicked() {
-                open = true;
-            }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                add(ui, Part::Main)
-            });
-        });
-    });
-    if open {
-        let screen = ui.ctx().content_rect();
-        let modal = egui::Modal::new(open_id.with("sheet")).show(ui.ctx(), |ui| {
-            ui.set_width((screen.width() - 48.0).min(480.0));
-            egui::ScrollArea::vertical()
-                .max_height(screen.height() * 0.7)
-                .show(ui, |ui| {
-                    add(ui, Part::More);
-                });
-            ui.add_space(8.0);
-            ui.vertical_centered_justified(|ui| ui.button("Done").clicked())
-                .inner
-        });
-        if modal.inner || modal.should_close() {
-            open = false;
-        }
-    }
-    ui.data_mut(|d| d.insert_temp(open_id, open));
 }
 
 /// One section of a toolbar's `More` part: inline after a separator in the wide strip, or a titled row of
@@ -360,7 +337,7 @@ pub fn tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, current: &mut T, options: &[
     ui.horizontal(|ui| {
         for (v, label) in options {
             let b =
-                egui::Button::selectable(*current == *v, egui::RichText::new(*label).size(15.0))
+                egui::Button::selectable(*current == *v, egui::RichText::new(*label).size(crate::theme::TITLE))
                     .min_size(egui::vec2(w, 40.0));
             if ui.add_sized(egui::vec2(w, 40.0), b).clicked() {
                 *current = *v;

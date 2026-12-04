@@ -25,7 +25,8 @@ pub struct ListPage {
     pub total_pages: u32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Issue {
     pub id: String,
     pub title: String,
@@ -38,7 +39,8 @@ pub struct Issue {
     pub links: Vec<(String, String)>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SeriesInfo {
     pub source: String,
     pub title: String,

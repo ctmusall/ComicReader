@@ -14,7 +14,10 @@ android {
         // ponytail: targetSdk 35 forces edge-to-edge and egui-winit has no Android safe-area insets yet; raise it with inset support.
         targetSdk = 34
         versionCode = (System.getenv("VERSION_CODE") ?: "1").toInt()
-        versionName = System.getenv("VERSION_NAME") ?: "dev"
+        // Unset VERSION_NAME: the version from Cargo.toml (its first `version = "..."` line is [package]'s).
+        versionName = System.getenv("VERSION_NAME")
+            ?: Regex("(?m)^version\\s*=\\s*\"([^\"]+)\"").find(file("../../Cargo.toml").readText())?.groupValues?.get(1)
+            ?: "dev"
     }
 
     signingConfigs {

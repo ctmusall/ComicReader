@@ -3,8 +3,9 @@
 use crate::db::Comic;
 use crate::lists::{add_to_list_menu, ListPick};
 use crate::sortbar::{self, dir, sort_bar};
-use crate::{app_dir, App, View};
-use egui::{Color32, Rect, Sense, Vec2, pos2, vec2};
+use crate::widgets::{self, CARD, COVER_H};
+use crate::{app_dir, theme, App, View};
+use egui::{Rect, Sense, vec2};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Filter {
@@ -13,7 +14,23 @@ pub enum Filter {
     Unread,
     Reading,
     Read,
-    Downloaded,
+}
+
+/// Where the file is: this device, or a network folder (read by streaming).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Location {
+    #[default]
+    All,
+    OnDevice,
+    OnNetwork,
+}
+
+/// Library's two tabs.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum LibTab {
+    #[default]
+    Comics,
+    Lists,
 }
 
 /// Comics, manga (right-to-left), or both.
@@ -37,8 +54,8 @@ pub struct SeriesEdit {
 /// How the library is browsed: every comic, or grouped by a metadata field.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum GroupBy {
-    #[default]
     Comics,
+    #[default]
     Series,
     Writers,
     Artists,
@@ -149,10 +166,31 @@ fn next_up(comics: &[Comic]) -> Vec<usize> {
     out.into_iter().map(|(_, i)| i).collect()
 }
 
+/// The issues just before and after comic `id` in its series (indices into `comics`), by issue number as in Next up:
+/// the nearest other numbers, so missing issues are skipped.
+pub(crate) fn adjacent_issues(comics: &[Comic], id: i64) -> (Option<usize>, Option<usize>) {
+    use std::cmp::Ordering::{Greater, Less};
+    let nat = crate::formats::natural_cmp;
+    let Some(cur) = comics.iter().find(|c| c.id == id).filter(|c| c.series_id.is_some() && !c.number.is_empty()) else { return (None, None) };
+    let (mut prev, mut next): (Option<usize>, Option<usize>) = (None, None);
+    for (i, c) in comics.iter().enumerate() {
+        if c.series_id != cur.series_id || c.number.is_empty() {
+            continue;
+        }
+        match nat(&c.number, &cur.number) {
+            Less if prev.is_none_or(|p| nat(&c.number, &comics[p].number) == Greater) => prev = Some(i),
+            Greater if next.is_none_or(|n| nat(&c.number, &comics[n].number) == Less) => next = Some(i),
+            _ => {}
+        }
+    }
+    (prev, next)
+}
+
 #[derive(Default)]
 pub struct LibraryState {
     search: String,
     filter: Filter,
+    location: Location,
     kind: Kind,
     sort: ComicSort,
     desc: bool,
@@ -165,6 +203,7 @@ pub struct LibraryState {
     series_edit: Option<SeriesEdit>,
     write_to_file: bool,
     confirm_remove: Option<i64>,
+    pub tab: LibTab,
 }
 
 enum Action {
@@ -179,6 +218,8 @@ enum Action {
     AddToList(ListPick, i64),
     /// Open the Metron series page.
     SeriesInfo(i64),
+    /// Open a library series (local id).
+    OpenSeries(i64),
     /// Link a library series (id, name) to Metron.
     Link(i64, String),
     Rate(i64, u8),
@@ -190,12 +231,10 @@ enum Action {
     RemoveDownload(i64),
 }
 
-const CARD: Vec2 = vec2(150.0, 268.0);
-const COVER_H: f32 = 220.0;
 /// Covers decoded per frame, so scrolling a big library stays smooth.
 const COVER_LOADS_PER_FRAME: usize = 6;
 
-fn matches(c: &Comic, filter: Filter, kind: Kind, q: &str) -> bool {
+fn matches(c: &Comic, filter: Filter, location: Location, kind: Kind, q: &str) -> bool {
     let kind_ok = match kind {
         Kind::All => true,
         Kind::Comics => !crate::is_manga(c),
@@ -206,9 +245,14 @@ fn matches(c: &Comic, filter: Filter, kind: Kind, q: &str) -> bool {
         Filter::Unread => !c.read && c.last_page == 0,
         Filter::Reading => !c.read && c.last_page > 0,
         Filter::Read => c.read,
-        Filter::Downloaded => c.downloaded,
+    };
+    let location_ok = match location {
+        Location::All => true,
+        Location::OnDevice => !c.streamed(),
+        Location::OnNetwork => c.streamed(),
     };
     state_ok
+        && location_ok
         && (q.is_empty()
             || [&c.series, &c.title, &c.publisher, &c.genres, &c.writer, &c.number]
                 .iter()
@@ -219,11 +263,22 @@ impl App {
     pub fn library_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut actions = Vec::new();
+        let lists_tab = self.lib.tab == LibTab::Lists;
+        // Phones: an opened list fills the screen, with its name and a back button in the bar.
+        let inside = self.open_list().filter(|_| lists_tab && crate::compact(&ctx));
+        let title = inside.as_ref().map_or("Library", |l| l.1.as_str()).to_string();
+        const TABS: [(LibTab, &str); 2] = [(LibTab::Comics, "Comics"), (LibTab::Lists, "Lists")];
 
         egui::Panel::top("lib_tools").frame(sortbar::toolbar_frame(ui)).show(ui, |ui| {
-            let spec = sortbar::BarSpec { search: true, sheet: true, ..Default::default() };
+            let narrow = sortbar::bar_narrow(ui);
+            let spec = sortbar::BarSpec { search: !lists_tab, sheet: !lists_tab, back: inside.as_ref().map(|_| "Lists") };
             let bar = sortbar::app_bar(ui, "lib_tools", spec, |ui, part| match part {
-                sortbar::Part::Title => sortbar::title(ui, "Library"),
+                sortbar::Part::Title => {
+                    sortbar::title(ui, &title);
+                    if !narrow {
+                        sortbar::tabs(ui, &mut self.lib.tab, &TABS);
+                    }
+                }
                 sortbar::Part::Search => {
                     sortbar::search_field(ui, &mut self.lib.search, "Search title, series, publisher, genre…", 260.0, 0.0);
                 }
@@ -233,134 +288,68 @@ impl App {
             if bar.search_closed {
                 self.lib.search.clear();
             }
+            if bar.back {
+                self.close_list();
+            }
+            if narrow && inside.is_none() {
+                sortbar::tabs(ui, &mut self.lib.tab, &TABS);
+            }
         });
+        if lists_tab {
+            self.lists_body(ui);
+            return;
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.comics.is_empty() {
+                self.empty_library(ui, &ctx);
+                return;
+            }
             let q = self.lib.search.to_lowercase();
-            let mut shown: Vec<usize> = (0..self.comics.len()).filter(|&i| matches(&self.comics[i], self.lib.filter, self.lib.kind, &q)).collect();
-            if self.comics.is_empty() && self.shelved.is_empty() {
-                if crate::MOBILE {
-                    self.empty_library_mobile(ui, &ctx);
-                } else {
-                    ui.centered_and_justified(|ui| {
-                        ui.label("Your library is empty.\nImport CBZ / CBR / PDF / EPUB files, or download issues from Browse.");
-                    });
-                }
+            let mut shown: Vec<usize> =
+                (0..self.comics.len()).filter(|&i| matches(&self.comics[i], self.lib.filter, self.lib.location, self.lib.kind, &q)).collect();
+            let mut loads = 0;
+            let grouped = self.lib.group_by != GroupBy::Comics;
+
+            // An opened group (series have their own page; this is the rest): its comics under a back line.
+            if grouped && let Some(name) = self.lib.group.clone() {
+                shown.retain(|&i| group_keys(&self.comics[i], self.lib.group_by).contains(&name));
+                ui.horizontal(|ui| {
+                    if ui.button(format!("‹ All {:?}", self.lib.group_by).to_lowercase()).clicked() {
+                        self.lib.group = None;
+                    }
+                    ui.heading(&name);
+                    let unread = shown.iter().filter(|&&i| !self.comics[i].read).count();
+                    ui.weak(format!("{} comics · {unread} unread", shown.len()));
+                });
+                ui.separator();
+                sort_comics(&self.comics, &mut shown, self.lib.sort, self.lib.desc);
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.comic_grid(ui, &shown, &mut loads, &mut actions));
                 return;
             }
 
-            // Continue reading strip.
-            let mut reading: Vec<&Comic> = self.comics.iter().filter(|c| !c.read && c.last_page > 0).collect();
-            reading.sort_by_key(|c| std::cmp::Reverse(c.read_at));
-            let reading: Vec<Comic> = reading.into_iter().take(12).cloned().collect();
-            let mut loads = 0;
-
-            // Grouped views: the list of groups, or the comics of the opened group.
-            if self.lib.group_by != GroupBy::Comics {
-                match self.lib.group.clone() {
-                    None => {
-                        let mut groups = build_groups(&self.comics, &shown, self.lib.group_by);
-                        // Series added from Metron without comics: a group with no members, opening the series page.
-                        if self.lib.group_by == GroupBy::Series && self.lib.filter == Filter::All && self.lib.kind != Kind::Manga {
-                            for (_, title, _, _) in &self.shelved {
-                                if (q.is_empty() || title.to_lowercase().contains(&q)) && !groups.iter().any(|g| g.0.eq_ignore_ascii_case(title)) {
-                                    groups.push((title.clone(), Vec::new()));
-                                }
-                            }
-                            groups.sort_by(|a, b| (a.0 == UNKNOWN).cmp(&(b.0 == UNKNOWN)).then_with(|| crate::formats::natural_cmp(&a.0, &b.0)));
-                        }
-                        let unread = |g: &(String, Vec<usize>)| g.1.iter().filter(|&&i| !self.comics[i].read).count();
-                        match self.lib.group_sort {
-                            // Name order (with "Unknown" last) comes from build_groups.
-                            GroupSort::Name if self.lib.group_desc => groups.reverse(),
-                            GroupSort::Name => {}
-                            GroupSort::Count => groups.sort_by(|a, b| dir(a.1.len().cmp(&b.1.len()), self.lib.group_desc)),
-                            GroupSort::Unread => groups.sort_by(|a, b| dir(unread(a).cmp(&unread(b)), self.lib.group_desc)),
-                        }
-                        if let Some(name) = self.group_grid(ui, &groups, &mut loads) {
-                            match groups.iter().find(|g| g.0 == name).filter(|g| g.1.is_empty()).and_then(|_| self.shelved.iter().find(|s| s.1 == name)) {
-                                Some(s) => actions.push(Action::SeriesInfo(s.3)),
-                                None => self.lib.group = Some(name),
-                            }
-                        }
-                        return;
-                    }
-                    Some(name) => {
-                        shown.retain(|&i| group_keys(&self.comics[i], self.lib.group_by).contains(&name));
-                        ui.horizontal(|ui| {
-                            if ui.button(format!("‹ All {:?}", self.lib.group_by).to_lowercase()).clicked() {
-                                self.lib.group = None;
-                            }
-                            ui.heading(&name);
-                            let unread = shown.iter().filter(|&&i| !self.comics[i].read).count();
-                            ui.weak(format!("{} comics · {unread} unread", shown.len()));
-                            // A series group links straight into the tracker (series page, pull list).
-                            // Same-named series can be several rows; an unlinked one needs the Link button.
-                            if self.lib.group_by == GroupBy::Series
-                                && let Some(c) = shown.iter().map(|&i| &self.comics[i]).min_by_key(|c| c.series_metron_id.is_some())
-                            {
-                                ui.separator();
-                                if let Some(local) = c.series_id
-                                    && ui.button("Edit series").on_hover_text("Publisher, year, genres, description, and writer/artist for its comics").clicked()
-                                {
-                                    actions.push(Action::EditSeries(local));
-                                }
-                                match (c.series_metron_id, c.series_id) {
-                                    (Some(m), _) => {
-                                        if ui.button("Series info").clicked() {
-                                            actions.push(Action::SeriesInfo(m));
-                                        }
-                                        let pulled = self.db.pulls().iter().any(|p| p.0 == m);
-                                        if ui.selectable_label(pulled, if pulled { "Pulled" } else { "Pull this series" }).clicked() {
-                                            actions.push(Action::Pull(m, !pulled));
-                                        }
-                                    }
-                                    (None, Some(local))
-                                        if ui.button("Link to Metron").on_hover_text("Find this series on Metron to track missing issues and pull it").clicked() =>
-                                    {
-                                        actions.push(Action::Link(local, c.series.clone()));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        });
-                        ui.add_space(4.0);
-                        if self.lib.group_by == GroupBy::Series {
-                            let ids: Vec<Option<i64>> = shown.iter().map(|&i| self.comics[i].series_id).collect();
-                            if self.lib.series_edit.as_ref().is_some_and(|e| ids.contains(&Some(e.id))) {
-                                self.series_edit_card(ui);
-                            }
-                            if self.pulls.linking.as_ref().is_some_and(|l| ids.contains(&Some(l.0))) {
-                                self.link_card(ui);
-                            }
-                        }
-                        ui.separator();
-                    }
-                }
-            }
-
-            sort_comics(&self.comics, &mut shown, self.lib.sort, self.lib.desc);
-            let home = self.lib.filter == Filter::All && self.lib.kind == Kind::All && q.is_empty() && self.lib.group_by == GroupBy::Comics;
-            let (next, new) = if home {
-                let next: Vec<Comic> = next_up(&self.comics).into_iter().take(12).map(|i| self.comics[i].clone()).collect();
+            let home = self.lib.filter == Filter::All && self.lib.kind == Kind::All && self.lib.location == Location::All && q.is_empty();
+            let rows: Vec<(&str, Vec<Comic>)> = if home {
+                let mut reading: Vec<&Comic> = self.comics.iter().filter(|c| !c.read && c.last_page > 0).collect();
+                reading.sort_by_key(|c| std::cmp::Reverse(c.read_at));
+                let next = next_up(&self.comics).into_iter().take(12).map(|i| self.comics[i].clone()).collect();
                 let week_ago = crate::db::now() - 7 * 24 * 3600;
                 let mut new: Vec<Comic> = self.comics.iter().filter(|c| c.added >= week_ago).cloned().collect();
                 new.sort_by_key(|c| std::cmp::Reverse(c.added));
                 new.truncate(24);
-                (next, new)
+                vec![("Continue reading", reading.into_iter().take(12).cloned().collect()), ("Next up", next), ("Recently added", new)]
             } else {
-                (vec![], vec![])
+                vec![]
             };
-            let reading = if home { reading } else { vec![] };
 
             // One scroll area for the home rows and the grid, so small windows can reach everything.
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                for (title, id, items) in [("Continue reading", "continue", &reading), ("Next up", "next_up", &next), ("New this week", "new_week", &new)] {
+                for (title, items) in &rows {
                     if items.is_empty() {
                         continue;
                     }
-                    ui.strong(title);
-                    egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
+                    ui.strong(*title);
+                    egui::ScrollArea::horizontal().id_salt(title).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             for c in items {
                                 self.card(ui, c, &mut loads, &mut actions);
@@ -369,21 +358,33 @@ impl App {
                     });
                     ui.separator();
                 }
-                let (card, _) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
-                let cols = ((ui.available_width() + 8.0) / (card.x + 8.0)).floor().max(1.0) as usize;
-                for row in shown.chunks(cols) {
-                    // Off-screen rows only reserve space: big libraries stay fast.
-                    let row_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), card.y));
-                    if !ui.is_rect_visible(row_rect) {
-                        ui.allocate_space(vec2(ui.available_width(), card.y));
-                        continue;
-                    }
+                if !grouped {
+                    sort_comics(&self.comics, &mut shown, self.lib.sort, self.lib.desc);
+                    self.comic_grid(ui, &shown, &mut loads, &mut actions);
+                    return;
+                }
+                let mut groups = build_groups(&self.comics, &shown, self.lib.group_by);
+                let unread = |g: &(String, Vec<usize>)| g.1.iter().filter(|&&i| !self.comics[i].read).count();
+                match self.lib.group_sort {
+                    // Name order (with "Unknown" last) comes from build_groups.
+                    GroupSort::Name if self.lib.group_desc => groups.reverse(),
+                    GroupSort::Name => {}
+                    GroupSort::Count => groups.sort_by(|a, b| dir(a.1.len().cmp(&b.1.len()), self.lib.group_desc)),
+                    GroupSort::Unread => groups.sort_by(|a, b| dir(unread(a).cmp(&unread(b)), self.lib.group_desc)),
+                }
+                if home {
                     ui.horizontal(|ui| {
-                        for &i in row {
-                            let c = self.comics[i].clone();
-                            self.card(ui, &c, &mut loads, &mut actions);
-                        }
+                        ui.strong(format!("{:?}", self.lib.group_by));
+                        ui.weak(groups.len().to_string());
                     });
+                }
+                if let Some(name) = self.group_grid(ui, &groups, &mut loads) {
+                    // A series opens its own page; comics without a series (and other groupings) open in place.
+                    let series = groups.iter().find(|g| g.0 == name).and_then(|g| g.1.iter().find_map(|&i| self.comics[i].series_id));
+                    match series.filter(|_| self.lib.group_by == GroupBy::Series) {
+                        Some(id) => actions.push(Action::OpenSeries(id)),
+                        None => self.lib.group = Some(name),
+                    }
                 }
             });
         });
@@ -391,17 +392,121 @@ impl App {
         self.lib_apply(&ctx, actions);
     }
 
+    /// One library series: its comics as a cover grid, with Pull, Edit series and Link in the bar.
+    pub fn library_series_ui(&mut self, ui: &mut egui::Ui, id: i64) {
+        let ctx = ui.ctx().clone();
+        // Same-named series rows show together, as on the series grid.
+        let Some(name) = self.comics.iter().find(|c| c.series_id == Some(id)).map(|c| c.series.clone()) else {
+            self.view = View::Library;
+            return;
+        };
+        let shown: Vec<usize> = (0..self.comics.len()).filter(|&i| self.comics[i].series == name).collect();
+        let metron = shown.iter().find_map(|&i| self.comics[i].series_metron_id);
+        let pulled = metron.is_some_and(|m| self.db.pulls().iter().any(|p| p.0 == m));
+        let mut actions = Vec::new();
+        egui::Panel::top("lib_series_top").frame(sortbar::toolbar_frame(ui)).show(ui, |ui| {
+            let spec = sortbar::BarSpec { back: Some(crate::view_name(self.back_target())), ..Default::default() };
+            let bar = sortbar::app_bar(ui, "lib_series_top", spec, |ui, part| match part {
+                sortbar::Part::Title => sortbar::title(ui, &name),
+                sortbar::Part::Actions => {
+                    if let Some(m) = metron
+                        && crate::pulls::pull_button(ui, pulled).clicked()
+                    {
+                        actions.push(Action::Pull(m, !pulled));
+                    }
+                    sortbar::overflow(ui, |ui| {
+                        if ui.button("Edit series").on_hover_text("Publisher, year, genres, description, and writer/artist for its comics").clicked() {
+                            actions.push(Action::EditSeries(id));
+                            ui.close();
+                        }
+                        match metron {
+                            Some(m) if ui.button("Series").on_hover_text("Its tracker page: every issue, and what's not downloaded").clicked() => {
+                                actions.push(Action::SeriesInfo(m));
+                                ui.close();
+                            }
+                            None if ui.button("Link to series…").on_hover_text("Find this series on Metron to track missing issues and pull it").clicked() => {
+                                actions.push(Action::Link(id, name.clone()));
+                                ui.close();
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+                _ => {}
+            });
+            if bar.back {
+                self.go_back();
+            }
+        });
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let unread = shown.iter().filter(|&&i| !self.comics[i].read).count();
+                ui.weak(series_subtitle(shown.len(), unread));
+                if self.lib.series_edit.as_ref().is_some_and(|e| e.id == id) {
+                    self.series_edit_card(ui);
+                }
+                if self.pulls.linking.as_ref().is_some_and(|l| l.0 == id) {
+                    self.link_card(ui);
+                }
+                ui.add_space(4.0);
+                let mut loads = 0;
+                self.comic_grid(ui, &shown, &mut loads, &mut actions);
+                crate::keep_focus_visible(ui);
+            });
+        });
+        self.lib_apply(&ctx, actions);
+    }
+
+    /// Cover cards of `shown`, wrapped to the width. Off-screen rows only reserve space: big libraries stay fast.
+    fn comic_grid(&mut self, ui: &mut egui::Ui, shown: &[usize], loads: &mut usize, actions: &mut Vec<Action>) {
+        let (card, _) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
+        let cols = ((ui.available_width() + 8.0) / (card.x + 8.0)).floor().max(1.0) as usize;
+        for row in shown.chunks(cols) {
+            let row_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), card.y));
+            if !ui.is_rect_visible(row_rect) {
+                ui.allocate_space(vec2(ui.available_width(), card.y));
+                continue;
+            }
+            ui.horizontal(|ui| {
+                for &i in row {
+                    let c = self.comics[i].clone();
+                    self.card(ui, &c, loads, actions);
+                }
+            });
+        }
+    }
+
+    /// Import files or a folder, or rescan: the Import menu (options) and "Add a folder" (empty library).
+    fn import_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if ui.button("Files…").clicked()
+            && let Some(files) = rfd::FileDialog::new()
+                .add_filter("Comics", crate::formats::BOOK_EXTS)
+                .pick_files()
+        {
+            self.import_paths(files, ctx);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if ui.button("Folder…").clicked()
+            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+        {
+            self.import_paths(crate::import::find_books(&dir), ctx);
+        }
+        if ui.button("Rescan folders").on_hover_text("Library folder and network folders").clicked() {
+            self.rescan(ctx);
+        }
+    }
+
     /// Library filters, grouping, sort and import: the toolbar strip on wide windows, the options sheet on phones.
     fn library_options(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         sortbar::group(ui, "Show", |ui| {
-            for (f, label) in [
-                (Filter::All, "All"),
-                (Filter::Unread, "Unread"),
-                (Filter::Reading, "Reading"),
-                (Filter::Read, "Read"),
-                (Filter::Downloaded, "Downloaded"),
-            ] {
+            for (f, label) in [(Filter::All, "All"), (Filter::Unread, "Unread"), (Filter::Reading, "Reading"), (Filter::Read, "Read")] {
                 ui.selectable_value(&mut self.lib.filter, f, label);
+            }
+        });
+        sortbar::group(ui, "Location", |ui| {
+            for (l, label) in [(Location::All, "All"), (Location::OnDevice, "On device"), (Location::OnNetwork, "On network")] {
+                ui.selectable_value(&mut self.lib.location, l, label);
             }
         });
         sortbar::group(ui, "Kind", |ui| {
@@ -475,23 +580,7 @@ impl App {
                 return;
             }
             ui.menu_button("Import", |ui| {
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                if ui.button("Files…").clicked()
-                    && let Some(files) = rfd::FileDialog::new()
-                        .add_filter("Comics", crate::formats::BOOK_EXTS)
-                        .pick_files()
-                {
-                    self.import_paths(files, ctx);
-                }
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                if ui.button("Folder…").clicked()
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.import_paths(crate::import::find_books(&dir), ctx);
-                }
-                if ui.button("Rescan folders").on_hover_text("Library folder and network folders").clicked() {
-                    self.rescan(ctx);
-                }
+                self.import_menu(ui, ctx);
                 if ui.button("Network folders…").clicked() {
                     self.view = View::Settings;
                 }
@@ -499,35 +588,41 @@ impl App {
         });
     }
 
-    /// Mobile has no file picker: comics come from the library folder (after granting access) or from Browse.
-    fn empty_library_mobile(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.25);
-            ui.heading("Your library is empty");
-            ui.add_space(8.0);
-            ui.label(format!(
-                "Copy comics into {}, or download them from Browse.",
-                self.lib_dir.display()
-            ));
-            ui.add_space(16.0);
+    /// The same on desktop and phones: Discover, then a way to add a folder, then network folders.
+    fn empty_library(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let line = if crate::MOBILE {
+            format!("Copy comics into {}, or download them from Discover.", self.lib_dir.display())
+        } else {
+            "Import CBZ, CBR, PDF or EPUB files, or download issues from Discover.".to_string()
+        };
+        // Mobile has no file picker: the library folder is scanned, after Android lets the app read it.
+        #[cfg(target_os = "android")]
+        let allow = !crate::android::has_storage_access();
+        #[cfg(not(target_os = "android"))]
+        let allow = false;
+        let buttons: &[&str] = match (crate::MOBILE, allow) {
+            (false, _) => &["🔍 Discover comics"],
+            (true, true) => &["🔍 Discover comics", "Allow file access"],
+            (true, false) => &["🔍 Discover comics", "⟳ Rescan folders"],
+        };
+        match widgets::empty_state(ui, "Your library is empty", &line, buttons) {
+            Some(0) => self.view = View::Browse,
             #[cfg(target_os = "android")]
-            if !crate::android::has_storage_access() {
-                ui.label("First allow Panel Peeper to read that folder.");
-                if ui.button("Allow file access").clicked()
-                    && let Err(e) = crate::android::request_storage_access()
-                {
+            Some(_) if allow => {
+                if let Err(e) = crate::android::request_storage_access() {
                     self.status = format!("Could not open the permission page: {e}");
                 }
-                ui.add_space(8.0);
             }
-            if ui.button("⟳ Rescan folders").clicked() {
-                self.rescan(ctx);
+            Some(_) => self.rescan(ctx),
+            None => {}
+        }
+        ui.vertical_centered(|ui| {
+            if !crate::MOBILE {
+                ui.menu_button("Add a folder", |ui| self.import_menu(ui, ctx));
             }
-            if ui.button("🖧 Add a network folder").clicked() {
-                self.view = crate::View::Settings;
-            }
-            if ui.button("🔍 Browse comics").clicked() {
-                self.view = crate::View::Browse;
+            ui.add_space(4.0);
+            if ui.add(egui::Button::new(egui::RichText::new("Add a network folder").color(theme::WEAK)).frame(false)).clicked() {
+                self.view = View::Settings;
             }
         });
     }
@@ -565,17 +660,9 @@ impl App {
                 Action::EditSeries(id) => self.start_series_edit(id),
                 Action::AddToList(pick, id) => self.add_to_list(pick, "comic", id),
                 Action::SeriesInfo(id) => self.open_metron_series(&ctx, id),
-                Action::Link(local, name) => {
-                    self.start_link(&ctx, local, &name);
-                    // The link card lives on the comic page and the series group page; from the plain grid, go to a comic page.
-                    let on_series_page = self.view == View::Library && self.lib.group_by == GroupBy::Series && self.lib.group.is_some();
-                    if self.view == View::Library
-                        && !on_series_page
-                        && let Some(id) = self.comics.iter().find(|c| c.series_id == Some(local)).map(|c| c.id)
-                    {
-                        self.view = View::Comic(id);
-                    }
-                }
+                Action::OpenSeries(id) => self.view = View::LibrarySeries(id),
+                // The link card shows where the link was started: the comic page or the series page.
+                Action::Link(local, name) => self.start_link(&ctx, local, &name),
                 Action::Pull(m, on) => {
                     self.db.set_pull(m, on);
                     self.status = if on { "Added to your pull list.".into() } else { "Removed from your pull list.".into() };
@@ -591,96 +678,49 @@ impl App {
         }
     }
 
-    /// Grid of group cards (cover of the group's first comic, name, counts). Returns the clicked group.
-    fn group_grid(
-        &mut self,
-        ui: &mut egui::Ui,
-        groups: &[(String, Vec<usize>)],
-        loads: &mut usize,
-    ) -> Option<String> {
+    /// Grid of group cards (cover of the group's first comic, name, counts), inside the caller's scroll area.
+    /// Series cards show a gold outline when pulled and "On network" when none of their comics is on the device.
+    /// Returns the clicked group.
+    fn group_grid(&mut self, ui: &mut egui::Ui, groups: &[(String, Vec<usize>)], loads: &mut usize) -> Option<String> {
         if groups.is_empty() {
             ui.label("Nothing matches.");
             return None;
         }
+        let series = self.lib.group_by == GroupBy::Series;
+        let pulls: Vec<i64> = if series { self.db.pulls().into_iter().map(|p| p.0).collect() } else { vec![] };
         let mut clicked = None;
-        let (card, cover_h) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
-        let cols = ((ui.available_width() + 8.0) / (card.x + 8.0))
-            .floor()
-            .max(1.0) as usize;
-        let rows = groups.len().div_ceil(cols);
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(
-            ui,
-            card.y + 8.0,
-            rows,
-            |ui, range| {
-                for row in range {
-                    ui.horizontal(|ui| {
-                        for (name, members) in groups.iter().skip(row * cols).take(cols) {
-                            let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
-                            if !ui.is_rect_visible(rect) {
-                                continue;
-                            }
-                            let cover_rect = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
-                            let painter = ui.painter_at(rect.expand2(vec2(0.0, 6.0)));
-                            // Stacked look: a second card edge behind the cover.
-                            painter.rect_filled(
-                                cover_rect.translate(vec2(4.0, -4.0)),
-                                4.0,
-                                Color32::from_gray(60),
-                            );
-                            painter.rect_filled(cover_rect, 4.0, Color32::from_gray(40));
-                            let shelved_cover = members.is_empty().then(|| self.shelved.iter().find(|s| s.1 == *name).map(|s| s.2.clone()).unwrap_or_default());
-                            if let Some(url) = &shelved_cover {
-                                self.paint_cover(ui, url, cover_rect);
-                            } else if let Some(tex) = self.cover(ui.ctx(), self.comics[members[0]].id, loads) {
-                                let s = tex.size_vec2();
-                                let scale =
-                                    (cover_rect.width() / s.x).min(cover_rect.height() / s.y);
-                                painter.image(
-                                    tex.id(),
-                                    Rect::from_center_size(cover_rect.center(), s * scale),
-                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
-                            }
-                            crate::sortbar::kind_badge(&painter, cover_rect, true);
-                            if resp.hovered() {
-                                painter.rect_stroke(
-                                    cover_rect,
-                                    4.0,
-                                    egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            let unread = members.iter().filter(|&&i| !self.comics[i].read).count();
-                            let text_rect = Rect::from_min_max(
-                                pos2(rect.left(), cover_rect.bottom() + 4.0),
-                                rect.max,
-                            );
-                            let title = painter.layout(
-                                name.clone(),
-                                egui::FontId::proportional(13.0),
-                                ui.visuals().strong_text_color(),
-                                card.x,
-                            );
-                            let h = title.size().y;
-                            let p = painter.with_clip_rect(text_rect);
-                            p.galley(text_rect.min, title, Color32::WHITE);
-                            let sub = painter.layout(
-                                if members.is_empty() { "Nothing downloaded".to_string() } else { format!("{} · {unread} unread", members.len()) },
-                                egui::FontId::proportional(11.0),
-                                ui.visuals().weak_text_color(),
-                                card.x,
-                            );
-                            p.galley(text_rect.min + vec2(0.0, h + 2.0), sub, Color32::WHITE);
-                            if resp.on_hover_text(name).clicked() {
-                                clicked = Some(name.clone());
-                            }
-                        }
-                    });
+        let (card, _) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
+        let cols = ((ui.available_width() + 8.0) / (card.x + 8.0)).floor().max(1.0) as usize;
+        for row in groups.chunks(cols) {
+            // Off-screen rows only reserve space.
+            let row_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), card.y));
+            if !ui.is_rect_visible(row_rect) {
+                ui.allocate_space(vec2(ui.available_width(), card.y));
+                continue;
+            }
+            ui.horizontal(|ui| {
+                for (name, members) in row {
+                    let tex = self.cover(ui.ctx(), self.comics[members[0]].id, loads);
+                    let unread = members.iter().filter(|&&i| !self.comics[i].read).count();
+                    let comics = || members.iter().map(|&i| &self.comics[i]);
+                    let sub = if series { series_subtitle(members.len(), unread) } else { format!("{} · {unread} unread", members.len()) };
+                    let card = widgets::Card {
+                        title: name,
+                        subtitle: &sub,
+                        series: true,
+                        stacked: true,
+                        read: series && unread == 0,
+                        pulled: comics().any(|c| c.series_metron_id.is_some_and(|m| pulls.contains(&m))),
+                        status: (series && comics().all(Comic::streamed)).then_some(("On network", theme::ON_NETWORK)),
+                        ..Default::default()
+                    };
+                    let (resp, ..) = widgets::cover_card(ui, tex.as_ref(), &card);
+                    if resp.on_hover_text(name).clicked() {
+                        clicked = Some(name.clone());
+                    }
                 }
-            },
-        );
+            });
+        }
         clicked
     }
 
@@ -692,18 +732,8 @@ impl App {
         rect: Rect,
         loads: &mut usize,
     ) {
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, Color32::from_gray(40));
-        if let Some(tex) = self.cover(ui.ctx(), id, loads) {
-            let s = tex.size_vec2();
-            let scale = (rect.width() / s.x).min(rect.height() / s.y);
-            painter.image(
-                tex.id(),
-                Rect::from_center_size(rect.center(), s * scale),
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
+        let tex = self.cover(ui.ctx(), id, loads);
+        widgets::paint_cover(&ui.painter_at(rect), rect, tex.as_ref());
     }
 
     fn cover(
@@ -733,85 +763,31 @@ impl App {
     }
 
     fn card(&mut self, ui: &mut egui::Ui, c: &Comic, loads: &mut usize, actions: &mut Vec<Action>) {
-        let (card, cover_h) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
-        let (rect, resp) = ui.allocate_exact_size(card, Sense::click());
-        if !ui.is_rect_visible(rect) {
+        // Covers load only for cards on screen (the home rows scroll sideways).
+        let (size, _) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
+        let tex = if ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, size)) { self.cover(ui.ctx(), c.id, loads) } else { None };
+        // Series and number on separate lines, so the number survives truncation on phones.
+        let (title, sub) = if c.series.is_empty() || c.number.is_empty() { (c.display_title(), String::new()) } else { (c.series.clone(), format!("#{}", c.number)) };
+        let card = widgets::Card {
+            title: &title,
+            subtitle: &sub,
+            status: c.streamed().then_some(("On network", theme::ON_NETWORK)),
+            read: c.read,
+            progress: (!c.read && c.last_page > 0 && c.page_count > 0).then(|| (c.last_page + 1) as f32 / c.page_count as f32),
+            ..Default::default()
+        };
+        let (resp, ..) = widgets::cover_card(ui, tex.as_ref(), &card);
+        if !ui.is_rect_visible(resp.rect) {
             return;
         }
-        let cover_rect = Rect::from_min_size(rect.min, vec2(card.x, cover_h));
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(cover_rect, 4.0, Color32::from_gray(40));
-        if let Some(tex) = self.cover(ui.ctx(), c.id, loads) {
-            let s = tex.size_vec2();
-            let scale = (cover_rect.width() / s.x).min(cover_rect.height() / s.y);
-            let r = Rect::from_center_size(cover_rect.center(), s * scale);
-            painter.image(
-                tex.id(),
-                r,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
-        crate::sortbar::kind_badge(&painter, cover_rect, false);
-        // Progress bar / read badge.
-        if c.read {
-            let badge =
-                Rect::from_min_size(cover_rect.right_top() + vec2(-46.0, 6.0), vec2(40.0, 20.0));
-            painter.rect_filled(badge, 4.0, Color32::from_rgb(40, 140, 70));
-            painter.text(
-                badge.center(),
-                egui::Align2::CENTER_CENTER,
-                "Read",
-                egui::FontId::proportional(12.0),
-                Color32::WHITE,
-            );
-        } else if c.last_page > 0 && c.page_count > 0 {
-            let frac = (c.last_page + 1) as f32 / c.page_count as f32;
-            let bar =
-                Rect::from_min_size(cover_rect.left_bottom() - vec2(0.0, 5.0), vec2(card.x, 5.0));
-            painter.rect_filled(bar, 0.0, Color32::from_black_alpha(160));
-            painter.rect_filled(
-                Rect::from_min_size(bar.min, vec2(card.x * frac, 5.0)),
-                0.0,
-                Color32::from_rgb(70, 140, 230),
-            );
-        }
-        if c.streamed() {
-            let badge = Rect::from_min_size(cover_rect.left_top() + vec2(6.0, 6.0), vec2(22.0, 20.0));
-            painter.rect_filled(badge, 4.0, Color32::from_black_alpha(170));
-            painter.text(badge.center(), egui::Align2::CENTER_CENTER, "🖧", egui::FontId::proportional(13.0), Color32::WHITE);
-        }
-        if resp.hovered() {
-            painter.rect_stroke(
-                cover_rect,
-                4.0,
-                egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let text_rect = Rect::from_min_max(pos2(rect.left(), cover_rect.bottom() + 4.0), rect.max);
-        let galley = painter.layout(
-            c.display_title(),
-            egui::FontId::proportional(13.0),
-            ui.visuals().text_color(),
-            card.x,
-        );
-        painter
-            .with_clip_rect(text_rect)
-            .galley(text_rect.min, galley, Color32::WHITE);
-
         let resp = resp.on_hover_text(c.display_title());
         if resp.clicked() {
             actions.push(Action::Open(c.id));
         }
         // Right-click or long-press (touch).
         resp.context_menu(|ui| {
-            if ui.button("Details").clicked() {
-                actions.push(Action::Select(c.id));
-                ui.close();
-            }
             let lists = self.lists.cache.clone();
-            action_buttons(ui, c, &lists, actions);
+            card_menu(ui, c, &lists, actions);
         });
     }
 
@@ -824,10 +800,10 @@ impl App {
         };
         let mut actions = Vec::new();
         egui::Panel::top("comic_top").frame(sortbar::toolbar_frame(ui)).show(ui, |ui| {
-            let spec = sortbar::BarSpec { back: true, ..Default::default() };
+            let spec = sortbar::BarSpec { back: Some(crate::view_name(self.back_target())), ..Default::default() };
             let title = c.display_title();
             if sortbar::app_bar(ui, "comic_top", spec, |ui, part| if part == sortbar::Part::Title { sortbar::title(ui, &title) }).back {
-                self.view = View::Library;
+                self.go_back();
                 self.lib.edit = None;
                 self.lib.confirm_remove = None;
             }
@@ -864,10 +840,10 @@ impl App {
         }
         ui.add_space(6.0);
         if c.read {
-            ui.colored_label(Color32::from_rgb(90, 180, 110), "Read");
+            ui.strong("Read");
         } else if c.page_count > 0 {
             let frac = if c.last_page > 0 { (c.last_page + 1) as f32 / c.page_count as f32 } else { 0.0 };
-            ui.add(egui::ProgressBar::new(frac).desired_width(w).text(format!("Page {} of {}", c.last_page + 1, c.page_count)));
+            ui.add(egui::ProgressBar::new(frac).fill(theme::ACCENT).desired_width(w).text(format!("Page {} of {}", c.last_page + 1, c.page_count)));
         }
         if let Some(r) = crate::pulls::stars(ui, self.db.mark("comic", c.id).rating) {
             actions.push(Action::Rate(c.id, r));
@@ -876,15 +852,14 @@ impl App {
 
     fn comic_cards(&mut self, ui: &mut egui::Ui, c: &Comic, actions: &mut Vec<Action>) {
         let gap = 10.0;
+        self.comic_action_bar(ui, c, actions);
+        ui.add_space(6.0);
+        self.comic_chips(ui, c);
+        ui.add_space(gap);
         if self.lib.confirm_remove == Some(c.id) {
             self.remove_card(ui, c);
             ui.add_space(gap);
         }
-        let lists = self.lists.cache.clone();
-        sortbar::card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| action_buttons(ui, c, &lists, actions));
-        });
-        ui.add_space(gap);
 
         if self.lib.edit.as_ref().is_some_and(|e| e.id == c.id) {
             self.edit_card(ui);
@@ -909,14 +884,6 @@ impl App {
                         }
                     }
                 });
-                if let Some(local) = c.series_id {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Edit series").on_hover_text("Publisher, year, genres, description, and writer/artist for every comic in the series").clicked() {
-                            actions.push(Action::EditSeries(local));
-                        }
-                    });
-                }
             });
         }
         if c.series_id.is_some() && self.lib.series_edit.as_ref().is_some_and(|e| Some(e.id) == c.series_id) {
@@ -942,6 +909,76 @@ impl App {
             ui.add(egui::Label::new(egui::RichText::new(&c.path).small().weak()).wrap());
         });
         ui.add_space(gap);
+    }
+
+    /// The one action bar under the title: the next step for its file, Mark read, Add to list, then the rest
+    /// behind "…".
+    fn comic_action_bar(&mut self, ui: &mut egui::Ui, c: &Comic, actions: &mut Vec<Action>) {
+        let lists = self.lists.cache.clone();
+        let error = match self.dl_state(&crate::remote_key(c.id)) {
+            Some(crate::DlState::Failed(e)) if c.streamed() => Some(e.clone()),
+            _ => None,
+        };
+        let (label, fill, action) = if c.streamed() {
+            if self.remote_busy.contains(&c.id) {
+                ("Downloading…".to_string(), theme::RAISED, None)
+            } else if error.is_some() {
+                ("Retry".into(), theme::FAILED, Some(Action::Download(c.id)))
+            } else {
+                ("Download".into(), theme::ACCENT, Some(Action::Download(c.id)))
+            }
+        } else if !c.read && c.last_page > 0 && c.page_count > 0 {
+            (format!("Continue · page {} of {}", c.last_page + 1, c.page_count), theme::ACCENT, Some(Action::Open(c.id)))
+        } else {
+            ("Read".into(), theme::ACCENT, Some(Action::Open(c.id)))
+        };
+        ui.horizontal_wrapped(|ui| {
+            let primary = egui::Button::new(egui::RichText::new(label).color(theme::ink_on(fill))).fill(fill);
+            if ui.add_enabled(action.is_some(), primary).clicked() {
+                actions.extend(action);
+            }
+            if ui.button(if c.read { "Mark unread" } else { "Mark read" }).clicked() {
+                actions.push(Action::SetRead(c.id, !c.read));
+            }
+            if let Some(pick) = add_to_list_menu(ui, &lists) {
+                actions.push(Action::AddToList(pick, c.id));
+            }
+            ui.menu_button("…", |ui| {
+                edit_items(ui, c, actions);
+                ui.separator();
+                remove_item(ui, c, actions);
+            })
+            .response
+            .on_hover_text("More");
+        });
+        if let Some(e) = error {
+            ui.colored_label(theme::FAILED, e);
+        }
+    }
+
+    /// Where the file is, whether its series is pulled, and the lists holding it.
+    fn comic_chips(&self, ui: &mut egui::Ui, c: &Comic) {
+        let pulled = c.series_metron_id.is_some_and(|m| self.db.pulls().iter().any(|p| p.0 == m));
+        let chip = |ui: &mut egui::Ui, text: &str, color: egui::Color32| {
+            egui::Frame::NONE
+                .stroke(egui::Stroke::new(1.0, color))
+                .corner_radius(theme::RADIUS)
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| ui.label(egui::RichText::new(text).size(theme::SMALL).color(color)));
+        };
+        ui.horizontal_wrapped(|ui| {
+            if c.streamed() {
+                chip(ui, "On network", theme::ON_NETWORK);
+            } else {
+                chip(ui, "On device", theme::ON_DEVICE);
+            }
+            if pulled {
+                chip(ui, "Pulled", theme::PULLED);
+            }
+            for name in self.db.lists_of("comic", c.id) {
+                chip(ui, &format!("In list: {name}"), theme::WEAK);
+            }
+        });
     }
 
     /// Metadata of the comic being edited, as fields in place of the Details card.
@@ -1058,41 +1095,31 @@ impl App {
 
     /// Inline remove confirmation at the top of the comic page.
     fn remove_card(&mut self, ui: &mut egui::Ui, c: &Comic) {
-        let mut choice = None;
-        egui::Frame::NONE
-            .fill(sortbar::card_fill(ui))
-            .stroke(egui::Stroke::new(1.0, Color32::from_rgb(200, 80, 70)))
-            .corner_radius(8)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(egui::RichText::new(format!("Remove {}?", c.display_title())).strong());
-                if c.streamed() {
-                    ui.label("The file stays on the network folder; a rescan adds it back.");
-                } else {
-                    ui.label("Removing from the library keeps the file on disk. A file in your library folder comes back on the next scan.");
-                    ui.label("Deleting the file is permanent and cannot be undone.");
-                }
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Remove from library").clicked() {
-                        choice = Some(false);
-                    }
-                    if !c.streamed() && ui.button(egui::RichText::new("Remove and delete file").color(Color32::from_rgb(230, 90, 80))).clicked() {
-                        choice = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.lib.confirm_remove = None;
-                    }
-                });
-            });
+        let title = format!("Remove {}?", c.display_title());
+        let answer = if c.streamed() {
+            widgets::confirm(ui, &title, "The file stays on the network folder.", &["Remove from library"])
+        } else {
+            let detail = "Removing from the library keeps the file on disk. Deleting the file is permanent and cannot be undone.";
+            widgets::confirm(ui, &title, detail, &["Remove from library", "Remove and delete file"])
+        };
+        let choice = match answer {
+            widgets::Confirm::Pick(i) => Some(i == 1),
+            widgets::Confirm::Cancel => {
+                self.lib.confirm_remove = None;
+                None
+            }
+            widgets::Confirm::Waiting => None,
+        };
         if let Some(delete_file) = choice {
+            let p = std::path::Path::new(&c.path);
             if delete_file {
-                let p = std::path::Path::new(&c.path);
                 let res = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
                 if let Err(e) = res {
                     self.status = format!("Could not delete {}: {e}", c.path);
                 }
+            } else if p.starts_with(&self.lib_dir) {
+                // Kept on disk: the background scan would add it straight back.
+                self.db.ignore_path(&c.path);
             }
             let id = c.id;
             self.db.remove_comic(id);
@@ -1105,37 +1132,62 @@ impl App {
     }
 }
 
-fn action_buttons(ui: &mut egui::Ui, c: &Comic, lists: &[(i64, String, i64)], actions: &mut Vec<Action>) {
-    let mut clicked = |ui: &mut egui::Ui, label: &str, a: Action| {
-        if ui.button(label).clicked() {
-            actions.push(a);
-            ui.close();
+/// "n issues · k unread", or "n issues · all read".
+fn series_subtitle(n: usize, unread: usize) -> String {
+    let issues = if n == 1 { "1 issue".to_string() } else { format!("{n} issues") };
+    if unread == 0 { format!("{issues} · all read") } else { format!("{issues} · {unread} unread") }
+}
+
+fn button(ui: &mut egui::Ui, label: &str, a: Action, actions: &mut Vec<Action>) {
+    if ui.button(label).clicked() {
+        actions.push(a);
+        ui.close();
+    }
+}
+
+/// Details page overflow: the edit entries, then the file entries, in the order every comic menu uses.
+fn edit_items(ui: &mut egui::Ui, c: &Comic, actions: &mut Vec<Action>) {
+    button(ui, "Edit details", Action::Edit(c.id), actions);
+    if let Some(local) = c.series_id {
+        button(ui, "Edit series", Action::EditSeries(local), actions);
+        if c.series_metron_id.is_none() {
+            button(ui, "Link to series…", Action::Link(local, c.series.clone()), actions);
         }
-    };
-    clicked(ui, if c.last_page > 0 && !c.read { "Continue reading" } else { "Read" }, Action::Open(c.id));
-    if c.read {
-        clicked(ui, "Mark as unread", Action::SetRead(c.id, false));
-    } else {
-        clicked(ui, "Mark as read", Action::SetRead(c.id, true));
     }
-    clicked(ui, "Edit metadata", Action::Edit(c.id));
-    match (c.series_metron_id, c.series_id) {
-        (Some(m), _) => clicked(ui, "Series info", Action::SeriesInfo(m)),
-        (None, Some(local)) => clicked(ui, "Link series to Metron", Action::Link(local, c.series.clone())),
-        _ => {}
-    }
-    if c.streamed() {
-        clicked(ui, "Download", Action::Download(c.id));
-    } else if !c.remote.is_empty() {
-        clicked(ui, "Remove download", Action::RemoveDownload(c.id));
-    }
+    file_items(ui, c, actions);
+}
+
+fn file_items(ui: &mut egui::Ui, c: &Comic, actions: &mut Vec<Action>) {
     if !crate::MOBILE && !c.streamed() {
-        clicked(ui, "Show in folder", Action::ShowInFolder(c.id));
+        button(ui, "Show in folder", Action::ShowInFolder(c.id), actions);
     }
-    clicked(ui, "Remove", Action::Remove(c.id));
+    // A network comic's local copy: the comic stays, read from the server again.
+    if !c.streamed() && !c.remote.is_empty() {
+        button(ui, "Remove download", Action::RemoveDownload(c.id), actions);
+    }
+}
+
+fn remove_item(ui: &mut egui::Ui, c: &Comic, actions: &mut Vec<Action>) {
+    if ui.button(egui::RichText::new("Remove…").color(theme::FAILED)).clicked() {
+        actions.push(Action::Remove(c.id));
+        ui.close();
+    }
+}
+
+/// A library card's context menu: secondary actions only (a click reads), in the details page's order.
+fn card_menu(ui: &mut egui::Ui, c: &Comic, lists: &[(i64, String, i64)], actions: &mut Vec<Action>) {
+    button(ui, "Details", Action::Select(c.id), actions);
+    button(ui, if c.read { "Mark unread" } else { "Mark read" }, Action::SetRead(c.id, !c.read), actions);
     if let Some(pick) = add_to_list_menu(ui, lists) {
         actions.push(Action::AddToList(pick, c.id));
     }
+    button(ui, "Edit details", Action::Edit(c.id), actions);
+    if let Some(local) = c.series_id {
+        button(ui, "Series", Action::OpenSeries(local), actions);
+    }
+    file_items(ui, c, actions);
+    ui.separator();
+    remove_item(ui, c, actions);
 }
 
 #[cfg(test)]
@@ -1167,6 +1219,22 @@ mod tests {
         ];
         let ids: Vec<i64> = next_up(&comics).into_iter().map(|i| comics[i].id).collect();
         assert_eq!(ids, [7, 4], "series 3 read most recently; series 1 continues at #3, not #10");
+    }
+
+    #[test]
+    fn adjacent_issues_skip_gaps_and_stop_at_the_ends() {
+        let c = |id, series: Option<i64>, number: &str| Comic { id, series_id: series, number: number.into(), ..Default::default() };
+        let comics = vec![c(1, Some(1), "10"), c(2, Some(1), "2"), c(3, Some(1), "1"), c(4, Some(1), "4"), c(5, Some(2), "3"), c(6, Some(1), "002"), c(7, None, "3"), c(8, Some(1), "")];
+        let ids = |id| {
+            let (p, n) = adjacent_issues(&comics, id);
+            (p.map(|i| comics[i].id), n.map(|i| comics[i].id))
+        };
+        assert_eq!(ids(2), (Some(3), Some(4)), "#2: #1 before, #4 after (no #3 in this series), its duplicate skipped");
+        assert_eq!(ids(4), (Some(2), Some(1)), "#4 then #10, not #3 of another series");
+        assert_eq!(ids(3), (None, Some(2)), "first issue");
+        assert_eq!(ids(1), (Some(4), None), "last issue");
+        assert_eq!(ids(7), (None, None), "no series");
+        assert_eq!(ids(8), (None, None), "no number");
     }
 
     #[test]

@@ -15,6 +15,9 @@ mod reader;
 mod remote;
 mod sortbar;
 mod sources;
+mod status;
+mod theme;
+mod widgets;
 
 use db::{Comic, Db, SeriesMeta};
 use egui::{ColorImage, TextureHandle};
@@ -25,6 +28,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
+
+/// "Panel Peeper 0.7.7": the rail, the phone More sheet and Settings > About.
+const VERSION_LINE: &str = concat!("Panel Peeper ", env!("CARGO_PKG_VERSION"));
 
 /// True on Android and iOS: no file dialogs, no "show in folder", no command-line file.
 pub const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
@@ -50,8 +56,8 @@ pub fn keep_focus_visible(ui: &egui::Ui) {
     }
 }
 
-/// The collapsed side rail has no room for the status line: show a new status over the bottom of the page for a
-/// few seconds instead, so actions like "+ Pull" visibly answer.
+/// A new status shows over the bottom of the page for a few seconds, so actions like "Pull" visibly answer.
+/// Lasting state (downloads, copies) lives in Activity.
 fn status_toast(ctx: &egui::Context, status: &str) {
     let id = egui::Id::NULL.with("status_toast");
     let now = ctx.input(|i| i.time);
@@ -62,7 +68,9 @@ fn status_toast(ctx: &egui::Context, status: &str) {
         return;
     }
     ctx.request_repaint_after(std::time::Duration::from_secs_f64(5.0 - (now - since)));
-    egui::Area::new(id).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0)).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
+    // Clear of the phone tab bar.
+    let lift = if compact(ctx) { 88.0 } else { 24.0 };
+    egui::Area::new(id).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -lift)).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_max_width(480.0);
             ui.label(status);
@@ -151,8 +159,8 @@ enum View {
     MetronSeries(i64),
     /// Full-page details of one library comic.
     Comic(i64),
-    Lists,
-    Downloads,
+    /// One library series (local series id): its comics, Pull, Edit, Link.
+    LibrarySeries(i64),
     Reader,
     Settings,
 }
@@ -185,6 +193,8 @@ enum Msg {
     MWeek(metron::Date, Result<Vec<metron::MIssue>, String>),
     MSeries(i64, Result<(metron::MSeries, Vec<metron::MIssue>), String>),
     MSearch(u64, Result<Vec<(metron::MSeries, String)>, String>),
+    /// Discover's search on the tracker: (request, series with cover URLs).
+    TrackerSearch(u64, Result<Vec<(metron::MSeries, String)>, String>),
     MIssueDetail(i64, Result<metron::IssueDetail, String>),
     /// Tracker series found for a Browse series being pulled: (Browse URL, match).
     /// A Browse series looked up on Metron/AniList: (source URL, its post title, what to do with it, match).
@@ -197,8 +207,8 @@ enum Msg {
     RemoteListed(Result<Vec<String>, String>),
     /// Books found in the library folder by a background scan.
     LocalListed(Vec<PathBuf>),
-    /// The post behind a Browse card's "Download".
-    BrowseDownload(Result<SeriesInfo, String>),
+    /// The post behind a Browse card's "Download": (card URL, post).
+    BrowseDownload(String, Result<SeriesInfo, String>),
     /// A network comic being copied: (comic id, bytes done, total).
     RemoteProgress(i64, u64, u64),
     /// A network comic copied and scanned: (comic id, downloaded for offline? else cached for reading, scan).
@@ -217,6 +227,15 @@ enum DlState {
 impl DlState {
     fn active(&self) -> bool {
         matches!(self, DlState::Queued | DlState::Running(..))
+    }
+
+    /// How far along an active download is, 0 to 1.
+    fn fraction(&self) -> Option<f32> {
+        match self {
+            DlState::Queued => Some(0.0),
+            DlState::Running(d, t) => Some(if *t > 0 { *d as f32 / *t as f32 } else { 0.0 }),
+            _ => None,
+        }
     }
 }
 
@@ -303,17 +322,16 @@ pub struct App {
 
     // tracker (Metron)
     metron_token: String,
-    /// Series added to the library from Metron without comics: (local id, title, cover URL, Metron id).
-    shelved: Vec<(i64, String, String, i64)>,
     auto_download: bool,
     /// Auto-download also tries issues on the want list.
     auto_wanted: bool,
     /// `ctx.input().time` of the next automatic pull check.
     auto_next: f64,
-    owned: pulls::Owned,
+    matcher: status::Matcher,
     pulls: pulls::PullsState,
     lists: lists::ListsState,
-    dl_view: downloads::DownloadsView,
+    /// Activity lists oldest first.
+    dl_oldest_first: bool,
 
     // network folders
     remote_folders: Vec<remote::Folder>,
@@ -372,14 +390,13 @@ impl App {
             downloads: Vec::new(),
             cancelled,
             metron_token: String::new(),
-            shelved: Vec::new(),
             auto_download: true,
             auto_wanted: true,
             auto_next: 5.0, // first check shortly after start-up
-            owned: Default::default(),
+            matcher: Default::default(),
             pulls: Default::default(),
             lists: Default::default(),
-            dl_view: Default::default(),
+            dl_oldest_first: false,
             remote_folders: Vec::new(),
             remote_form: Default::default(),
             remote_confirm: None,
@@ -404,6 +421,7 @@ impl App {
         app.refresh_lists();
         app.db.repair_escaped_titles();
         app.reload();
+        app.load_downloads();
         if let Some(path) = open.and_then(|p| std::path::absolute(&p).ok()) {
             app.open_path(ctx, &path);
         } else {
@@ -418,6 +436,8 @@ impl App {
         let view = match self.view {
             View::MetronSeries(id) => format!("MetronSeries:{id}"),
             View::Comic(id) => format!("Comic:{id}"),
+            View::LibrarySeries(id) => format!("LibrarySeries:{id}"),
+            View::Library if self.lib.tab == library::LibTab::Lists => "Lists".into(),
             View::Series => "Browse".into(), // the browsed series page isn't kept
             v => format!("{v:?}"),
         };
@@ -430,20 +450,16 @@ impl App {
         if let Ok(id) = comic.parse() {
             self.open_comic(ctx, id);
         }
-        self.view = match view {
-            "Browse" => View::Browse,
-            "Pulls" => View::Pulls,
-            "Lists" => View::Lists,
-            "Downloads" => View::Downloads,
-            "Settings" => View::Settings,
-            "Reader" if self.reader.is_some() => View::Reader,
-            v => match v.split_once(':') {
-                Some(("MetronSeries", id)) => id.parse().map_or(View::Library, View::MetronSeries),
-                Some(("Comic", id)) => id.parse().map_or(View::Library, View::Comic),
-                _ => View::Library,
-            },
-        };
+        self.view = parse_view(view, self.reader.is_some());
+        if view == "Lists" {
+            self.lib.tab = library::LibTab::Lists;
+        }
         self.saved_state = self.state_key();
+    }
+
+    /// Where Back goes from this view (see [`App::go_back`]).
+    fn back_target(&self) -> View {
+        self.history.iter().rev().copied().find(|v| *v != self.view && *v != View::Reader).unwrap_or(View::Library)
     }
 
     fn open_path(&mut self, ctx: &egui::Context, path: &std::path::Path) {
@@ -468,8 +484,7 @@ impl App {
             Ok(c) => self.comics = c,
             Err(e) => self.status = format!("Database error: {e}"),
         }
-        self.owned = pulls::Owned::build(&self.comics, &self.db.marked_issues());
-        self.shelved = self.db.shelved_series();
+        self.matcher = status::Matcher::build(&self.comics, &self.db.marked_issues());
         self.comics_dirty = false;
     }
 
@@ -501,12 +516,22 @@ impl App {
                 }
                 self.reader = Some(r);
                 self.view = View::Reader;
+                if self.db.setting("reader_hint_shown").is_none() {
+                    self.db.set_setting("reader_hint_shown", "true");
+                    if let Some(r) = &mut self.reader {
+                        r.hint = true;
+                    }
+                }
             }
             Err(e) => self.status = format!("Cannot open {}: {e}", c.display_title()),
         }
     }
 
+    /// Import (files, folder, Rescan): paths picked or scanned explicitly, so ones removed before come back.
     fn import_paths(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        for p in &paths {
+            self.db.unignore(&p.to_string_lossy());
+        }
         let paths: Vec<PathBuf> = paths.into_iter().filter(|p| !self.db.has_path(&p.to_string_lossy())).collect();
         if paths.is_empty() {
             self.status = "Nothing new to import.".into();
@@ -558,6 +583,7 @@ impl App {
                 }
                 Msg::Listing(req, res) => self.browse.on_listing(req, res),
                 Msg::Series(req, res) => self.browse.on_series(req, res),
+                Msg::TrackerSearch(req, res) => self.browse.on_tracker(req, res),
                 Msg::Thumb(url, img) => {
                     let tex = img.map(|img| ctx.load_texture(&url, img, egui::TextureOptions::LINEAR));
                     self.thumbs.insert(url, tex);
@@ -584,22 +610,19 @@ impl App {
                 }
                 Msg::RemoteListed(Ok(urls)) => self.import_paths(urls.into_iter().map(PathBuf::from).collect(), ctx),
                 Msg::RemoteListed(Err(e)) => self.status = e,
-                Msg::BrowseDownload(res) => self.browse_download(res),
+                Msg::BrowseDownload(url, res) => self.browse_download(url, res),
                 Msg::LocalListed(paths) => {
                     self.scanning = false;
-                    let new: Vec<PathBuf> = paths.into_iter().filter(|p| !self.db.has_path(&p.to_string_lossy())).collect();
+                    let new = unseen_books(&self.db, paths);
                     if !new.is_empty() {
                         self.import_paths(new, ctx);
                     }
                 }
                 Msg::RemoteProgress(id, done, total) => {
-                    let title = self.comics.iter().find(|c| c.id == id).map(Comic::display_title).unwrap_or_default();
-                    let mb = |b: u64| b as f64 / 1048576.0;
-                    self.status = if total > 0 {
-                        format!("Copying {title}… {:.0} of {:.0} MB", mb(done), mb(total))
-                    } else {
-                        format!("Copying {title}… {:.0} MB", mb(done))
-                    };
+                    let key = remote_key(id);
+                    if self.dl_state(&key) != Some(&DlState::Cancelled) {
+                        self.set_dl(&key, DlState::Running(done as usize, total as usize));
+                    }
                 }
                 Msg::RemoteDone(id, download, res) => self.on_remote_done(ctx, id, download, res),
                 m @ (Msg::MWeek(..) | Msg::MSeries(..) | Msg::MSearch(..) | Msg::MIssueDetail(..) | Msg::Found(..) | Msg::Manga(..) | Msg::PullFound(..)) => {
@@ -658,6 +681,7 @@ impl App {
         let Some(c) = self.comics.iter().find(|c| c.id == id) else { return };
         let url = c.remote.clone();
         let title = c.display_title();
+        let series_title = c.series.clone();
         let dest = if download {
             #[cfg(target_os = "android")]
             if !android::has_storage_access() {
@@ -677,13 +701,21 @@ impl App {
         if !self.remote_busy.insert(id) {
             return;
         }
+        // Copies into the library show in Activity, with progress and Cancel.
+        let key = remote_key(id);
+        if download {
+            self.cancelled.lock().unwrap().remove(&key);
+            let series = SeriesInfo { title: series_title, ..Default::default() };
+            let issue = Issue { title: title.clone(), ..Default::default() };
+            self.add_dl(DlEntry { key: key.clone(), series, issue, metron: None, state: DlState::Queued });
+        }
         self.status = format!("Copying {title}…");
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let (tx, ctx, cancelled) = (self.tx.clone(), ctx.clone(), self.cancelled.clone());
         std::thread::spawn(move || {
             let mut progress = |done, total| {
                 let _ = tx.send(Msg::RemoteProgress(id, done, total));
                 ctx.request_repaint();
-                true
+                !cancelled.lock().unwrap().contains(&key)
             };
             let res = remote::fetch(&url, &dest, &mut progress).and_then(|_| import::scan(&dest));
             let _ = tx.send(Msg::RemoteDone(id, download, res));
@@ -693,10 +725,18 @@ impl App {
 
     fn on_remote_done(&mut self, ctx: &egui::Context, id: i64, download: bool, res: Result<ImportItem, String>) {
         self.remote_busy.remove(&id);
+        let key = remote_key(id);
         let item = match res {
             Ok(item) => item,
+            // Cancelled from Activity: the row already says so.
+            Err(_) if self.dl_state(&key) == Some(&DlState::Cancelled) => return,
             Err(e) => {
-                self.status = friendly_error(&e, &self.lib_dir);
+                let e = friendly_error(&e, &self.lib_dir);
+                if download {
+                    self.set_dl(&key, DlState::Failed(e));
+                } else {
+                    self.status = e;
+                }
                 return;
             }
         };
@@ -713,6 +753,7 @@ impl App {
         }
         if download {
             self.db.set_path(id, &item.path.to_string_lossy());
+            self.set_dl(&key, DlState::Done);
             self.status = format!("Downloaded to {}", item.path.display());
         } else {
             self.status.clear();
@@ -767,8 +808,13 @@ impl App {
                     if ui.button("Rescan").clicked() {
                         self.scan_remote(&ctx, vec![f.clone()]);
                     }
-                    if self.remote_confirm == Some(f.id) {
-                        if ui.button("Remove: comics not downloaded leave the library").clicked() {
+                    if self.remote_confirm != Some(f.id) && ui.button("Remove").clicked() {
+                        self.remote_confirm = Some(f.id);
+                    }
+                });
+                if self.remote_confirm == Some(f.id) {
+                    match widgets::confirm(ui, "Remove this network folder?", "Comics not downloaded from it leave the library.", &["Remove"]) {
+                        widgets::Confirm::Pick(_) => {
                             for id in self.db.remove_remote_folder(f.id) {
                                 let _ = std::fs::remove_file(app_dir().join("covers").join(format!("{id}.jpg")));
                                 self.covers.remove(&id);
@@ -777,13 +823,10 @@ impl App {
                             self.load_remote_folders();
                             self.comics_dirty = true;
                         }
-                        if ui.button("Cancel").clicked() {
-                            self.remote_confirm = None;
-                        }
-                    } else if ui.button("Remove").clicked() {
-                        self.remote_confirm = Some(f.id);
+                        widgets::Confirm::Cancel => self.remote_confirm = None,
+                        widgets::Confirm::Waiting => {}
                     }
-                });
+                }
             }
             ui.add_space(4.0);
             let mut add = false;
@@ -840,8 +883,7 @@ impl App {
             }
         };
         let key = dl_key(&series, &issue);
-        self.downloads.retain(|e| e.key != key);
-        self.downloads.push(DlEntry { key, series: series.clone(), issue: issue.clone(), metron, state: DlState::Running(0, 0) });
+        self.add_dl(DlEntry { key, series: series.clone(), issue: issue.clone(), metron, state: DlState::Running(0, 0) });
         self.status = format!("Importing {}…", issue.title);
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -864,14 +906,14 @@ impl App {
             return;
         }
         self.cancelled.lock().unwrap().remove(&key);
-        match self.downloads.iter_mut().find(|e| e.key == key) {
-            Some(e) => {
-                e.state = DlState::Queued;
-                e.metron = e.metron.or(metron);
-            }
-            None => self.downloads.push(DlEntry { key, series: series.clone(), issue: issue.clone(), metron, state: DlState::Queued }),
-        }
+        let metron = self.downloads.iter().find(|e| e.key == key).and_then(|e| e.metron).or(metron);
+        self.add_dl(DlEntry { key, series: series.clone(), issue: issue.clone(), metron, state: DlState::Queued });
+        self.send_job(source, series, issue, metron);
+    }
+
+    fn send_job(&self, source: &'static dyn sources::Source, series: &SeriesInfo, issue: &Issue, metron: Option<(i64, i64)>) {
         let job = DownloadJob { source, series: series.clone(), issue: issue.clone(), metron, lib_dir: self.lib_dir.clone() };
+        QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self.dl_tx.send(job);
     }
 
@@ -916,25 +958,7 @@ impl App {
             return;
         }
         self.touch_applied = Some(touch);
-        ctx.global_style_mut(|s| {
-            if touch {
-                s.spacing.interact_size = egui::vec2(44.0, 44.0);
-                s.spacing.item_spacing = egui::vec2(10.0, 10.0);
-                s.spacing.button_padding = egui::vec2(14.0, 10.0);
-                s.spacing.scroll.bar_width = 14.0;
-                for font in s.text_styles.values_mut() {
-                    font.size = font.size.max(17.0);
-                }
-            } else {
-                let d = egui::Style::default();
-                s.spacing = d.spacing.clone();
-                s.text_styles = d.text_styles.clone();
-                s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-                s.spacing.button_padding = egui::vec2(8.0, 4.0);
-                s.spacing.window_margin = egui::Margin::same(12);
-                s.spacing.interact_size.y = 24.0;
-            }
-        });
+        theme::apply(ctx, touch);
     }
 
     /// Main navigation: a left rail on wide windows (desktop, tablets), a bottom tab bar on phones.
@@ -951,15 +975,7 @@ impl App {
             }
             egui::Panel::bottom("nav")
                 .frame(frame.inner_margin(egui::Margin::symmetric(4, 2)))
-                .show(ui, |ui| {
-                    if !self.status.is_empty() {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(&self.status).weak().small())
-                                .truncate(),
-                        );
-                    }
-                    self.tab_bar(ui);
-                });
+                .show(ui, |ui| self.tab_bar(ui));
         } else {
             let collapsed = self.nav_collapsed;
             let icon = self.app_icon(ui.ctx());
@@ -978,7 +994,7 @@ impl App {
                                     .sense(egui::Sense::click()),
                             );
                             if !collapsed {
-                                ui.label(egui::RichText::new("Panel Peeper").strong().size(16.0));
+                                ui.label(egui::RichText::new("Panel Peeper").strong().size(theme::TITLE));
                             }
                             r
                     };
@@ -999,20 +1015,10 @@ impl App {
                     }
                     ui.add_space(10.0);
                     self.nav_items(ui);
-                    if collapsed {
-                        status_toast(ui.ctx(), &self.status);
-                    } else {
-                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                            if !self.status.is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&self.status).weak().small(),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                        });
-                    }
+                    let (align, version) = if collapsed { (egui::Align::Center, env!("CARGO_PKG_VERSION")) } else { (egui::Align::Min, VERSION_LINE) };
+                    ui.with_layout(egui::Layout::bottom_up(align), |ui| {
+                        ui.label(egui::RichText::new(version).size(theme::SMALL).color(theme::WEAK));
+                    });
                 });
         }
     }
@@ -1028,57 +1034,40 @@ impl App {
             .clone()
     }
 
-    /// The main destinations: (selected, glyph, label, badge, view to open).
-    fn destinations(&self) -> [(bool, &'static str, &'static str, String, View); 6] {
+    /// The four destinations, the same on the rail and the tab bar: (selected, glyph, label, view to open;
+    /// None for More).
+    fn destinations(&self) -> [(bool, &'static str, &'static str, Option<View>); 4] {
         let v = self.view;
-        let active = self.downloads.iter().filter(|d| d.state.active()).count();
         let browse = if self.browse.series.is_some() && v == View::Browse {
             View::Series
         } else {
             View::Browse
         };
         [
-            (
-                matches!(v, View::Library | View::Comic(_)),
-                "📚",
-                "Library",
-                String::new(),
-                View::Library,
-            ),
-            (
-                matches!(v, View::Browse | View::Series),
-                "🔍",
-                "Browse",
-                String::new(),
-                browse,
-            ),
-            (
-                matches!(v, View::Pulls | View::MetronSeries(_)),
-                "📅",
-                "Pulls",
-                String::new(),
-                View::Pulls,
-            ),
-            (v == View::Lists, "☰", "Lists", String::new(), View::Lists),
-            (
-                v == View::Downloads,
-                "⬇",
-                "Downloads",
-                if active > 0 {
-                    active.to_string()
-                } else {
-                    String::new()
-                },
-                View::Downloads,
-            ),
-            (
-                v == View::Settings,
-                "⚙",
-                "Settings",
-                String::new(),
-                View::Settings,
-            ),
+            (matches!(v, View::Library | View::Comic(_) | View::LibrarySeries(_)), "📚", "Library", Some(View::Library)),
+            (matches!(v, View::Browse | View::Series), "🔍", "Discover", Some(browse)),
+            (matches!(v, View::Pulls | View::MetronSeries(_)), "📅", "Pulls", Some(View::Pulls)),
+            (v == View::Settings, "☰", "More", None),
         ]
+    }
+
+    /// More's entries (rail menu and phone sheet): Settings, Full screen (desktop), then the version.
+    /// Returns the view picked; Full screen acts here.
+    fn more_items(&mut self, ui: &mut egui::Ui, width: f32, h: f32) -> Option<View> {
+        let mut go = None;
+        let size = if h > 40.0 { theme::TITLE } else { theme::BODY };
+        let item = |ui: &mut egui::Ui, selected: bool, text: &str, right: &str| {
+            ui.add(egui::Button::selectable(selected, egui::RichText::new(text).size(size)).right_text(right).min_size(egui::vec2(width, h))).clicked()
+        };
+        if item(ui, self.view == View::Settings, "⚙   Settings", "") {
+            go = Some(View::Settings);
+        }
+        if !MOBILE && item(ui, false, if self.fullscreen { "⛶   Exit full screen" } else { "⛶   Full screen" }, "F11") {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!self.fullscreen));
+        }
+        ui.add_space(8.0);
+        ui.vertical_centered(|ui| ui.label(egui::RichText::new(VERSION_LINE).size(theme::SMALL).color(theme::WEAK)));
+        go
     }
 
     fn go_to(&mut self, view: View) {
@@ -1091,16 +1080,13 @@ impl App {
 
     /// Phone tab bar: one equal-width tab per destination, glyph over a small label.
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        // Library, Browse, Pulls, Downloads, then More (Lists, Settings, Resume reading) in a sheet.
-        let [library, browse, pulls, lists, downloads, settings] = self.destinations();
+        let dests = self.destinations();
         let more_id = egui::Id::NULL.with("more_sheet");
-        let more = (lists.0 || settings.0, "☰", "More", String::new(), View::Settings);
-        let dests = [library, browse, pulls, downloads, more];
         let w = ui.available_width() / dests.len() as f32;
         let mut go = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            for (selected, glyph, label, badge, view) in dests {
+            for (selected, glyph, label, view) in dests {
                 let (rect, resp) =
                     ui.allocate_exact_size(egui::vec2(w, 54.0), egui::Sense::click());
                 let v = ui.visuals();
@@ -1121,33 +1107,22 @@ impl App {
                     rect.center_top() + egui::vec2(0.0, 18.0),
                     egui::Align2::CENTER_CENTER,
                     glyph,
-                    egui::FontId::proportional(20.0),
+                    egui::FontId::proportional(theme::HEADING),
                     color,
                 );
                 ui.painter().text(
                     rect.center_bottom() - egui::vec2(0.0, 9.0),
                     egui::Align2::CENTER_CENTER,
                     label,
-                    egui::FontId::proportional(12.0),
+                    egui::FontId::proportional(theme::SMALL),
                     color,
                 );
-                if !badge.is_empty() {
-                    let c = rect.center_top() + egui::vec2(16.0, 8.0);
-                    ui.painter()
-                        .circle_filled(c, 8.0, egui::Color32::from_rgb(200, 60, 60));
-                    ui.painter().text(
-                        c,
-                        egui::Align2::CENTER_CENTER,
-                        badge,
-                        egui::FontId::proportional(10.0),
-                        egui::Color32::WHITE,
-                    );
-                }
                 if resp.clicked() {
-                    if label == "More" {
-                        ui.data_mut(|d| d.insert_temp(more_id, true));
-                    } else {
-                        go = Some(view);
+                    match view {
+                        Some(v) => go = Some(v),
+                        None => {
+                            ui.data_mut(|d| d.insert_temp(more_id, true));
+                        }
                     }
                 }
             }
@@ -1156,18 +1131,9 @@ impl App {
             let width = (ui.ctx().content_rect().width() - 48.0).min(480.0);
             let modal = egui::Modal::new(more_id.with("modal")).show(ui.ctx(), |ui| {
                 ui.set_width(width);
-                let mut item = |ui: &mut egui::Ui, (selected, glyph, label, _, view): (bool, &str, &str, String, View)| {
-                    let text = egui::RichText::new(format!("{glyph}   {label}")).size(18.0);
-                    if ui.add(egui::Button::selectable(selected, text).min_size(egui::vec2(width, 48.0))).clicked() {
-                        go = Some(view);
-                    }
-                };
-                item(ui, lists);
-                item(ui, settings);
-                if self.reader.is_some() {
-                    item(ui, (false, "▶", "Resume reading", String::new(), View::Reader));
-                }
+                self.more_items(ui, width, 48.0)
             });
+            go = go.or(modal.inner);
             if go.is_some() || modal.should_close() {
                 ui.data_mut(|d| d.remove_temp::<bool>(more_id));
             }
@@ -1177,86 +1143,170 @@ impl App {
         }
     }
 
-    /// Rail entries: destinations, then resume reading, full screen and activity.
+    /// Rail entries: the destinations; More opens its menu beside the rail.
     fn nav_items(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width();
         let icons_only = self.nav_collapsed;
-        // Collapsed rails show the glyph with the label as a tooltip.
-        let item = |ui: &mut egui::Ui, selected: bool, glyph: &str, label: &str, badge: String| {
+        let mut go = None;
+        for (selected, glyph, label, view) in self.destinations() {
+            // Collapsed rails show the glyph with the label as a tooltip.
             let r = if icons_only {
-                let text = if badge.is_empty() {
-                    glyph.to_string()
-                } else {
-                    format!("{glyph}{badge}")
-                };
                 // Exact rail width (min_size adds the button padding and overhangs the rail), glyph centred under
                 // the app icon by the grow atoms on both sides; no gap, or the atom gaps overflow the rail.
                 ui.add_sized(
                     egui::vec2(width, 36.0),
-                    egui::Button::selectable(selected, (egui::Atom::grow(), egui::RichText::new(text).size(18.0), egui::Atom::grow())).gap(0.0),
+                    egui::Button::selectable(selected, (egui::Atom::grow(), egui::RichText::new(glyph).size(theme::HEADING), egui::Atom::grow())).gap(0.0),
                 )
                 .on_hover_text(label)
             } else {
-                ui.add(
-                    egui::Button::selectable(selected, format!("{glyph}  {label}"))
-                        .right_text(badge)
-                        .min_size(egui::vec2(width, 32.0)),
-                )
+                ui.add(egui::Button::selectable(selected, format!("{glyph}  {label}")).min_size(egui::vec2(width, 32.0)))
             };
-            r.clicked()
-        };
-        let mut go = None;
-        for (selected, glyph, label, badge, view) in self.destinations() {
-            if item(ui, selected, glyph, label, badge) {
-                go = Some(view);
-            }
-        }
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(4.0);
-        if self.reader.is_some() && item(ui, false, "▶", "Resume reading", String::new()) {
-            go = Some(View::Reader);
-        }
-        if !MOBILE {
-            let label = if self.fullscreen {
-                "Exit full screen"
-            } else {
-                "Full screen"
-            };
-            if item(
-                ui,
-                false,
-                "⛶",
-                label,
-                if icons_only {
-                    String::new()
-                } else {
-                    "F11".into()
-                },
-            ) {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!self.fullscreen));
-            }
-        }
-        let active = self.downloads.iter().any(|d| d.state.active());
-        if active || self.importing {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                if !icons_only {
-                    ui.weak(if self.importing {
-                        "Importing…"
-                    } else {
-                        "Downloading…"
+            match view {
+                Some(v) if r.clicked() => go = Some(v),
+                Some(_) => {}
+                None => {
+                    egui::Popup::menu(&r).align(egui::RectAlign::RIGHT_START).show(|ui| {
+                        if let Some(v) = self.more_items(ui, 200.0, 32.0) {
+                            go = Some(v);
+                        }
                     });
                 }
-            });
+            }
         }
         if let Some(v) = go {
             self.go_to(v);
         }
     }
 
+    /// Activity: every download and network copy. A panel on the right on wide windows, a sheet on phones;
+    /// opened by the Activity button in every app bar.
+    fn activity(&mut self, ui: &mut egui::Ui) {
+        let open_id = egui::Id::NULL.with("activity_open");
+        let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+        let mut close = false;
+        if open && compact(ui.ctx()) {
+            let screen = ui.ctx().content_rect();
+            let modal = egui::Modal::new(open_id.with("sheet")).show(ui.ctx(), |ui| {
+                ui.set_width((screen.width() - 48.0).min(480.0));
+                ui.heading("Activity");
+                egui::ScrollArea::vertical().max_height(screen.height() * 0.7).show(ui, |ui| self.activity_list(ui));
+                ui.add_space(8.0);
+                ui.vertical_centered_justified(|ui| ui.button("Done").clicked()).inner
+            });
+            close = modal.inner || modal.should_close();
+        }
+        // Always shown, empty when closed: a panel that comes and goes shifts the automatic ids after it.
+        let wide_open = open && !compact(ui.ctx());
+        let panel = egui::Panel::right("activity").resizable(false).show_separator_line(wide_open);
+        let panel = if wide_open { panel.exact_size(420.0).frame(sortbar::toolbar_frame(ui)) } else { panel.exact_size(0.0).frame(egui::Frame::NONE) };
+        panel.show(ui, |ui| {
+            if !wide_open {
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.heading("Activity");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| close = ui.button("×").on_hover_text("Close").clicked());
+            });
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.activity_list(ui));
+        });
+        if close {
+            ui.data_mut(|d| d.insert_temp(open_id, false));
+        }
+    }
+
+    /// Over the last page when the reader tries to go on: Mark read, the next issue with its state, Back to series.
+    fn end_card(&mut self, ctx: &egui::Context, id: i64) {
+        use widgets::Next;
+        let Some(c) = self.comics.iter().find(|c| c.id == id).cloned() else { return };
+        let next = library::adjacent_issues(&self.comics, id).1.map(|i| self.comics[i].clone());
+        // Not in the library: the tracker's next issue, when the series is linked.
+        let tracker_next = match (&next, c.series_metron_id) {
+            (None, Some(sid)) if !c.number.is_empty() => self
+                .db
+                .series_issues(sid)
+                .into_iter()
+                .filter(|is| formats::natural_cmp(&is.number, &c.number).is_gt())
+                .min_by(|a, b| formats::natural_cmp(&a.number, &b.number)),
+            _ => None,
+        };
+        let tracker_st = tracker_next.as_ref().map(|is| self.tracker_status(is));
+        enum Act {
+            Read(bool),
+            Open(i64),
+            Download(metron::MIssue),
+            Cancel(i64),
+            Series,
+        }
+        let mut act = None;
+        let width = (ctx.content_rect().width() - 48.0).min(420.0);
+        let modal = egui::Modal::new(egui::Id::unique("end_of_issue")).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.label(egui::RichText::new(c.display_title()).strong().size(theme::TITLE));
+            ui.label(egui::RichText::new("End of this issue").color(theme::WEAK));
+            ui.add_space(8.0);
+            let read = ui.add(egui::Button::selectable(c.read, if c.read { "Read ✔" } else { "Mark read" }));
+            if read.on_hover_text(if c.read { "Mark unread" } else { "Mark this issue read" }).clicked() {
+                act = Some(Act::Read(!c.read));
+            }
+            ui.add_space(4.0);
+            if let Some(n) = &next {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Next: {}", n.display_title()));
+                    let file = if n.streamed() { status::FileStatus::OnNetwork } else { status::FileStatus::OnDevice };
+                    if widgets::state_pill(ui, &file, status::read_status(n), None).is_some() {
+                        act = Some(Act::Open(n.id));
+                    }
+                });
+            } else if let (Some(is), Some(st)) = (&tracker_next, &tracker_st) {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Next: {} #{}", is.series_name, is.number));
+                    match widgets::state_pill(ui, &st.file, st.read, None) {
+                        Some(Next::Read) => act = st.comic.map(Act::Open),
+                        Some(Next::Download | Next::Retry) => act = Some(Act::Download(is.clone())),
+                        Some(Next::Cancel) => act = Some(Act::Cancel(is.id)),
+                        Some(Next::Want) => {}
+                        None => {
+                            ui.label(egui::RichText::new(st.file.label()).color(st.file.color()));
+                        }
+                    }
+                });
+            }
+            ui.add_space(8.0);
+            ui.vertical_centered_justified(|ui| {
+                if ui.button(if c.series_id.is_some() { "Back to series" } else { "Back to library" }).clicked() {
+                    act = Some(Act::Series);
+                }
+            });
+        });
+        // Tap outside, Escape or Back; Mark read and downloads keep the card up.
+        if modal.should_close()
+            && let Some(r) = &mut self.reader
+        {
+            r.end = false;
+        }
+        match act {
+            Some(Act::Read(read)) => {
+                self.db.set_read(id, read);
+                if let Some(c) = self.comics.iter_mut().find(|c| c.id == id) {
+                    c.read = read;
+                }
+                self.comics_dirty = true;
+            }
+            Some(Act::Open(other)) => self.open_comic(ctx, other),
+            Some(Act::Download(is)) => self.find_and_download(ctx, is, false),
+            Some(Act::Cancel(issue)) => self.cancel_issue(issue),
+            Some(Act::Series) => {
+                self.reader = None;
+                self.go_to(c.series_id.map_or(View::Library, View::LibrarySeries));
+            }
+            None => {}
+        }
+    }
+
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("settings_top").frame(sortbar::toolbar_frame(ui)).show(ui, |ui| {
+            sortbar::app_bar(ui, "settings_top", Default::default(), |ui, part| if part == sortbar::Part::Title { sortbar::title(ui, "Settings") });
+        });
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 self.settings_contents(ui);
@@ -1267,8 +1317,6 @@ impl App {
 
     fn settings_contents(&mut self, ui: &mut egui::Ui) {
         {
-            ui.heading("Settings");
-            ui.add_space(8.0);
             sortbar::titled_card(ui, "Library", |ui| {
                 sortbar::form(ui, "set_library", |ui| {
                     ui.label("Library folder (downloads go here)");
@@ -1311,6 +1359,29 @@ impl App {
             ui.add_space(10.0);
             self.remote_folders_ui(ui);
             ui.add_space(10.0);
+            sortbar::titled_card(ui, "Reader", |ui| {
+                let before = self.reader_settings.encode();
+                reader::options_ui(ui, &mut self.reader_settings, None);
+                let s = self.reader_settings;
+                if before != s.encode() {
+                    self.db.set_setting("reader", &s.encode());
+                    // The comic left open ("Resume reading") picks the change up too, keeping its reading direction.
+                    if let Some(r) = &mut self.reader {
+                        r.settings = reader::ReaderSettings { rtl: r.settings.rtl, ..s };
+                    }
+                }
+                ui.add_space(4.0);
+                sortbar::form(ui, "set_reader", |ui| {
+                    ui.label("PDF support");
+                    if formats::pdfium_available() {
+                        ui.label(format!("{} found", formats::PDFIUM_LIB));
+                    } else {
+                        ui.label(format!("{0} not found. Put {0} (from github.com/bblanchon/pdfium-binaries) next to the Panel Peeper executable.", formats::PDFIUM_LIB));
+                    }
+                    ui.end_row();
+                });
+            });
+            ui.add_space(10.0);
             sortbar::titled_card(ui, "Display", |ui| {
                 sortbar::form(ui, "set_display", |ui| {
                     ui.label("Touch mode");
@@ -1328,64 +1399,7 @@ impl App {
                 });
             });
             ui.add_space(10.0);
-            sortbar::titled_card(ui, "Reader", |ui| {
-                sortbar::form(ui, "set_reader", |ui| {
-                    ui.label("Reader defaults");
-                    // One row per option group: a single wrapped strip overlapped the next grid row when it wrapped.
-                    ui.vertical(|ui| {
-                        use reader::{Anim, Mode};
-                        let before = self.reader_settings.encode();
-                        let s = &mut self.reader_settings;
-                        let row = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
-                            ui.horizontal_wrapped(|ui| add(ui));
-                        };
-                        row(ui, &mut |ui| {
-                            ui.selectable_value(&mut s.mode, Mode::Single, "Single");
-                            ui.selectable_value(&mut s.mode, Mode::Dual, "Dual");
-                            ui.selectable_value(&mut s.mode, Mode::DualCover, "Dual + cover");
-                        });
-                        row(ui, &mut |ui| {
-                            ui.checkbox(&mut s.rtl, "Right-to-left");
-                            ui.checkbox(&mut s.shadow, "Spine shadow");
-                        });
-                        row(ui, &mut |ui| {
-                            ui.selectable_value(&mut s.anim, Anim::Curl, "Curl");
-                            ui.selectable_value(&mut s.anim, Anim::Slide, "Slide");
-                            ui.selectable_value(&mut s.anim, Anim::None, "No animation");
-                        });
-                        row(ui, &mut |ui| {
-                            ui.label("Light:");
-                            ui.selectable_value(&mut s.ambience, reader::Ambience::Off, "Off");
-                            ui.selectable_value(&mut s.ambience, reader::Ambience::Beach, "Beach");
-                            ui.selectable_value(&mut s.ambience, reader::Ambience::Meadow, "Meadow");
-                            ui.selectable_value(&mut s.ambience, reader::Ambience::Woods, "Woods");
-                        });
-                        ui.checkbox(&mut s.sound, "Ambient sound");
-                        ui.checkbox(&mut s.panels, "Panel by panel");
-                        if before != s.encode() {
-                            self.db.set_setting("reader", &s.encode());
-                            // The comic left open ("Resume reading") picks the change up too, keeping its reading direction.
-                            if let Some(r) = &mut self.reader {
-                                r.settings = reader::ReaderSettings {
-                                    rtl: r.settings.rtl,
-                                    ..*s
-                                };
-                            }
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("PDF support");
-                    if formats::pdfium_available() {
-                        ui.label(format!("{} found", formats::PDFIUM_LIB));
-                    } else {
-                        ui.label(format!("{0} not found. Put {0} (from github.com/bblanchon/pdfium-binaries) next to the Panel Peeper executable.", formats::PDFIUM_LIB));
-                    }
-                    ui.end_row();
-                });
-            });
-            ui.add_space(10.0);
-            sortbar::titled_card(ui, "Tracking", |ui| {
+            sortbar::titled_card(ui, "Pulls and tracking", |ui| {
                 sortbar::form(ui, "set_tracking", |ui| {
                     ui.label("Metron API token");
                     ui.vertical(|ui| {
@@ -1425,6 +1439,23 @@ impl App {
                             }
                         });
                     });
+                    ui.end_row();
+                });
+            });
+            ui.add_space(10.0);
+            sortbar::titled_card(ui, "About", |ui| {
+                sortbar::form(ui, "set_about", |ui| {
+                    ui.label("Version");
+                    ui.label(VERSION_LINE);
+                    ui.end_row();
+                    ui.label("Platform");
+                    ui.label(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH));
+                    ui.end_row();
+                    ui.label("Data folder");
+                    ui.monospace(app_dir().display().to_string());
+                    ui.end_row();
+                    ui.label("Comics");
+                    ui.label(self.comics.len().to_string());
                     ui.end_row();
                 });
             });
@@ -1488,11 +1519,23 @@ impl eframe::App for App {
             }
         }
 
+        // What the Activity button in every app bar (and the reader's) shows: active count and their overall progress.
+        let active: Vec<f32> = self.downloads.iter().filter_map(|e| e.state.fraction()).collect();
+        let progress = if active.is_empty() { 0.0 } else { active.iter().sum::<f32>() / active.len() as f32 };
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("activity"), (active.len(), progress)));
+
         if self.view == View::Reader
-            && let Some(reader) = &mut self.reader
+            && let Some(id) = self.reader.as_ref().map(|r| r.comic_id)
         {
+            self.activity(ui);
+            let (prev, next) = library::adjacent_issues(&self.comics, id);
+            let issue = |i: Option<usize>| i.map(|i| (self.comics[i].id, format!("#{}", self.comics[i].number)));
+            let issues = [issue(prev), issue(next)];
+            let back = view_name(self.back_target());
+            let Some(reader) = &mut self.reader else { return };
+            (reader.issues, reader.back) = (issues, back);
             let events = egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| reader.ui(ui)).inner;
-            let id = reader.comic_id;
+            let end = reader.end;
             for ev in events {
                 match ev {
                     ReaderEvent::Progress { page, finished } => {
@@ -1523,7 +1566,11 @@ impl eframe::App for App {
                         self.reader = None;
                         self.go_back();
                     }
+                    ReaderEvent::Open(other) => self.open_comic(&ctx, other),
                 }
+            }
+            if end && self.reader.as_ref().is_some_and(|r| r.comic_id == id) {
+                self.end_card(&ctx, id);
             }
             return;
         }
@@ -1541,6 +1588,8 @@ impl eframe::App for App {
 
         self.auto_tick(&ctx);
         self.nav(ui);
+        self.activity(ui);
+        status_toast(&ctx, &self.status);
         match self.view {
             View::Library => self.library_ui(ui),
             View::Browse => self.browse_ui(ui),
@@ -1548,8 +1597,7 @@ impl eframe::App for App {
             View::Pulls => self.pulls_ui(ui),
             View::MetronSeries(id) => self.metron_series_ui(ui, id),
             View::Comic(id) => self.comic_page_ui(ui, id),
-            View::Lists => self.lists_ui(ui),
-            View::Downloads => self.downloads_ui(ui),
+            View::LibrarySeries(id) => self.library_series_ui(ui, id),
             View::Settings => self.settings_ui(ui),
             View::Reader => {}
         }
@@ -1596,6 +1644,11 @@ impl App {
 
     /// Back key outside the reader: previous view, or (Android) leave the app from the library.
     fn go_back(&mut self) {
+        // Library › Lists with a list open: back to the list of lists.
+        if self.view == View::Library && self.lib.tab == library::LibTab::Lists && self.open_list().is_some() {
+            self.close_list();
+            return;
+        }
         while let Some(v) = self.history.pop() {
             if v != self.view && v != View::Reader {
                 self.view = v;
@@ -1620,6 +1673,57 @@ pub(crate) fn is_manga(c: &Comic) -> bool {
 
 fn dl_key(series: &SeriesInfo, issue: &Issue) -> String {
     format!("{}:{}", series.source, issue.id)
+}
+
+/// Activity key of a network comic being copied into the library.
+fn remote_key(id: i64) -> String {
+    format!("remote:{id}")
+}
+
+/// Books found by the background scan that are neither in the library nor removed from it by hand.
+fn unseen_books(db: &Db, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .filter(|p| {
+            let p = p.to_string_lossy();
+            !db.has_path(&p) && !db.is_ignored(&p)
+        })
+        .collect()
+}
+
+/// Download jobs sent to the downloader and not yet started (for the Android notification).
+static QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The view saved as "last_state" (see [`App::state_key`]); unknown or retired names ("Downloads") open the Library,
+/// and "Lists" its Lists tab (set by [`App::restore_state`]).
+fn parse_view(name: &str, reader_open: bool) -> View {
+    match name {
+        "Browse" => View::Browse,
+        "Pulls" => View::Pulls,
+        "Settings" => View::Settings,
+        "Reader" if reader_open => View::Reader,
+        v => match v.split_once(':') {
+            Some(("MetronSeries", id)) => id.parse().map_or(View::Library, View::MetronSeries),
+            Some(("Comic", id)) => id.parse().map_or(View::Library, View::Comic),
+            Some(("LibrarySeries", id)) => id.parse().map_or(View::Library, View::LibrarySeries),
+            _ => View::Library,
+        },
+    }
+}
+
+/// A view's name on a back button: "‹ Library".
+fn view_name(v: View) -> &'static str {
+    match v {
+        View::Library => "Library",
+        View::Browse => "Discover",
+        View::Series => "Post",
+        View::Pulls => "Pulls",
+        View::MetronSeries(_) => "Series",
+        View::Comic(_) => "Comic",
+        View::LibrarySeries(_) => "Series",
+        View::Reader => "Reader",
+        View::Settings => "Settings",
+    }
 }
 
 /// One issue at a time: sites throttle bulk downloads, and sequential keeps progress readable.
@@ -1714,6 +1818,9 @@ fn spawn_downloader(tx: Sender<Msg>, ctx: egui::Context, cancelled: Arc<Mutex<Ha
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             };
+            let left = QUEUED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed).saturating_sub(1);
+            #[cfg(not(target_os = "android"))]
+            let _ = left;
             #[cfg(target_os = "android")]
             android::set_downloading(true);
             let key = dl_key(&job.series, &job.issue);
@@ -1723,6 +1830,8 @@ fn spawn_downloader(tx: Sender<Msg>, ctx: egui::Context, cancelled: Arc<Mutex<Ha
             let progress = |done: usize, total: usize| {
                 let _ = tx.send(Msg::DlProgress(key.clone(), done, total));
                 ctx.request_repaint();
+                #[cfg(target_os = "android")]
+                android::download_progress(&job.issue.title, done, total, left);
                 !cancelled.lock().unwrap().contains(&key)
             };
             // weebcentral chapters are page images, packed into a CBZ here; other sources serve files.
@@ -1808,8 +1917,18 @@ mod tests {
         super::record_import(&worker, &item, Some(&dl)).unwrap(); // a repeat links instead of adding twice
         let comics = ui.comics().unwrap();
         assert_eq!(comics.len(), 1);
-        assert_eq!((comics[0].series.as_str(), comics[0].number.as_str(), comics[0].downloaded), ("Saga", "7", true));
+        assert_eq!((comics[0].series.as_str(), comics[0].number.as_str(), comics[0].source_key.as_str()), ("Saga", "7", "getcomics:7"));
         assert_eq!(ui.comic_by_source_key(&super::dl_key(&dl.series, &dl.issue)), Some(comics[0].id));
+    }
+
+    #[test]
+    fn retired_downloads_view_opens_the_library() {
+        assert_eq!(super::parse_view("Downloads", false), super::View::Library);
+        assert_eq!(super::parse_view("Pulls", false), super::View::Pulls);
+        assert_eq!(super::parse_view("Reader", false), super::View::Library);
+        assert_eq!(super::parse_view("MetronSeries:12", false), super::View::MetronSeries(12));
+        assert_eq!(super::parse_view("Lists", false), super::View::Library, "Lists is a Library tab now");
+        assert_eq!(super::parse_view("LibrarySeries:3", false), super::View::LibrarySeries(3));
     }
 
     #[test]

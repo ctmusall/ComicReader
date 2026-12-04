@@ -11,9 +11,17 @@ A comic book reader and library manager for Windows, Linux, Android and iOS, wri
 - 3D page curl that follows your mouse or finger, plus slide or no animation
 - Pinch, Ctrl+scroll or double-tap to zoom; drag to pan; "Fit page" and "Fit width"
 - Pages are decoded at the window's real size, so they stay sharp in fullscreen
-- Toolbars hide while you read. Tap the Menu button (top right) or the center, or hover near the top or bottom edge, to show them.
+- Reading bars hide while you read: tap the centre, press Esc or right-click to show them. The top bar has back, the title, "Page n of m", Panel by panel and the options; the bottom bar has the page slider and the previous and next issue.
+- After the last page, an end-of-issue card offers Mark read, the next issue and Back to series
+- The reader's options and Settings > Reader are the same controls
 - Reading spot: optional light over the pages (Beach: sun and passing clouds; Meadow: shade with swaying sun spots; Woods: golden light and sun shafts) with optional ambient sound synthesized live (surf, wind, rustling leaves, birds)
 - Keyboard: arrows, PgUp/PgDn, Space, Home/End, F11 for fullscreen, Esc to go back
+
+**Navigation**
+- Four destinations: Library, Discover, Pulls and More (Settings, Full screen, About with the version), as a side rail on wide windows and a tab bar on phones
+- Every screen has the same app bar: back, title, search, options and the Activity button
+- Activity lists every download and network copy with progress, Cancel, Retry, Import file… and Read. The queue is saved, so a restart resumes it.
+- One status per issue everywhere: On device, On network, Queued, Downloading, Failed, Not downloaded or Upcoming, with one state button (Read, Download, Cancel, Retry, Want)
 
 **Library**
 - Import files or whole folders, or rescan your library folder
@@ -21,24 +29,23 @@ A comic book reader and library manager for Windows, Linux, Android and iOS, wri
 - Reads `ComicInfo.xml` metadata and falls back to parsing file names (`Series (Year) #N`)
 - Metadata editor, which can also write `ComicInfo.xml` back into a CBZ
 - Read/unread state and per-comic progress
-- Home rows: Continue reading, Next up (the next unread issue in each series you've started), New this week
-- Filter by Unread / Reading / Read / Downloaded, search, and sort by series, title, date added, last read, progress, year or publisher
-- Browse by Series, Writers, Artists, Publishers, Genres or Years
+- Comics and Lists tabs. Comics opens on home rows (Continue reading, Next up, Recently added) and a series grid; each series has its own page with Pull, Edit and Link
+- Filter by Unread / Reading / Read and On device / On network, search, and sort by series, title, date added, last read, progress, year or publisher
+- View by Series, Writers, Artists, Publishers, Genres, Years or as a flat issue grid
 - Covers everywhere, star ratings, notes, and creator credits for comics linked to Metron
 - Everything works offline
 
-**Browse and download**
-- Browse and search [GetComics](https://getcomics.org/) through its WordPress API, sorted newest, oldest, by title or best match
+**Discover and download**
+- Sources: [GetComics](https://getcomics.org/) (through its WordPress API), weebcentral (manga) and Metron, sorted newest, oldest, by title or best match
+- One search box asks the site and the tracker at once: matching series (Metron for comics, AniList for manga) show first with Pull, then the site's results
 - One-click downloads go straight into the library. Packs are unpacked into separate issues.
-- A Downloads page to queue, cancel, retry and filter downloads
-- Links that need a browser (file hosts with captchas or wait pages) open in your default browser
+- A post opens like a series page: how many are on device, "Download n not downloaded", Pull, and one row per issue; other file hosts (captchas, wait pages) are in each row's menu and open in your browser
 
 **Pull list and tracking** (metadata from [Metron](https://metron.cloud/))
-- A "This week" home: new releases of your pulls, next up, and what's coming in the next four weeks
+- Tabs: This week (new for your pulls, unread from your pulls, coming soon), Releases, My pulls and Wants
 - Weekly releases (Sunday to Saturday), with your pulls and wanted issues shown first; browse back and forward by week
-- Series search with covers, filters (publisher, start year, issue count) and sorting
-- Pull a series to follow it. New issues of pulled series and wanted issues can download automatically from GetComics, checked every 6 hours.
-- Series pages list every issue as Read, Owned, Missing, Wanted or Upcoming, with "x of y owned", "Download all missing", and an issue panel with creators by role and the synopsis
+- Pull a series from Discover, a post or a series page to follow it. New issues of pulled series and wanted issues can download automatically from GetComics, checked every 6 hours.
+- Series pages show "n of m on device", Pull, Auto-download and "Download n not downloaded", then every issue with filters (Not downloaded, On device, Read, Wanted, Upcoming). A selected issue opens in a side panel (a sheet on phones) with Want, Add to list, Own a copy, Mark read, creators and the synopsis.
 - Want list, 1–5 star ratings and notes for series, issues and library comics
 - Custom lists (reading orders, favourites) of library comics and Metron issues, with manual ordering
 - Link a library series to Metron from its details panel so owned issues are recognized
@@ -46,7 +53,7 @@ A comic book reader and library manager for Windows, Linux, Android and iOS, wri
 To use it, create a free account at metron.cloud and paste your API token into Settings.
 
 **Manga** (metadata from [AniList](https://anilist.co/), no account needed)
-- Switch the Pulls search to Manga to find series. Pull, want, rate and list volumes like comics; manga open right-to-left.
+- Search a manga site in Discover to find series on AniList. Pull, want, rate and list volumes like comics; manga open right-to-left.
 - Volumes download from [weebcentral](https://weebcentral.com/) as one CBZ each. Chapters are grouped into volumes using [MangaDex](https://mangadex.org/)'s chapter list; where MangaDex has gaps, the chapters are split evenly across the missing volumes, so volume boundaries there can be off by a few chapters.
 - Chapters newer than the last volume can be downloaded one CBZ each from the series page.
 - Pulled manga are rechecked every 6 hours; a volume that becomes downloadable shows up as a new release that week.
@@ -132,12 +139,17 @@ cargo clippy --all-targets
 | `src/android.rs`, `android/`, `ios/` | Android glue (data folder, storage permission, soft keyboard, TLS roots), Gradle project, iOS `Info.plist` |
 | `src/reader/` | Reader view; `curl.rs` holds the page-curl geometry |
 | `src/formats/` | Archive formats (CBZ, CBR, PDF, EPUB, folders) |
-| `src/library.rs` | Library grid, grouping, details panel, metadata editor |
+| `src/library.rs` | Library home, series grid and series page, comic details, metadata editor |
+| `src/lists.rs` | Library's Lists tab: custom lists and reading orders |
+| `src/status.rs` | One status per issue: the matcher from issues to library comics, file and read status |
+| `src/theme.rs`, `src/widgets.rs`, `src/sortbar.rs` | Palette and type scale; cover cards, list rows, state buttons, confirm and empty states; the app bar, options and sort controls |
 | `src/db.rs` | SQLite schema, migrations and queries |
 | `src/meta.rs` | `ComicInfo.xml` reading and writing, and file-name parsing |
-| `src/sources/` | Online sources (`Source` trait), weebcentral and MangaDex (manga), and the shared downloader |
+| `src/sources/` | Online sources (`Source` trait): GetComics, weebcentral and MangaDex (manga), Metron; and the shared downloader |
 | `src/metron.rs`, `src/anilist.rs` | Comic (Metron) and manga (AniList) databases; manga use negative ids in the tracker tables |
-| `src/browse.rs`, `src/downloads.rs` | Browse/series views and the Downloads page |
+| `src/browse.rs` | Discover (site listing and search with the tracker series strip) and the post page |
+| `src/pulls.rs` | Pulls tabs, the Series page, matching site series to the tracker, auto-download |
+| `src/downloads.rs` | Activity list and the saved download queue |
 
 CI (`.github/workflows/build.yml`) builds and tests every push on Windows and Linux. To publish a release, bump `version` in `Cargo.toml`, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
 

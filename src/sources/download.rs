@@ -38,7 +38,7 @@ pub fn download_issue(
     }
     let Some(mut resp) = resp else {
         let tried = if urls.len() > 1 { format!("All {} download mirrors failed", urls.len()) } else { "The download failed".into() };
-        return Err(format!("{tried} ({last_err}). Download it in your browser, then use \"Import file for this issue\"."));
+        return Err(format!("{tried} ({last_err}). Download it in your browser, then use \"Import file…\"."));
     };
     let remote_name = file_name_from(&resp);
     let total = resp.content_length().unwrap_or(0) as usize;

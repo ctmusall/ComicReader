@@ -101,7 +101,26 @@ const MIGRATIONS: &[&str] = &[
     // v8: issues marked owned (a copy outside the library) or read by hand.
     "ALTER TABLE marks ADD COLUMN owned INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE marks ADD COLUMN read INTEGER NOT NULL DEFAULT 0;",
+    // v9: the download queue and its history; `item` is the JSON of the post (without its issue list) and issue.
+    "CREATE TABLE downloads(
+        key TEXT PRIMARY KEY,
+        item TEXT NOT NULL,
+        metron_series INTEGER,
+        metron_issue INTEGER,
+        state TEXT NOT NULL,
+        error TEXT NOT NULL DEFAULT '',
+        updated INTEGER NOT NULL);",
+    // v10: series added from Metron without comics ("shelved") become pulls with auto-download off; files removed
+    // from the library folder that the background scan leaves alone.
+    "INSERT OR IGNORE INTO pulls(series_id, added, auto_download)
+        SELECT DISTINCT metron_id, CAST(strftime('%s', 'now') AS INTEGER), 0 FROM series s
+        WHERE source='metron' AND metron_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM comics c WHERE c.series_id=s.id);
+     DELETE FROM series WHERE source='metron' AND NOT EXISTS (SELECT 1 FROM comics c WHERE c.series_id=series.id);
+     CREATE TABLE ignored_paths(path TEXT PRIMARY KEY);",
 ];
+
+/// A saved download: (key, item JSON, Metron series and issue, state, error).
+pub type SavedDownload = (String, String, Option<(i64, i64)>, String, String);
 
 #[derive(Clone, Debug, Default)]
 pub struct Comic {
@@ -118,8 +137,6 @@ pub struct Comic {
     /// When it was added to the library (unix seconds).
     pub added: i64,
     pub read_at: Option<i64>,
-    /// Came from an online source (vs. imported from disk).
-    pub downloaded: bool,
     pub writer: String,
     pub penciller: String,
     pub summary: String,
@@ -135,6 +152,8 @@ pub struct Comic {
     pub source: String,
     /// URL on a network folder; empty for local comics. `path` equals it until the comic is downloaded.
     pub remote: String,
+    /// "source:issue id" of the site download it came from; empty otherwise.
+    pub source_key: String,
 }
 
 impl Comic {
@@ -223,9 +242,9 @@ impl Db {
     pub fn comics(&self) -> rusqlite::Result<Vec<Comic>> {
         let mut st = self.0.prepare(
             "SELECT c.id, c.series_id, COALESCE(s.title, ''), c.number, c.title, c.path, c.format, c.page_count,
-                    c.last_page, c.read, c.added, c.read_at, c.source_chapter_id IS NOT NULL, c.writer, c.penciller, c.summary,
+                    c.last_page, c.read, c.added, c.read_at, c.writer, c.penciller, c.summary,
                     COALESCE(s.publisher, ''), COALESCE(s.year, ''), COALESCE(s.genres, ''), COALESCE(s.source_url, ''),
-                    c.metron_issue_id, s.metron_id, COALESCE(s.source, ''), COALESCE(c.remote, '')
+                    c.metron_issue_id, s.metron_id, COALESCE(s.source, ''), COALESCE(c.remote, ''), COALESCE(c.source_chapter_id, '')
              FROM comics c LEFT JOIN series s ON s.id = c.series_id",
         )?;
         let rows = st.query_map([], |r| {
@@ -242,18 +261,18 @@ impl Db {
                 read: r.get(9)?,
                 added: r.get(10)?,
                 read_at: r.get(11)?,
-                downloaded: r.get(12)?,
-                writer: r.get(13)?,
-                penciller: r.get(14)?,
-                summary: r.get(15)?,
-                publisher: r.get(16)?,
-                year: r.get(17)?,
-                genres: r.get(18)?,
-                web: r.get(19)?,
-                metron_issue_id: r.get(20)?,
-                series_metron_id: r.get(21)?,
-                source: r.get(22)?,
-                remote: r.get(23)?,
+                writer: r.get(12)?,
+                penciller: r.get(13)?,
+                summary: r.get(14)?,
+                publisher: r.get(15)?,
+                year: r.get(16)?,
+                genres: r.get(17)?,
+                web: r.get(18)?,
+                metron_issue_id: r.get(19)?,
+                series_metron_id: r.get(20)?,
+                source: r.get(21)?,
+                remote: r.get(22)?,
+                source_key: r.get(23)?,
             })
         })?;
         let mut v = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -471,9 +490,50 @@ impl Db {
         self.drop_empty_series();
     }
 
+    /// A file removed from the library: the background scan skips it until an explicit Import or Rescan.
+    pub fn ignore_path(&self, path: &str) {
+        let _ = self.0.execute("INSERT OR IGNORE INTO ignored_paths(path) VALUES (?)", [path]);
+    }
+
+    pub fn is_ignored(&self, path: &str) -> bool {
+        self.0.query_row("SELECT 1 FROM ignored_paths WHERE path=?", [path], |_| Ok(())).optional().ok().flatten().is_some()
+    }
+
+    pub fn unignore(&self, path: &str) {
+        let _ = self.0.execute("DELETE FROM ignored_paths WHERE path=?", [path]);
+    }
+
     /// Library comic downloaded from a source issue (key "source:issue id"), if any.
     pub fn comic_by_source_key(&self, key: &str) -> Option<i64> {
         self.0.query_row("SELECT id FROM comics WHERE source_chapter_id=? LIMIT 1", [key], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    /// Insert or update a download; the row keeps its place in the list.
+    pub fn save_download(&self, d: &SavedDownload) {
+        let (key, item, metron, state, error) = d;
+        let _ = self.0.execute(
+            "INSERT INTO downloads(key, item, metron_series, metron_issue, state, error, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(key) DO UPDATE SET item=?2, metron_series=?3, metron_issue=?4, state=?5, error=?6, updated=?7",
+            params![key, item, metron.map(|m| m.0), metron.map(|m| m.1), state, error, now()],
+        );
+    }
+
+    pub fn forget_download(&self, key: &str) {
+        let _ = self.0.execute("DELETE FROM downloads WHERE key=?", [key]);
+    }
+
+    /// Saved downloads, oldest first.
+    pub fn saved_downloads(&self) -> Vec<SavedDownload> {
+        let Ok(mut st) = self.0.prepare("SELECT key, item, metron_series, metron_issue, state, error FROM downloads ORDER BY rowid") else { return Vec::new() };
+        st.query_map([], |r| {
+            let metron = match (r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?) {
+                (Some(s), Some(i)) => Some((s, i)),
+                _ => None,
+            };
+            Ok((r.get(0)?, r.get(1)?, metron, r.get(4)?, r.get(5)?))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
 }
 
@@ -493,6 +553,35 @@ mod tests {
         assert_eq!((c.series.as_str(), c.metron_issue_id, c.series_metron_id), ("Saga", None, None));
         let v: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn shelved_series_become_pulls() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..9] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 9;
+             INSERT INTO series(id, title, source, metron_id) VALUES (1, 'Shelved', 'metron', 5), (2, 'Pulled', 'metron', 6), (3, 'Has comics', 'metron', 7);
+             INSERT INTO pulls(series_id, added, auto_download) VALUES (6, 1, 1);
+             INSERT INTO comics(series_id, title, path, added) VALUES (3, 'Has comics #1', 'C:/h1.cbz', 0);",
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        assert_eq!(db.pulls(), vec![(6, true), (5, false)], "shelved series pulled with auto-download off; existing pull kept as is");
+        let left: Vec<i64> = db.query("SELECT id FROM series ORDER BY id", [], |r| r.get(0));
+        assert_eq!(left, [3], "only the series with comics stays");
+    }
+
+    #[test]
+    fn removed_library_files_stay_out_of_the_scan_until_imported() {
+        let db = Db::memory().unwrap();
+        let (kept, removed) = (std::path::PathBuf::from("C:/Comics/a.cbz"), std::path::PathBuf::from("C:/Comics/b.cbz"));
+        db.ignore_path(&removed.to_string_lossy());
+        assert_eq!(crate::unseen_books(&db, vec![kept.clone(), removed.clone()]), std::slice::from_ref(&kept));
+        db.unignore(&removed.to_string_lossy()); // what Import and Rescan do for the paths they cover
+        assert_eq!(crate::unseen_books(&db, vec![kept.clone(), removed.clone()]), [kept, removed]);
     }
 
     #[test]
