@@ -491,15 +491,21 @@ pub fn empty_state(ui: &mut egui::Ui, heading: &str, line: &str, buttons: &[&str
 /// Call after adding a text field. Android: while it has focus its text goes to the keyboard bridge
 /// (`android::end_frame`; egui does not report it on focus), and a long press opens [`text_menu`].
 pub fn typed(r: &egui::Response, text: &str) {
-    typed_as(r, text, false);
+    typed_as(r, text, Kind::Text);
+}
+
+/// [`typed`] for a multiline field: the keyboard's Enter adds a line instead of finishing.
+pub fn typed_multiline(r: &egui::Response, text: &str) {
+    typed_as(r, text, Kind::Multiline);
 }
 
 /// [`typed`] for a password field: the keyboard switches to password mode and the menu offers no Copy or Cut.
 pub fn secret(r: &egui::Response, text: &str) {
-    typed_as(r, text, true);
+    typed_as(r, text, Kind::Password);
 }
 
-fn typed_as(r: &egui::Response, text: &str, password: bool) {
+fn typed_as(r: &egui::Response, text: &str, kind: Kind) {
+    let password = kind == Kind::Password;
     if !cfg!(target_os = "android") {
         return;
     }
@@ -508,9 +514,23 @@ fn typed_as(r: &egui::Response, text: &str, password: bool) {
         r.ctx.data_mut(|d| d.insert_temp(menu_id(), r.id));
     }
     if r.has_focus() {
-        r.ctx.data_mut(|d| d.insert_temp(typed_id(), Typed { id: r.id, text: text.to_string(), password }));
+        r.ctx.data_mut(|d| d.insert_temp(typed_id(), Typed { id: r.id, text: text.to_string(), kind }));
+        // The keyboard shrinks the page from below and can cover the field: scroll it back into view (its clipped
+        // interact rect is smaller than the field). Every screen's fields come through here.
+        let keyboard_up = r.ctx.data(|d| d.get_temp::<bool>(egui::Id::NULL.with("keyboard_up")).unwrap_or(false));
+        if keyboard_up && r.interact_rect.height() + 1.0 < r.rect.height() {
+            r.scroll_to_me_animation(Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+        }
     }
     text_menu(r, text, password);
+}
+
+/// What kind of keyboard a text field wants (`TextBridge.show`'s mode: 0, 1, 2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Password,
+    Multiline,
 }
 
 /// The focused field as [`typed`] reported it this frame (read by the Android keyboard bridge).
@@ -519,7 +539,7 @@ fn typed_as(r: &egui::Response, text: &str, password: bool) {
 pub struct Typed {
     pub id: egui::Id,
     pub text: String,
-    pub password: bool,
+    pub kind: Kind,
 }
 
 /// Where [`typed`] leaves the focused field's [`Typed`] for this frame.
@@ -597,6 +617,8 @@ fn text_menu(r: &egui::Response, text: &str, password: bool) {
         o.input_options.surrender_focus_on = if open { egui::SurrenderFocusOn::Never } else { egui::SurrenderFocusOn::Clicks };
     });
     if let Some(a) = picked {
+        // Keep the field (and the keyboard) focused: the tapped button would otherwise take focus.
+        r.request_focus();
         ctx.data_mut(|d| d.insert_temp(menu_action_id(), (r.id, a)));
         ctx.request_repaint();
     }

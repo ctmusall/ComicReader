@@ -66,8 +66,11 @@ public final class TextBridge {
         cm.setPrimaryClip(ClipData.newPlainText("Panel Peeper", t));
     }
 
-    /** Focus the hidden field holding this text and selection, and raise the keyboard (in password mode for one). */
-    public static void show(Activity a, String t, int s, int e, boolean password) {
+    /**
+     * Focus the hidden field holding this text and selection, and raise the keyboard. kind: 0 text, 1 password,
+     * 2 multiline (Enter adds a line).
+     */
+    public static void show(Activity a, String t, int s, int e, int kind) {
         a.runOnUiThread(() -> {
             if (field == null) {
                 field = new Field(a);
@@ -88,9 +91,10 @@ public final class TextBridge {
                 field.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN);
                 a.addContentView(field, new ViewGroup.LayoutParams(1, 1));
             }
-            field.setInputType(password
+            field.setInputType(kind == 1
                 ? InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
-                : InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT);
+                : InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+                    | (kind == 2 ? InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES : 0));
             set(t, s, e);
             field.setFocusableInTouchMode(true);
             field.requestFocus();

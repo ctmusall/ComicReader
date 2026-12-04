@@ -73,9 +73,9 @@ pub fn sync_keyboard(ctx: &egui::Context) {
         d.remove::<(egui::Id, crate::widgets::MenuAction)>(crate::widgets::menu_action_id());
         a
     });
-    if let Some((id, a)) = action
-        && ctx.memory(|m| m.has_focus(id))
-    {
+    if let Some((id, a)) = action {
+        // Tapping the menu button took focus off the field: give it back so the field takes the event.
+        ctx.memory_mut(|m| m.request_focus(id));
         use crate::widgets::MenuAction;
         let ev = match a {
             MenuAction::Cut => Some(egui::Event::Cut),
@@ -195,7 +195,7 @@ pub fn end_frame(ctx: &egui::Context) {
         d.remove::<crate::widgets::Typed>(crate::widgets::typed_id());
         t
     });
-    let Some(crate::widgets::Typed { text, password, .. }) = typed.filter(|t| t.id == id) else {
+    let Some(crate::widgets::Typed { text, kind, .. }) = typed.filter(|t| t.id == id) else {
         // A field focused this frame reports from the next one on.
         b.missed += 1;
         if b.missed < 2 {
@@ -230,7 +230,7 @@ pub fn end_frame(ctx: &egui::Context) {
         if b.shown {
             env.call_static_method(class, "update", "(Landroid/app/Activity;Ljava/lang/String;II)V", &args)
         } else {
-            env.call_static_method(class, "show", "(Landroid/app/Activity;Ljava/lang/String;IIZ)V", &[args[0], args[1], args[2], args[3], password.into()])
+            env.call_static_method(class, "show", "(Landroid/app/Activity;Ljava/lang/String;III)V", &[args[0], args[1], args[2], args[3], (kind as i32).into()])
         }
         .map(|_| ())
     });

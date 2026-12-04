@@ -672,7 +672,7 @@ impl App {
         }
         let Some((_, _, text)) = &mut self.pulls.note else { return };
         let resp = ui.add(egui::TextEdit::multiline(text).hint_text("Your notes…").desired_rows(3).desired_width(f32::INFINITY));
-        crate::widgets::typed(&resp, text);
+        crate::widgets::typed_multiline(&resp, text);
         if resp.changed() {
             let mut m = self.db.mark(kind, reference);
             m.note = text.clone();

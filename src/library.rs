@@ -1006,7 +1006,7 @@ impl App {
                 }
                 ui.weak("Summary");
                 let r = ui.add(egui::TextEdit::multiline(&mut edit.summary).desired_width(w).desired_rows(4));
-                crate::widgets::typed(&r, &edit.summary);
+                crate::widgets::typed_multiline(&r, &edit.summary);
                 ui.end_row();
             });
             ui.weak("Typing the name of a series you already have moves this comic into it.");
@@ -1074,7 +1074,7 @@ impl App {
                 }
                 ui.weak("Description");
                 let r = ui.add(egui::TextEdit::multiline(&mut edit.meta.description).desired_width(w).desired_rows(4));
-                crate::widgets::typed(&r, &edit.meta.description);
+                crate::widgets::typed_multiline(&r, &edit.meta.description);
                 ui.end_row();
             });
             ui.checkbox(&mut edit.only_empty, "Writer/artist: only fill comics that don't have one yet");
