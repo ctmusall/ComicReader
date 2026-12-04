@@ -312,6 +312,18 @@ pub fn activity_button(ui: &mut egui::Ui, count: usize, progress: f32, open: boo
     resp.on_hover_text(if count > 0 { format!("Activity: {count} active") } else { "Activity".into() })
 }
 
+/// The main action of a page: a filled accent button.
+pub fn primary(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(theme::ACCENT))
+}
+
+/// "n of m on device" with a bar filled in the On device colour, `width` wide.
+pub fn meter(ui: &mut egui::Ui, on: usize, total: usize, width: f32) {
+    let frac = if total > 0 { on as f32 / total as f32 } else { 0.0 };
+    ui.add(egui::ProgressBar::new(frac).fill(theme::ON_DEVICE).desired_width(width).desired_height(6.0));
+    ui.weak(format!("{on} of {total} on device"));
+}
+
 /// An on/off switch (label beside it is the caller's). The response is marked changed when flipped.
 pub fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(44.0, ui.spacing().interact_size.y), Sense::click());

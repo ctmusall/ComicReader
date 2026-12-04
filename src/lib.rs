@@ -193,6 +193,8 @@ enum Msg {
     MWeek(metron::Date, Result<Vec<metron::MIssue>, String>),
     MSeries(i64, Result<(metron::MSeries, Vec<metron::MIssue>), String>),
     MSearch(u64, Result<Vec<(metron::MSeries, String)>, String>),
+    /// Discover's search on the tracker: (request, series with cover URLs).
+    TrackerSearch(u64, Result<Vec<(metron::MSeries, String)>, String>),
     MIssueDetail(i64, Result<metron::IssueDetail, String>),
     /// Tracker series found for a Browse series being pulled: (Browse URL, match).
     /// A Browse series looked up on Metron/AniList: (source URL, its post title, what to do with it, match).
@@ -581,6 +583,7 @@ impl App {
                 }
                 Msg::Listing(req, res) => self.browse.on_listing(req, res),
                 Msg::Series(req, res) => self.browse.on_series(req, res),
+                Msg::TrackerSearch(req, res) => self.browse.on_tracker(req, res),
                 Msg::Thumb(url, img) => {
                     let tex = img.map(|img| ctx.load_texture(&url, img, egui::TextureOptions::LINEAR));
                     self.thumbs.insert(url, tex);

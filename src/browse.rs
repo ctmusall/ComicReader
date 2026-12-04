@@ -1,7 +1,8 @@
 //! Browse (online listings/search) and Series (issue list + downloads) views.
 
+use crate::metron::MSeries;
 use crate::sources::{self, ListPage, ListSort, SeriesInfo};
-use crate::status::{file_status, FileStatus, ReadStatus, Status};
+use crate::status::{file_status, ReadStatus, Status};
 use crate::widgets::{self, Next, CARD, COVER_H};
 use crate::{app_dir, theme, App, Msg, View};
 use egui::{Rect, vec2};
@@ -34,6 +35,20 @@ pub struct BrowseState {
     series_req: u64,
     /// Cards whose Download is loading the post (by URL); removing one cancels it.
     pub(crate) finding: std::collections::HashSet<String>,
+    /// Tracker series matching the search (Metron for comics, AniList for manga): the strip above the site's results.
+    tracker: Option<Result<Vec<(MSeries, String)>, String>>,
+    tracker_req: u64,
+    tracker_loading: bool,
+}
+
+/// Which tracker a Discover search also asks: AniList (`Some(true)`) for a manga site, Metron (`Some(false)`) when
+/// there is a token. None for the Metron source, whose results are tracker series already.
+fn tracker_for(source: &str, has_token: bool) -> Option<bool> {
+    match source {
+        "weebcentral" => Some(true),
+        "metron" => None,
+        _ => has_token.then_some(false),
+    }
 }
 
 impl BrowseState {
@@ -65,6 +80,20 @@ impl BrowseState {
     fn load_more(&mut self, tx: &Sender<Msg>, ctx: &egui::Context) {
         self.page += 1;
         self.fetch(tx, ctx, true);
+    }
+
+    pub fn on_tracker(&mut self, req: u64, res: Result<Vec<(MSeries, String)>, String>) {
+        if req == self.tracker_req {
+            self.tracker_loading = false;
+            self.tracker = Some(res);
+        }
+    }
+
+    /// No tracker strip; a reply still on its way is dropped.
+    fn clear_tracker(&mut self) {
+        self.tracker = None;
+        self.tracker_loading = false;
+        self.tracker_req += 1;
     }
 
     pub fn on_series(&mut self, req: u64, res: Result<SeriesInfo, String>) {
@@ -197,9 +226,23 @@ impl App {
         if before != self.browse.source {
             self.db.set_setting("browse_source", self.browse.source().id());
             self.browse.active_query = None;
+            self.browse.clear_tracker();
             self.browse.page = 1;
             self.browse.load(&self.tx, ctx);
         }
+    }
+
+    /// Discover's search on the tracker, beside the site search.
+    fn search_tracker(&mut self, ctx: &egui::Context, q: String) {
+        self.browse.clear_tracker();
+        let Some(manga) = tracker_for(self.browse.source().id(), !self.metron_token.trim().is_empty()) else { return };
+        self.browse.tracker_loading = true;
+        let (req, token, tx, ctx) = (self.browse.tracker_req, self.metron_token.clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let res = if manga { crate::anilist::search_series(&q) } else { crate::metron::search_series(&token, &q) };
+            let _ = tx.send(Msg::TrackerSearch(req, res));
+            ctx.request_repaint();
+        });
     }
 
     pub fn browse_ui(&mut self, ui: &mut egui::Ui) {
@@ -234,14 +277,16 @@ impl App {
                             if self.browse.query.trim().is_empty() {
                                 go_home |= searching; // searching for nothing = back to the latest comics
                             } else {
-                                self.browse.active_query = Some(self.browse.query.trim().to_string());
+                                let q = self.browse.query.trim().to_string();
+                                self.browse.active_query = Some(q.clone());
                                 self.browse.series_search = false;
                                 self.browse.page = 1;
                                 self.browse.load(&self.tx, &ctx);
+                                self.search_tracker(&ctx, q);
                             }
                         }
                     }
-                    crate::sortbar::Part::Actions if self.browse.loading => {
+                    crate::sortbar::Part::Actions if self.browse.loading || self.browse.tracker_loading => {
                         ui.spinner();
                     }
                     crate::sortbar::Part::More => {
@@ -317,6 +362,7 @@ impl App {
                 self.browse.query.clear();
                 self.browse.active_query = None;
                 self.browse.series_search = false;
+                self.browse.clear_tracker();
                 self.browse.page = 1;
                 self.browse.load(&self.tx, &ctx);
             }
@@ -331,8 +377,63 @@ impl App {
         let mut cancel: Option<String> = None;
         let mut read: Option<i64> = None;
         let mut want_more = false;
+        let mut tracker_pull: Option<(i64, bool)> = None;
+        let mut tracker_open = None;
         let grouped = self.browse.by_series && !self.browse.series_search && !series_source;
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.browse.tracker.is_some() || self.browse.tracker_loading {
+                let found = self.browse.tracker.clone();
+                let n = match &found {
+                    Some(Ok(v)) => v.len().to_string(),
+                    _ => String::new(),
+                };
+                ui.horizontal(|ui| {
+                    ui.strong("Series on the tracker");
+                    ui.weak(n);
+                });
+                match found {
+                    None => {
+                        ui.spinner();
+                    }
+                    Some(Err(e)) => {
+                        ui.colored_label(theme::FAILED, e);
+                    }
+                    Some(Ok(v)) if v.is_empty() => {
+                        ui.weak("No series found.");
+                    }
+                    Some(Ok(v)) => {
+                        let pulled: std::collections::HashSet<i64> = self.db.pulls().into_iter().map(|p| p.0).collect();
+                        egui::ScrollArea::horizontal().id_salt("tracker_strip").show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for (s, cover) in &v {
+                                    let on = pulled.contains(&s.id);
+                                    let tex = self.thumb(cover);
+                                    let (label, line) = (s.label(), crate::pulls::series_line(s));
+                                    let card = widgets::Card {
+                                        title: &label,
+                                        subtitle: &line,
+                                        series: true,
+                                        stacked: true,
+                                        pulled: on,
+                                        pill: Some((ui.scope_id().with(("tracker_pull", s.id)), on, false)),
+                                        placeholder: if cover.is_empty() { "No cover" } else { "" },
+                                        ..Default::default()
+                                    };
+                                    let (resp, pill_clicked, _) = widgets::cover_card(ui, tex.as_ref(), &card);
+                                    if pill_clicked {
+                                        tracker_pull = Some((s.id, !on));
+                                    }
+                                    if resp.on_hover_text(&label).clicked() {
+                                        tracker_open = Some(s.id);
+                                    }
+                                }
+                            });
+                        });
+                    }
+                }
+                ui.add_space(4.0);
+                ui.strong(format!("Issues on {}", self.browse.source().name()));
+            }
             let items = match &self.browse.listing {
                 Some(Ok(l)) if grouped => series_cards(&l.items),
                 Some(Ok(l)) => l.items.iter().map(|i| (i.clone(), None, i.title.clone())).collect::<Vec<_>>(),
@@ -396,10 +497,8 @@ impl App {
                                 }
                                 let resp = resp.on_hover_text(&item.title);
                                 // Right-click or long-press (touch).
+                                // Secondary actions only, each also on the post page.
                                 resp.context_menu(|ui| {
-                                    if !is_series && matches!(st.file, FileStatus::NotDownloaded | FileStatus::Failed(_)) && ui.button("Download").clicked() {
-                                        download = Some((item.url.clone(), item.title.clone()));
-                                    }
                                     if ui.button("Series").clicked() {
                                         see_series = Some((item.url.clone(), pull_title.clone()));
                                     }
@@ -437,6 +536,12 @@ impl App {
         if let Some(name) = open_group {
             self.browse_series_issues(&ctx, name);
         }
+        if let Some(id) = tracker_open {
+            self.open_metron_series(&ctx, id);
+        }
+        if let Some((id, on)) = tracker_pull {
+            self.set_pull(&ctx, id, on);
+        }
         if let Some((url, title)) = pull {
             self.toggle_source_pull(&ctx, &url, &title, manga);
         }
@@ -471,7 +576,7 @@ impl App {
 
     /// Issues of a post with no file and no download under way: what "Download" gets.
     fn not_downloaded(&self, s: &SeriesInfo) -> Vec<sources::Issue> {
-        s.issues.iter().filter(|i| matches!(self.post_status(s, i).file, FileStatus::NotDownloaded | FileStatus::Failed(_))).cloned().collect()
+        s.issues.iter().filter(|i| self.post_status(s, i).file.wants_download()).cloned().collect()
     }
 
     /// A Browse card's "Download" (`url`: the card): queue every issue of the post not downloaded yet.
@@ -499,48 +604,21 @@ impl App {
         }
     }
 
+    /// The post page: laid out like the tracker Series page. A header (cover, source and date, how many are on
+    /// device, Download, Pull, the rest behind "…"), then one row per issue, then the post's description.
     pub fn series_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let mut pull = None;
-        let mut see_series = None;
-        let mut relink = None;
+        let mut pull = false;
+        let mut see_series = false;
+        let mut relink = false;
         let mut all_issues = None;
         egui::Panel::top("series_tools").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
             let title = self.browse.series.as_ref().map(|s| s.title.clone()).unwrap_or_default();
             let spec = crate::sortbar::BarSpec { back: Some("Discover"), ..Default::default() };
             let bar = crate::sortbar::app_bar(ui, "series_tools", spec, |ui, part| match part {
                 crate::sortbar::Part::Title => crate::sortbar::title(ui, &title),
-                crate::sortbar::Part::Actions => {
-                    if let Some(s) = &self.browse.series
-                        && s.source != "weebcentral"
-                        && ui.button("All issues").on_hover_text(format!("Every issue of {} on this site", sources::series_name(&s.title))).clicked()
-                    {
-                        all_issues = Some(sources::series_name(&s.title));
-                    }
-                    if let Some(s) = &self.browse.series {
-                        crate::sortbar::overflow(ui, |ui| {
-                            if ui.button("Open page in browser").clicked() {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(&s.url));
-                            }
-                            if ui.button("Link to a different series…").clicked() {
-                                relink = Some((s.url.clone(), s.title.clone(), s.source == "weebcentral"));
-                            }
-                        });
-                        let (on, busy) = self.source_pull_state(&s.url);
-                        if busy {
-                            ui.add_enabled(false, egui::Button::new("Pull"));
-                        } else {
-                            if ui.button("Series").on_hover_text("The series page: every issue, on device or not").clicked() {
-                                see_series = Some((s.url.clone(), s.title.clone(), s.source == "weebcentral"));
-                            }
-                            if crate::pulls::pull_button(ui, on).clicked() {
-                                pull = Some((s.url.clone(), s.title.clone(), s.source == "weebcentral"));
-                            }
-                        }
-                    }
-                    if self.browse.series_loading {
-                        ui.spinner();
-                    }
+                crate::sortbar::Part::Actions if self.browse.series_loading => {
+                    ui.spinner();
                 }
                 _ => {}
             });
@@ -548,19 +626,6 @@ impl App {
                 self.view = View::Browse;
             }
         });
-        if let Some((url, title, manga)) = pull {
-            self.toggle_source_pull(&ctx, &url, &title, manga);
-        }
-        if let Some((url, title, manga)) = see_series {
-            self.open_source_series(&ctx, &url, &title, manga);
-        }
-        if let Some((url, title, manga)) = relink {
-            self.relink_source_series(&ctx, &url, &title, manga);
-        }
-        if let Some(name) = all_issues {
-            self.browse_series_issues(&ctx, name);
-            return;
-        }
         let Some(series) = self.browse.series.clone() else {
             egui::CentralPanel::default().show(ui, |ui| {
                 if let Some(e) = &self.browse.series_err {
@@ -571,7 +636,11 @@ impl App {
             });
             return;
         };
+        let manga = series.source == "weebcentral";
         let statuses: Vec<Status> = series.issues.iter().map(|i| self.post_status(&series, i)).collect();
+        let on_device = statuses.iter().filter(|s| s.file.has_file()).count();
+        let missing: Vec<sources::Issue> = series.issues.iter().zip(&statuses).filter(|(_, s)| s.file.wants_download()).map(|(i, _)| i.clone()).collect();
+        let (pulled, resolving) = self.source_pull_state(&series.url);
         let mut open = None;
         let mut queue = Vec::new();
         let mut cancels = Vec::new();
@@ -579,41 +648,54 @@ impl App {
         crate::sortbar::info_panel(ui, "series_info", 320.0).frame(crate::sortbar::toolbar_frame(ui).inner_margin(12)).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let rect = crate::sortbar::info_head(ui, vec2(260.0, 390.0), |ui| {
-                    ui.heading(&series.title);
-                    let line: Vec<&str> = [series.publisher.as_str(), series.year.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
-                    if !line.is_empty() {
-                        ui.label(line.join(" · "));
-                    }
-                    if !series.writers.is_empty() {
-                        ui.label(format!("Writer: {}", series.writers.join(", ")));
-                    }
-                    if !series.genres.is_empty() {
-                        ui.weak(series.genres.join(", "));
-                    }
+                    let source = sources::by_id(&series.source).map_or(series.source.as_str(), |s| s.name());
+                    let date = series.issues.first().map_or("", |i| i.date.as_str());
+                    let when = if date.is_empty() { series.year.as_str() } else { date };
+                    ui.label([source, series.publisher.as_str(), when].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
+                    widgets::meter(ui, on_device, series.issues.len(), ui.available_width().min(260.0));
+                    ui.horizontal_wrapped(|ui| {
+                        // Oldest first, so they land in reading order.
+                        if !missing.is_empty() && widgets::primary(ui, &format!("Download {} not downloaded", missing.len())).clicked() {
+                            queue.extend(missing.iter().rev().cloned());
+                        }
+                        if resolving {
+                            ui.add_enabled(false, egui::Button::new("Pull"));
+                        } else if crate::pulls::pull_button(ui, pulled).clicked() {
+                            pull = true;
+                        }
+                        ui.menu_button("…", |ui| {
+                            if ui.button("Series").on_hover_text("The series page: every issue, on device or not").clicked() {
+                                see_series = true;
+                            }
+                            if !manga && ui.button("All issues on this site").on_hover_text(format!("Every post of {}", sources::series_name(&series.title))).clicked() {
+                                all_issues = Some(sources::series_name(&series.title));
+                            }
+                            if ui.button("Open in browser").clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(&series.url));
+                            }
+                            if ui.button("Link to a different series…").clicked() {
+                                relink = true;
+                            }
+                        })
+                        .response
+                        .on_hover_text("More");
+                    });
                 });
                 self.paint_cover(ui, &series.cover, rect);
-                ui.add_space(6.0);
-                ui.label(&series.description);
             });
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            let on_device = statuses.iter().filter(|s| s.file.has_file()).count();
-            let missing = self.not_downloaded(&series);
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(format!("{} issues · {on_device} on device", series.issues.len()));
-                if !missing.is_empty() && ui.button(format!("Download {} not downloaded", missing.len())).clicked() {
-                    // Oldest first, so they land in reading order.
-                    queue.extend(missing.iter().rev().cloned());
-                }
-            });
-            ui.separator();
-            // Fixed-height rows (a virtual list), with room for three lines of error when a download failed.
+            // Fixed-height rows (only those on screen are drawn), with room for three lines of error when a download failed.
             let failed = statuses.iter().any(|s| s.file.error().is_some());
             let error_h = if failed { 3.0 * ui.text_style_height(&egui::TextStyle::Small) + 8.0 } else { 0.0 };
             let row_h = 66.0f32.max(ui.spacing().interact_size.y + 4.0) + error_h;
-            egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, series.issues.len(), |ui, range| {
-                for (issue, st) in series.issues[range.clone()].iter().zip(&statuses[range]) {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                for (issue, st) in series.issues.iter().zip(&statuses) {
+                    if !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_h))) {
+                        ui.allocate_space(vec2(ui.available_width(), row_h));
+                        continue;
+                    }
                     let read = (st.read == ReadStatus::Read).then_some("Read");
                     let line = [read, Some(issue.size.as_str()), Some(issue.date.as_str())].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
                     let chip = st.file.label();
@@ -643,9 +725,35 @@ impl App {
                         .inner;
                     self.paint_cover(ui, &series.cover, thumb.rect);
                 }
+                if !series.description.is_empty() || !series.genres.is_empty() || !series.writers.is_empty() {
+                    ui.add_space(8.0);
+                    crate::sortbar::titled_card(ui, "About", |ui| {
+                        if !series.writers.is_empty() {
+                            ui.label(format!("Writer: {}", series.writers.join(", ")));
+                        }
+                        if !series.genres.is_empty() {
+                            ui.weak(series.genres.join(", "));
+                        }
+                        if !series.description.is_empty() {
+                            ui.label(&series.description);
+                        }
+                    });
+                }
             });
         });
 
+        if pull {
+            self.toggle_source_pull(&ctx, &series.url, &series.title, manga);
+        }
+        if see_series {
+            self.open_source_series(&ctx, &series.url, &series.title, manga);
+        }
+        if relink {
+            self.relink_source_series(&ctx, &series.url, &series.title, manga);
+        }
+        if let Some(name) = all_issues {
+            self.browse_series_issues(&ctx, name);
+        }
         for issue in queue {
             self.queue_download(&series, &issue);
         }
@@ -686,6 +794,7 @@ impl App {
         self.browse.query = name.clone();
         self.browse.active_query = Some(name);
         self.browse.series_search = true;
+        self.browse.clear_tracker();
         self.browse.load(&self.tx, ctx);
         self.view = View::Browse;
     }
@@ -709,6 +818,14 @@ mod tests {
         assert_eq!(per_page_for(vec2(1280.0, 800.0)), 8 * 3);
         assert_eq!(per_page_for(vec2(1920.0, 1100.0)), 12 * 4);
         assert_eq!(per_page_for(vec2(100.0, 50.0)), 1);
+    }
+
+    #[test]
+    fn search_asks_the_matching_tracker() {
+        assert_eq!(tracker_for("getcomics", true), Some(false), "comics: Metron");
+        assert_eq!(tracker_for("getcomics", false), None, "no Metron token: no strip");
+        assert_eq!(tracker_for("weebcentral", false), Some(true), "manga: AniList, no token needed");
+        assert_eq!(tracker_for("metron", true), None, "the site is the tracker");
     }
 
     #[test]

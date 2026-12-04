@@ -72,6 +72,11 @@ impl FileStatus {
         matches!(self, FileStatus::OnDevice | FileStatus::OnNetwork)
     }
 
+    /// Released with no file and nothing moving: what "Download n not downloaded" gets (failed ones again).
+    pub fn wants_download(&self) -> bool {
+        matches!(self, FileStatus::NotDownloaded | FileStatus::Failed(_))
+    }
+
     pub fn error(&self) -> Option<&str> {
         if let FileStatus::Failed(e) = self { Some(e) } else { None }
     }
@@ -353,5 +358,20 @@ mod tests {
         assert_eq!(file_status(None, Some(&DlState::Failed("x".into())), false, true), FileStatus::Failed("x".into()));
         assert_eq!(file_status(None, Some(&DlState::Done), false, true), FileStatus::Upcoming);
         assert_eq!(file_status(hit.as_ref(), Some(&DlState::Failed("x".into())), false, false), FileStatus::OnDevice);
+    }
+
+    #[test]
+    fn download_count_takes_not_downloaded_and_failed() {
+        let all = [
+            FileStatus::OnDevice,
+            FileStatus::OnNetwork,
+            FileStatus::Queued,
+            FileStatus::Downloading(0.5),
+            FileStatus::Failed("x".into()),
+            FileStatus::NotDownloaded,
+            FileStatus::Upcoming,
+        ];
+        let picked: Vec<_> = all.iter().filter(|s| s.wants_download()).cloned().collect();
+        assert_eq!(picked, [FileStatus::Failed("x".into()), FileStatus::NotDownloaded]);
     }
 }
