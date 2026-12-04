@@ -468,7 +468,7 @@ impl App {
         // A finished update's download.
         let _ = std::fs::remove_file(app_dir().join(update::ASSET));
         app.github_token = app.db.setting("github_token").unwrap_or_default();
-        if !cfg!(target_os = "ios") && !app.github_token.is_empty() {
+        if !cfg!(target_os = "ios") {
             app.check_update(ctx, false);
         }
         app
@@ -1459,7 +1459,7 @@ impl App {
                         ctx.request_repaint();
                     });
                 }
-            } else if ui.add_enabled(!self.github_token.is_empty(), egui::Button::new("Check for updates")).clicked() {
+            } else if ui.button("Check for updates").clicked() {
                 self.update_note = "Checking…".into();
                 self.check_update(ui.ctx(), true);
             }
@@ -1467,28 +1467,30 @@ impl App {
                 ui.add(egui::Label::new(&self.update_note).wrap());
             }
             ui.add_space(6.0);
-            ui.label("GitHub token");
-            ui.horizontal_wrapped(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.github_token).password(true).desired_width(ui.available_width().min(320.0)));
-                crate::widgets::secret(&r, &self.github_token);
-                if r.changed() {
-                    self.db.set_setting("github_token", self.github_token.trim());
-                }
-                // For touch (no Ctrl+V): replace the field with the clipboard contents.
-                if ui.button("Paste").clicked() {
-                    self.github_token.clear();
-                    r.request_focus();
-                    crate::widgets::paste_into(ui.ctx(), r.id);
-                }
-                if !self.github_token.is_empty() && ui.button("Clear").clicked() {
-                    self.github_token.clear();
-                    self.db.set_setting("github_token", "");
-                }
-                if ui.button("Get a token").clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(update::TOKEN_URL));
-                }
+            // Only while the repository is private: a public one's releases need no token.
+            egui::CollapsingHeader::new("GitHub token (private repository only)").default_open(!self.github_token.is_empty()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.github_token).password(true).desired_width(ui.available_width().min(320.0)));
+                    crate::widgets::secret(&r, &self.github_token);
+                    if r.changed() {
+                        self.db.set_setting("github_token", self.github_token.trim());
+                    }
+                    // For touch (no Ctrl+V): replace the field with the clipboard contents.
+                    if ui.button("Paste").clicked() {
+                        self.github_token.clear();
+                        r.request_focus();
+                        crate::widgets::paste_into(ui.ctx(), r.id);
+                    }
+                    if !self.github_token.is_empty() && ui.button("Clear").clicked() {
+                        self.github_token.clear();
+                        self.db.set_setting("github_token", "");
+                    }
+                    if ui.button("Get a token").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(update::TOKEN_URL));
+                    }
+                });
+                ui.weak(update::TOKEN_HELP);
             });
-            ui.weak(update::TOKEN_HELP);
         });
     }
 

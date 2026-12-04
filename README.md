@@ -124,7 +124,7 @@ Releases are built on a Windows PC and published with `gh`; GitHub Actions is no
 
 It needs everything the build scripts above need, `libasound2-dev` and `pkg-config` in WSL, and the Android release key (`panelpeeper-release.jks` in `%USERPROFILE%\PanelPeeper-signing`, alias `panelpeeper`). It asks for the key's password unless `ANDROID_KEYSTORE_PASSWORD` is set. Every release must be signed with this key, or installed copies can't update to it; never commit the key.
 
-Installed copies find the release in Settings > Updates, which needs a GitHub token that can read this repository (the card links to GitHub's token page and lists what to tick). The release files must keep their names, which the app looks for (`ASSET` in `src/update.rs`).
+Installed copies find the release in Settings > Updates (and look at startup). While the repository is private they need a GitHub token that can read it, entered under "GitHub token" on that card, which links to GitHub's token page and lists what to tick. The release files must keep their names, which the app looks for (`ASSET` in `src/update.rs`).
 
 ## Usage
 

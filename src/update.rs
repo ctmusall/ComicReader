@@ -1,6 +1,6 @@
 //! Updates outside an app store: the latest GitHub release, and this platform's download from it (Android APK,
 //! Windows setup, Linux archive), installed over the running app. The repository is private, so the requests carry the
-//! user's GitHub token (Settings > Updates).
+//! user's GitHub token (Settings > Updates) while the repository is private.
 
 const LATEST: &str = "https://api.github.com/repos/ctmusall/PanelPeeper/releases/latest";
 /// This platform's release asset (named by `.github/workflows/build.yml`).
@@ -24,9 +24,11 @@ fn get(url: &str, token: &str, accept: &str) -> Result<reqwest::blocking::Respon
     match req.send().and_then(|r| r.error_for_status()) {
         Ok(r) => Ok(r),
         // A private repository is "not found" without a token that can read it.
-        Err(e) if matches!(e.status().map(|s| s.as_u16()), Some(401 | 403 | 404)) => {
-            Err("GitHub refused the request: check the token in Settings > Updates".into())
-        }
+        Err(e) if matches!(e.status().map(|s| s.as_u16()), Some(401 | 403 | 404)) => Err(if token.trim().is_empty() {
+            "GitHub has no public release here: if the repository is private, add a token below".into()
+        } else {
+            "GitHub refused the request: check the token below".into()
+        }),
         Err(e) => Err(with_causes(&e)),
     }
 }
