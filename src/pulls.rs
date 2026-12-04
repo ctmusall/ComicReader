@@ -880,11 +880,13 @@ impl App {
         let ctx = ui.ctx().clone();
         let start = *self.pulls.week.get_or_insert_with(|| Date::today().week_start());
         self.ensure_week(&ctx, start, false);
-        ui.horizontal(|ui| {
+        // Wrapped: on a phone the week label and its buttons don't fit one row, and an overlong row widens the whole
+        // page so the card grid below spills off the screen too.
+        ui.horizontal_wrapped(|ui| {
             if ui.button("‹").on_hover_text("Previous week").clicked() {
                 acts.push(Act::Week(-1));
             }
-            ui.heading(week_label(start));
+            ui.label(egui::RichText::new(week_label(start)).strong().size(theme::sized(ui, theme::TITLE)));
             if ui.button("›").on_hover_text("Next week").clicked() {
                 acts.push(Act::Week(1));
             }
@@ -942,9 +944,10 @@ impl App {
         };
         let (size, _) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
         let tex = if ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) { self.thumb(&is.image) } else { None };
-        let label = is.label();
+        // Series on the first line, number on its own line: "Series name Vol. 3" cut off the number on phones.
+        let short = if is.number.is_empty() { String::new() } else { is.short() };
         let progress = if let ReadStatus::Reading(f) = st.read { Some(f) } else { None };
-        let card = widgets::Card { title: &label, status, read: st.read == ReadStatus::Read, progress, pulled, state: Some(&st.file), ..Default::default() };
+        let card = widgets::Card { title: &is.series_name, subtitle: &short, status, read: st.read == ReadStatus::Read, progress, pulled, state: Some(&st.file), ..Default::default() };
         let (resp, _, step) = widgets::cover_card(ui, tex.as_ref(), &card);
         if !ui.is_rect_visible(resp.rect) {
             return;

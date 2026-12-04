@@ -83,11 +83,14 @@ pub fn scaled_card(ctx: &egui::Context, card: egui::Vec2, cover_h: f32) -> (egui
     if !crate::compact(ctx) {
         return (card, cover_h);
     }
-    // Central panel margins and the gaps between cards.
-    let avail = ctx.content_rect().width() - 32.0;
+    // Central panel margins (8 a side), the scroll bar and the gaps between cards, from the live style: touch
+    // sizing widens the gaps, and a fixed guess let the last column spill past the screen edge.
+    let style = ctx.global_style();
+    let gap = style.spacing.item_spacing.x;
+    let avail = ctx.content_rect().width() - 16.0 - style.spacing.scroll.bar_width - 4.0;
     // 3 across a phone held upright (2 on tiny ones); on its side, as many ~140 point cards as fit.
     let cols = if avail < 330.0 { 2.0 } else { (avail / 140.0).floor().max(3.0) };
-    let w = ((avail - 8.0 * (cols - 1.0)) / cols).floor();
+    let w = ((avail - gap * (cols - 1.0)) / cols).floor();
     let s = w / card.x;
     (
         egui::vec2(w, cover_h * s + (card.y - cover_h) * 1.35),

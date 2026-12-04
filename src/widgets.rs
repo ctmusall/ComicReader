@@ -262,9 +262,10 @@ pub fn state_pill(ui: &mut egui::Ui, s: &FileStatus, read: ReadStatus, want: Opt
         (Next::Want, _) if want == Some(true) => "Wanted".into(),
         (n, _) => n.label().into(),
     };
+    // Quiet fills: a long list of rows each with a filled blue button drowned out the page's one primary button.
     let (fill, ink) = match next {
-        Next::Download => (theme::ACCENT, Color32::WHITE),
-        Next::Retry => (theme::FAILED, Color32::WHITE),
+        Next::Download => (theme::RAISED, theme::ACCENT),
+        Next::Retry => (theme::RAISED, theme::FAILED),
         Next::Want if want == Some(true) => (theme::PULLED, theme::INK_DARK),
         _ => (theme::RAISED, theme::TEXT),
     };

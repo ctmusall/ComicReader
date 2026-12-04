@@ -140,7 +140,10 @@ impl App {
         }
         for e in &rows {
             let error = if let DlState::Failed(err) = &e.state { Some(err.as_str()) } else { None };
-            let row = widgets::Row { title: &e.issue.title, subtitle: &e.series.title, error, ..Default::default() };
+            // The issue title usually repeats the series name, so on a phone every row read "Series na…": lead with
+            // what tells the rows apart.
+            let issue = e.issue.title.strip_prefix(e.series.title.as_str()).map(|s| s.trim_start_matches([' ', ':', '-', '–'])).filter(|s| !s.is_empty()).unwrap_or(&e.issue.title);
+            let row = widgets::Row { title: issue, subtitle: &e.series.title, error, ..Default::default() };
             let copy = e.key.starts_with("remote:");
             let thumb = widgets::list_row(ui, row, |ui| {
                 let key = e.key.clone();

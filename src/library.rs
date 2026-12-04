@@ -766,9 +766,11 @@ impl App {
         // Covers load only for cards on screen (the home rows scroll sideways).
         let (size, _) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
         let tex = if ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, size)) { self.cover(ui.ctx(), c.id, loads) } else { None };
-        let title = c.display_title();
+        // Series and number on separate lines, so the number survives truncation on phones.
+        let (title, sub) = if c.series.is_empty() || c.number.is_empty() { (c.display_title(), String::new()) } else { (c.series.clone(), format!("#{}", c.number)) };
         let card = widgets::Card {
             title: &title,
+            subtitle: &sub,
             status: c.streamed().then_some(("On network", theme::ON_NETWORK)),
             read: c.read,
             progress: (!c.read && c.last_page > 0 && c.page_count > 0).then(|| (c.last_page + 1) as f32 / c.page_count as f32),
