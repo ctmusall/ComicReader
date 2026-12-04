@@ -843,7 +843,10 @@ impl App {
             ui.strong("Read");
         } else if c.page_count > 0 {
             let frac = if c.last_page > 0 { (c.last_page + 1) as f32 / c.page_count as f32 } else { 0.0 };
-            ui.add(egui::ProgressBar::new(frac).fill(theme::ACCENT).desired_width(w).text(format!("Page {} of {}", c.last_page + 1, c.page_count)));
+            // A thin bar under the words: a tall touch-sized bar with the text inside drew its first few percent as a
+            // round blob over "Page".
+            ui.label(format!("Page {} of {}", c.last_page + 1, c.page_count));
+            ui.add(egui::ProgressBar::new(frac).fill(theme::ACCENT).desired_width(w).desired_height(6.0));
         }
         if let Some(r) = crate::pulls::stars(ui, self.db.mark("comic", c.id).rating) {
             actions.push(Action::Rate(c.id, r));
@@ -1000,11 +1003,13 @@ impl App {
                     ("Genres", &mut edit.genres),
                 ] {
                     ui.weak(k);
-                    ui.add(egui::TextEdit::singleline(v).desired_width(w));
+                    let r = ui.add(egui::TextEdit::singleline(v).desired_width(w));
+                    crate::widgets::typed(&r, v);
                     ui.end_row();
                 }
                 ui.weak("Summary");
-                ui.add(egui::TextEdit::multiline(&mut edit.summary).desired_width(w).desired_rows(4));
+                let r = ui.add(egui::TextEdit::multiline(&mut edit.summary).desired_width(w).desired_rows(4));
+                crate::widgets::typed_multiline(&r, &edit.summary);
                 ui.end_row();
             });
             ui.weak("Typing the name of a series you already have moves this comic into it.");
@@ -1066,11 +1071,13 @@ impl App {
                     ("Artist", &mut edit.artist),
                 ] {
                     ui.weak(k);
-                    ui.add(egui::TextEdit::singleline(v).desired_width(w));
+                    let r = ui.add(egui::TextEdit::singleline(v).desired_width(w));
+                    crate::widgets::typed(&r, v);
                     ui.end_row();
                 }
                 ui.weak("Description");
-                ui.add(egui::TextEdit::multiline(&mut edit.meta.description).desired_width(w).desired_rows(4));
+                let r = ui.add(egui::TextEdit::multiline(&mut edit.meta.description).desired_width(w).desired_rows(4));
+                crate::widgets::typed_multiline(&r, &edit.meta.description);
                 ui.end_row();
             });
             ui.checkbox(&mut edit.only_empty, "Writer/artist: only fill comics that don't have one yet");

@@ -1,12 +1,11 @@
-# Build and test on Windows and Linux, and build the Android APK and iOS IPA, for every push/PR.
-# Pushing a tag like v0.2.0 also publishes a GitHub Release with all of them.
+# Build and test on Windows and Linux, and build the Android APK and iOS IPA. Runs only when started by hand
+# (Actions tab, or `gh workflow run build --ref <branch>`) to save Actions minutes, or when a tag like v0.2.0 is
+# pushed, which also publishes a GitHub Release with all of them.
 name: build
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:

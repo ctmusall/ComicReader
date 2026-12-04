@@ -25,7 +25,9 @@ pub fn dir_toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -> b
 
 /// Text filter box with a Clear button once it has text.
 pub fn filter_box(ui: &mut egui::Ui, text: &mut String, hint: &str) -> bool {
-    let mut changed = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(180.0)).changed();
+    let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(180.0));
+    crate::widgets::typed(&r, text);
+    let mut changed = r.changed();
     if !text.is_empty() && ui.small_button("Clear").clicked() {
         text.clear();
         changed = true;
@@ -248,6 +250,7 @@ pub fn app_bar(ui: &mut egui::Ui, id: &str, spec: BarSpec, mut add: impl FnMut(&
 pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, wide: f32, keep: f32) -> egui::Response {
     let w = if in_narrow_bar(ui) { (ui.available_width() - keep).max(80.0) } else { wide };
     let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(w));
+    crate::widgets::typed(&r, text);
     if ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::NULL.with("focus_search"))).unwrap_or(false) {
         r.request_focus();
     }

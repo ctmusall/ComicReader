@@ -169,7 +169,11 @@ impl App {
                         } else {
                             (0.0, format!("{:.0} MB", mb(*d)))
                         };
-                        ui.add(egui::ProgressBar::new(frac).fill(theme::ACCENT).desired_width(110.0).text(text));
+                        // Words over a thin bar: text inside a tall bar drew its first few percent as a round blob.
+                        ui.vertical(|ui| {
+                            ui.small(text);
+                            ui.add(egui::ProgressBar::new(frac).fill(theme::ACCENT).desired_width(110.0).desired_height(6.0));
+                        });
                     }
                     DlState::Done => {
                         forget(ui, &mut actions);

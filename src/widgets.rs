@@ -487,3 +487,171 @@ pub fn empty_state(ui: &mut egui::Ui, heading: &str, line: &str, buttons: &[&str
     });
     out
 }
+
+/// Call after adding a text field. Android: while it has focus its text goes to the keyboard bridge
+/// (`android::end_frame`; egui does not report it on focus), and a long press opens [`text_menu`].
+pub fn typed(r: &egui::Response, text: &str) {
+    typed_as(r, text, Kind::Text);
+}
+
+/// [`typed`] for a multiline field: the keyboard's Enter adds a line instead of finishing.
+pub fn typed_multiline(r: &egui::Response, text: &str) {
+    typed_as(r, text, Kind::Multiline);
+}
+
+/// [`typed`] for a password field: the keyboard switches to password mode and the menu offers no Copy or Cut.
+pub fn secret(r: &egui::Response, text: &str) {
+    typed_as(r, text, Kind::Password);
+}
+
+fn typed_as(r: &egui::Response, text: &str, kind: Kind) {
+    let password = kind == Kind::Password;
+    if !cfg!(target_os = "android") {
+        return;
+    }
+    if r.long_touched() {
+        r.request_focus();
+        r.ctx.data_mut(|d| d.insert_temp(menu_id(), r.id));
+    }
+    if r.has_focus() {
+        r.ctx.data_mut(|d| d.insert_temp(typed_id(), Typed { id: r.id, text: text.to_string(), kind }));
+        // The keyboard shrinks the page from below and can cover the field: scroll it back into view (its clipped
+        // interact rect is smaller than the field). Every screen's fields come through here.
+        let keyboard_up = r.ctx.data(|d| d.get_temp::<bool>(egui::Id::NULL.with("keyboard_up")).unwrap_or(false));
+        if keyboard_up && r.interact_rect.height() + 1.0 < r.rect.height() {
+            r.scroll_to_me_animation(Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+        }
+    }
+    text_menu(r, text, password);
+}
+
+/// What kind of keyboard a text field wants (`TextBridge.show`'s mode: 0, 1, 2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Password,
+    Multiline,
+}
+
+/// The focused field as [`typed`] reported it this frame (read by the Android keyboard bridge).
+#[derive(Clone)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub struct Typed {
+    pub id: egui::Id,
+    pub text: String,
+    pub kind: Kind,
+}
+
+/// Where [`typed`] leaves the focused field's [`Typed`] for this frame.
+pub fn typed_id() -> egui::Id {
+    egui::Id::NULL.with("typed_text")
+}
+
+pub fn menu_id() -> egui::Id {
+    egui::Id::NULL.with("text_menu")
+}
+
+/// What the long-press menu asked for: applied to the field at the start of the next frame (`android::sync_keyboard`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MenuAction {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+/// Paste the clipboard into the field `id` (focus it first): the Android clipboard there, the system one elsewhere.
+pub fn paste_into(ctx: &egui::Context, id: egui::Id) {
+    if cfg!(target_os = "android") {
+        ctx.data_mut(|d| d.insert_temp(menu_action_id(), (id, MenuAction::Paste)));
+        ctx.request_repaint();
+    } else {
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
+}
+
+/// Where [`text_menu`] leaves (field id, action) for the next frame.
+pub fn menu_action_id() -> egui::Id {
+    egui::Id::NULL.with("text_menu_action")
+}
+
+/// The long-press menu above a text field: Cut, Copy, Paste, Select all, as Android's own fields offer.
+fn text_menu(r: &egui::Response, text: &str, password: bool) {
+    let ctx = &r.ctx;
+    if ctx.data(|d| d.get_temp::<egui::Id>(menu_id())) != Some(r.id) {
+        return;
+    }
+    let selected = egui::TextEdit::load_state(ctx, r.id).and_then(|s| s.cursor.char_range()).is_some_and(|c| !c.is_empty());
+    let mut picked = None;
+    let area = egui::Area::new(r.id.with("menu"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(r.rect.left_top() - vec2(0.0, 6.0))
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (action, label, show) in [
+                        (MenuAction::Cut, "Cut", selected && !password),
+                        (MenuAction::Copy, "Copy", selected && !password),
+                        (MenuAction::Paste, "Paste", true),
+                        (MenuAction::SelectAll, "Select all", !text.is_empty()),
+                    ] {
+                        if show && ui.button(label).clicked() {
+                            picked = Some(action);
+                        }
+                    }
+                });
+            });
+        });
+    // A tap anywhere else closes it (the long press that opened it does not count).
+    let away = ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() && !r.contains_pointer();
+    // Select all keeps it open for Copy or Cut, as on Android.
+    // Focus gone some other way (Done, Back, another field): close.
+    let lost = !r.has_focus() && !area.response.contains_pointer() && !r.long_touched();
+    if picked.is_some_and(|a| a != MenuAction::SelectAll) || away || lost {
+        ctx.data_mut(|d| d.remove::<egui::Id>(menu_id()));
+    }
+    // egui drops a field's focus on a tap outside it, the menu included: not while the menu is open.
+    let open = ctx.data(|d| d.get_temp::<egui::Id>(menu_id())).is_some();
+    ctx.options_mut(|o| {
+        o.input_options.surrender_focus_on = if open { egui::SurrenderFocusOn::Never } else { egui::SurrenderFocusOn::Clicks };
+    });
+    if let Some(a) = picked {
+        // Keep the field (and the keyboard) focused: the tapped button would otherwise take focus.
+        r.request_focus();
+        ctx.data_mut(|d| d.insert_temp(menu_action_id(), (r.id, a)));
+        ctx.request_repaint();
+    }
+}
+
+/// `old` turned into `new`: the char range of `old` that changed and what replaced it, keeping the longest common
+/// prefix and suffix. Used to apply an Android keyboard edit to an egui field as one replacement.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn changed_span(old: &str, new: &str) -> (usize, usize, String) {
+    let (o, n): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    let pre = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+    let max_suf = o.len().min(n.len()) - pre;
+    let suf = o.iter().rev().zip(n.iter().rev()).take(max_suf).take_while(|(a, b)| a == b).count();
+    (pre, o.len() - suf, n[pre..n.len() - suf].iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::changed_span;
+
+    #[test]
+    fn changed_span_finds_the_edit() {
+        assert_eq!(changed_span("batman", "batmen"), (4, 5, "e".into()));
+        assert_eq!(changed_span("bat", "batman"), (3, 3, "man".into()));
+        assert_eq!(changed_span("batman", "man"), (0, 3, String::new()));
+        // Repeated letters: the suffix never overlaps the prefix.
+        assert_eq!(changed_span("aa", "aaa"), (2, 2, "a".into()));
+        assert_eq!(changed_span("aaa", "aa"), (2, 3, String::new()));
+        assert_eq!(changed_span("", "x"), (0, 0, "x".into()));
+        assert_eq!(changed_span("same", "same"), (4, 4, String::new()));
+        // Chars, not bytes.
+        assert_eq!(changed_span("café", "cafés"), (4, 4, "s".into()));
+        assert_eq!(changed_span("naïve", "naive"), (2, 3, "i".into()));
+    }
+}
+

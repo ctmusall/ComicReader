@@ -118,6 +118,7 @@ impl App {
                                 .hint_text("New list name")
                                 .desired_width(150.0),
                         );
+                        crate::widgets::typed(&edit, &self.lists.new_name);
                         let enter =
                             edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if (ui.button("Create").clicked() || enter)
@@ -156,6 +157,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 let w = if compact { ui.available_width() } else { 260.0 };
                 let r = ui.add(egui::TextEdit::singleline(&mut self.lists.rename).desired_width(w).font(egui::TextStyle::Heading));
+                crate::widgets::typed(&r, &self.lists.rename);
                 if r.lost_focus() && !self.lists.rename.trim().is_empty() {
                     acts.push(Act::Rename(list));
                 }
