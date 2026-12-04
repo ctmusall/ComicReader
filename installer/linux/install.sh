@@ -36,9 +36,13 @@ fi
 # ~/.local/bin gets a symlink so `PanelPeeper` works from a terminal.
 remove_old
 mkdir -p "$app_dir" "$bin_dir" "$(dirname "$icon")" "$(dirname "$desktop")"
-cp "$here/PanelPeeper" "$app_dir/PanelPeeper"
-chmod 755 "$app_dir/PanelPeeper"
-[ -f "$here/libpdfium.so" ] && cp "$here/libpdfium.so" "$app_dir/"
+# Copy then rename: overwriting a running binary in place fails ("Text file busy"), which the in-app updater would hit.
+cp "$here/PanelPeeper" "$app_dir/PanelPeeper.new"
+chmod 755 "$app_dir/PanelPeeper.new"
+mv -f "$app_dir/PanelPeeper.new" "$app_dir/PanelPeeper"
+if [ -f "$here/libpdfium.so" ]; then
+    cp "$here/libpdfium.so" "$app_dir/libpdfium.so.new" && mv -f "$app_dir/libpdfium.so.new" "$app_dir/libpdfium.so"
+fi
 ln -sf "$app_dir/PanelPeeper" "$bin_dir/PanelPeeper"
 cp "$here/icon.png" "$icon"
 # Absolute Exec path: ~/.local/bin is not on PATH for every desktop session.

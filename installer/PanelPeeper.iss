@@ -70,3 +70,11 @@ Root: HKA; Subkey: "Software\Classes\.epub\OpenWithProgids"; ValueType: none; Va
 
 [Run]
 Filename: "{app}\PanelPeeper.exe"; Description: "Launch Panel Peeper"; Flags: nowait postinstall skipifsilent
+; The app's own updater runs this setup with /SILENT /RELAUNCH=1: start the new version when done.
+Filename: "{app}\PanelPeeper.exe"; Flags: nowait runasoriginaluser; Check: Relaunch
+
+[Code]
+function Relaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;

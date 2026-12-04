@@ -76,12 +76,16 @@ jobs:
           gradle-version: "8.11.1"
       - run: cargo install cargo-ndk --locked
 
-      # Optional fixed signing key (base64 .jks in ANDROID_KEYSTORE_B64) so new APKs install over old ones.
+      # Fixed signing key (base64 .jks in ANDROID_KEYSTORE_B64) so new APKs install over old ones. Required for
+      # releases: a debug-signed release can't update installed copies, and installing it means losing app data.
       - name: Keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
         run: |
-          [ -n "$KEYSTORE_B64" ] || exit 0
+          if [ -z "$KEYSTORE_B64" ]; then
+            case "$GITHUB_REF" in refs/tags/*) echo "::error::ANDROID_KEYSTORE_B64 secret is not set"; exit 1;; esac
+            exit 0
+          fi
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "ANDROID_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
 
