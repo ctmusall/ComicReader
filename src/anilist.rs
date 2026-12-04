@@ -100,14 +100,16 @@ pub struct Manga {
 }
 
 /// Series detail and its volumes: chapters from weebcentral, grouped by MangaDex's chapter-to-volume map.
-/// `series_id` is the negative tracker id.
-pub fn fetch(series_id: i64) -> Result<Manga, String> {
+/// `series_id` is the negative tracker id; `picked`: the weebcentral series picked in Browse, else one is found by title.
+pub fn fetch(series_id: i64, picked: Option<String>) -> Result<Manga, String> {
     let al = -series_id;
     let q = format!("query($id: Int) {{ Media(id: $id, type: MANGA) {{ {FIELDS} }} }}");
     let v = post(&q, json!({ "id": al }))?;
     let (series, cover, names) = parse_media(&v["data"]["Media"]);
     // A down or blocked chapter source must not hide the series; volumes just show as not downloadable.
-    let chapters = weebcentral::find_series(&names)
+    let linked = picked.as_deref().and_then(weebcentral::series_id).map(String::from);
+    let chapters = linked
+        .map_or_else(|| weebcentral::find_series(&names), |id| Ok(Some(id)))
         .and_then(|id| id.map_or(Ok(vec![]), |id| weebcentral::chapters(&id)))
         .unwrap_or_default();
     // Without a volume map every chapter is "loose"; the series still shows.
@@ -260,14 +262,14 @@ mod live {
     #[ignore]
     fn live_fetch() {
         for id in [-118586, -30013] {
-            let m = super::fetch(id).unwrap();
+            let m = super::fetch(id, None).unwrap();
             let with = m.volumes.iter().filter(|v| !v.chapters.is_empty()).count();
             println!("{}: {} volumes, {with} downloadable, {} loose chapters", m.series.name, m.volumes.len(), m.loose.len());
             if let Some(v) = m.volumes.first() {
                 println!("  vol 1: {} chapters", v.chapters.len());
             }
         }
-        let m = super::fetch(-118586).unwrap();
+        let m = super::fetch(-118586, None).unwrap();
         let dest = std::env::temp_dir().join("comicreader_live_chapter.cbz");
         crate::sources::weebcentral::download(&m.volumes[0].chapters[..1], &dest, &|_, _| true).unwrap();
         println!("chapter pages: {}", crate::formats::Book::open(&dest).unwrap().page_count());

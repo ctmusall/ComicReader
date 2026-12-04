@@ -331,6 +331,15 @@ impl Db {
         self.0.query_row("SELECT series_id FROM source_links WHERE url=?", [url], |r| r.get(0)).optional().ok().flatten()
     }
 
+    /// A weebcentral series linked to this tracker series (the one picked in Browse), if any.
+    pub fn weebcentral_link(&self, series_id: i64) -> Option<String> {
+        self.0
+            .query_row("SELECT url FROM source_links WHERE series_id=? AND url LIKE 'https://weebcentral.com/series/%'", [series_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
     pub fn set_source_link(&self, url: &str, series_id: i64) {
         let _ = self.0.execute("INSERT OR REPLACE INTO source_links(url, series_id) VALUES (?, ?)", params![url, series_id]);
     }

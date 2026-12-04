@@ -260,8 +260,10 @@ pub struct Reader {
     events: Vec<ReaderEvent>,
     /// Panels of each decoded page (see `Decoded`).
     panels: HashMap<usize, [Vec<Rect>; 2]>,
-    /// Current panel on the page; `usize::MAX` means the last (stepping back onto a page whose panels may not be known yet).
+    /// Current step on the page (see `page_panels`); `LAST_PANEL` means the last panel.
     panel: usize,
+    /// Size of the reader's area last frame: panels much wider or taller than it are shown in steps.
+    view: Vec2,
     /// Panel view animating from this part of the page (fractions) since this time.
     panel_from: Option<(f64, Rect)>,
     /// Zoom and pan panel view set last frame; anything else changing them (pinch, wheel, double-tap) means free zoom
@@ -335,6 +337,7 @@ impl Reader {
             panel_from: None,
             panel_set: None,
             panel_free: false,
+            view: Vec2::ZERO,
             fit_w: false,
             sheet: false,
             end: false,
@@ -608,12 +611,14 @@ impl Reader {
 
     // ---- panel by panel ------------------------------------------------------------------
 
-    /// Panels of the current page in reading order, then the whole page once more before the page turns; just the
-    /// whole page when none were found (or not decoded yet).
+    /// Panels of the current page in reading order (those far wider or taller than the view in steps), then the whole
+    /// page once more before the page turns; just the whole page when none were found (or not decoded yet).
     fn page_panels(&self) -> Vec<Rect> {
-        let mut found = self.panels.get(&self.page).map(|p| p[self.settings.rtl as usize].clone()).unwrap_or_default();
-        found.push(WHOLE_PAGE);
-        found
+        let found = self.panels.get(&self.page).map(|p| p[self.settings.rtl as usize].clone()).unwrap_or_default();
+        let aspect = self.aspect(self.page);
+        let mut list: Vec<Rect> = found.into_iter().flat_map(|r| panel_steps(r, aspect, self.view, self.settings.rtl)).collect();
+        list.push(WHOLE_PAGE);
+        list
     }
 
     /// Where `panel` points in a page's list of `len` (its panels, then the whole page).
@@ -761,6 +766,7 @@ impl Reader {
         self.step_animations(now, &ctx);
 
         let avail = ui.max_rect();
+        self.view = avail.size();
         let painter = ui.painter_at(avail);
         painter.rect_filled(avail, 0.0, Color32::from_gray(12));
 
@@ -1216,6 +1222,37 @@ fn panels_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
     resp.on_hover_text(if on { "Panel by panel: on" } else { "Panel by panel: off" })
 }
 
+/// A panel (page fractions) as the views panel-by-panel steps through. Zoomed to fit the view, a panel much wider than
+/// it (or taller) barely grows: shown instead at up to twice that zoom, in steps along it in reading order.
+/// Also reads two side-by-side panels found as one a panel at a time.
+fn panel_steps(r: Rect, page_aspect: f32, view: Vec2, rtl: bool) -> Vec<Rect> {
+    if view.x <= 0.0 || view.y <= 0.0 || r.width() <= 0.0 || r.height() <= 0.0 {
+        return vec![r];
+    }
+    let h = view.y.min(view.x / page_aspect);
+    let size = vec2(r.width() * h * page_aspect, r.height() * h);
+    let fit = (view.x / size.x).min(view.y / size.y);
+    let wide = size.x / size.y > view.x / view.y;
+    let (long, short, view_long, view_short) = if wide { (size.x, size.y, view.x, view.y) } else { (size.y, size.x, view.y, view.x) };
+    let zoom = (view_short / short).min(3.0).min(fit * 2.0);
+    let n = (long * zoom / view_long - 0.1).ceil().max(1.0) as usize;
+    if n < 2 || zoom < fit * 1.5 {
+        return vec![r];
+    }
+    let len = view_long / zoom / long;
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / (n - 1) as f32 * (1.0 - len);
+            let t = if wide && rtl { 1.0 - len - t } else { t };
+            if wide {
+                Rect::from_min_max(pos2(r.min.x + t * r.width(), r.min.y), pos2(r.min.x + (t + len) * r.width(), r.max.y))
+            } else {
+                Rect::from_min_max(pos2(r.min.x, r.min.y + t * r.height()), pos2(r.max.x, r.min.y + (t + len) * r.height()))
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1227,6 +1264,21 @@ mod tests {
         assert_eq!(gutter_widths(0, 100, true), (r, l), "right-to-left mirrors");
         let (l, r) = gutter_widths(98, 100, false);
         assert!(l > r, "end: read pages on the left");
+    }
+
+    #[test]
+    fn wide_panels_show_in_steps() {
+        let phone = vec2(400.0, 800.0);
+        let wide = Rect::from_min_max(pos2(0.05, 0.1), pos2(0.95, 0.3));
+        let steps = panel_steps(wide, 0.66, phone, false);
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(near(steps[0].min.x, 0.05) && near(steps[1].max.x, 0.95) && steps[0].max.x >= steps[1].min.x - 1e-4, "left to right: {steps:?}");
+        let back = panel_steps(wide, 0.66, phone, true);
+        assert!(near(back[0].max.x, 0.95), "right to left: {back:?}");
+        assert_eq!(panel_steps(wide, 0.66, vec2(1600.0, 900.0), false), [wide], "fits a wide window");
+        let square = Rect::from_min_max(pos2(0.1, 0.1), pos2(0.5, 0.4));
+        assert_eq!(panel_steps(square, 0.66, phone, false), [square]);
     }
 
     #[test]

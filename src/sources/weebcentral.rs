@@ -61,7 +61,7 @@ impl Source for WeebCentral {
     }
 
     fn series(&self, url: &str) -> Result<SeriesInfo, String> {
-        let id = url.split("/series/").nth(1).and_then(|r| r.split('/').next()).ok_or("not a weebcentral series link")?;
+        let id = series_id(url).ok_or("not a weebcentral series link")?;
         let mut info = parse_series_page(&get_text(url)?);
         info.url = url.to_string();
         info.issues = chapters(id)?
@@ -111,6 +111,11 @@ fn parse_series_page(html: &str) -> SeriesInfo {
 }
 
 /// Series id of the search hit whose title (or URL slug) matches one of `names`.
+/// The series id in a weebcentral series link.
+pub fn series_id(url: &str) -> Option<&str> {
+    url.strip_prefix(BASE)?.strip_prefix("/series/")?.split('/').next().filter(|id| !id.is_empty())
+}
+
 pub fn find_series(names: &[String]) -> Result<Option<String>, String> {
     let wanted: Vec<String> = names.iter().map(|n| norm_series(n)).collect();
     for name in names.iter().filter(|n| !n.trim().is_empty()).take(3) {
@@ -266,6 +271,12 @@ mod tests {
                       <a href="/chapters/S1"><span class="">Special 1</span></a>
                       <a href="/chapters/C1"><span class="">Chapter 001</span></a>"#;
         assert_eq!(parse_chapters(html), [("1".to_string(), "C1".to_string()), ("1.5".into(), "C2".into()), ("2".into(), "C3".into())]);
+    }
+
+    #[test]
+    fn series_id_from_link() {
+        assert_eq!(series_id("https://weebcentral.com/series/01JJS59KFNF6MJAEH59CAD0EZ2/magical-girl-dandelion"), Some("01JJS59KFNF6MJAEH59CAD0EZ2"));
+        assert_eq!(series_id("https://example.com/series/01JJS59KFNF6MJAEH59CAD0EZ2/x"), None);
     }
 
     #[test]
