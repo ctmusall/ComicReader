@@ -110,6 +110,13 @@ const MIGRATIONS: &[&str] = &[
         state TEXT NOT NULL,
         error TEXT NOT NULL DEFAULT '',
         updated INTEGER NOT NULL);",
+    // v10: series added from Metron without comics ("shelved") become pulls with auto-download off; files removed
+    // from the library folder that the background scan leaves alone.
+    "INSERT OR IGNORE INTO pulls(series_id, added, auto_download)
+        SELECT DISTINCT metron_id, CAST(strftime('%s', 'now') AS INTEGER), 0 FROM series s
+        WHERE source='metron' AND metron_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM comics c WHERE c.series_id=s.id);
+     DELETE FROM series WHERE source='metron' AND NOT EXISTS (SELECT 1 FROM comics c WHERE c.series_id=series.id);
+     CREATE TABLE ignored_paths(path TEXT PRIMARY KEY);",
 ];
 
 /// A saved download: (key, item JSON, Metron series and issue, state, error).
@@ -130,8 +137,6 @@ pub struct Comic {
     /// When it was added to the library (unix seconds).
     pub added: i64,
     pub read_at: Option<i64>,
-    /// Came from an online source (vs. imported from disk).
-    pub downloaded: bool,
     pub writer: String,
     pub penciller: String,
     pub summary: String,
@@ -237,7 +242,7 @@ impl Db {
     pub fn comics(&self) -> rusqlite::Result<Vec<Comic>> {
         let mut st = self.0.prepare(
             "SELECT c.id, c.series_id, COALESCE(s.title, ''), c.number, c.title, c.path, c.format, c.page_count,
-                    c.last_page, c.read, c.added, c.read_at, c.source_chapter_id IS NOT NULL, c.writer, c.penciller, c.summary,
+                    c.last_page, c.read, c.added, c.read_at, c.writer, c.penciller, c.summary,
                     COALESCE(s.publisher, ''), COALESCE(s.year, ''), COALESCE(s.genres, ''), COALESCE(s.source_url, ''),
                     c.metron_issue_id, s.metron_id, COALESCE(s.source, ''), COALESCE(c.remote, ''), COALESCE(c.source_chapter_id, '')
              FROM comics c LEFT JOIN series s ON s.id = c.series_id",
@@ -256,19 +261,18 @@ impl Db {
                 read: r.get(9)?,
                 added: r.get(10)?,
                 read_at: r.get(11)?,
-                downloaded: r.get(12)?,
-                writer: r.get(13)?,
-                penciller: r.get(14)?,
-                summary: r.get(15)?,
-                publisher: r.get(16)?,
-                year: r.get(17)?,
-                genres: r.get(18)?,
-                web: r.get(19)?,
-                metron_issue_id: r.get(20)?,
-                series_metron_id: r.get(21)?,
-                source: r.get(22)?,
-                remote: r.get(23)?,
-                source_key: r.get(24)?,
+                writer: r.get(12)?,
+                penciller: r.get(13)?,
+                summary: r.get(14)?,
+                publisher: r.get(15)?,
+                year: r.get(16)?,
+                genres: r.get(17)?,
+                web: r.get(18)?,
+                metron_issue_id: r.get(19)?,
+                series_metron_id: r.get(20)?,
+                source: r.get(21)?,
+                remote: r.get(22)?,
+                source_key: r.get(23)?,
             })
         })?;
         let mut v = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -486,6 +490,19 @@ impl Db {
         self.drop_empty_series();
     }
 
+    /// A file removed from the library: the background scan skips it until an explicit Import or Rescan.
+    pub fn ignore_path(&self, path: &str) {
+        let _ = self.0.execute("INSERT OR IGNORE INTO ignored_paths(path) VALUES (?)", [path]);
+    }
+
+    pub fn is_ignored(&self, path: &str) -> bool {
+        self.0.query_row("SELECT 1 FROM ignored_paths WHERE path=?", [path], |_| Ok(())).optional().ok().flatten().is_some()
+    }
+
+    pub fn unignore(&self, path: &str) {
+        let _ = self.0.execute("DELETE FROM ignored_paths WHERE path=?", [path]);
+    }
+
     /// Library comic downloaded from a source issue (key "source:issue id"), if any.
     pub fn comic_by_source_key(&self, key: &str) -> Option<i64> {
         self.0.query_row("SELECT id FROM comics WHERE source_chapter_id=? LIMIT 1", [key], |r| r.get(0)).optional().ok().flatten()
@@ -536,6 +553,35 @@ mod tests {
         assert_eq!((c.series.as_str(), c.metron_issue_id, c.series_metron_id), ("Saga", None, None));
         let v: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn shelved_series_become_pulls() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..9] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 9;
+             INSERT INTO series(id, title, source, metron_id) VALUES (1, 'Shelved', 'metron', 5), (2, 'Pulled', 'metron', 6), (3, 'Has comics', 'metron', 7);
+             INSERT INTO pulls(series_id, added, auto_download) VALUES (6, 1, 1);
+             INSERT INTO comics(series_id, title, path, added) VALUES (3, 'Has comics #1', 'C:/h1.cbz', 0);",
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        assert_eq!(db.pulls(), vec![(6, true), (5, false)], "shelved series pulled with auto-download off; existing pull kept as is");
+        let left: Vec<i64> = db.query("SELECT id FROM series ORDER BY id", [], |r| r.get(0));
+        assert_eq!(left, [3], "only the series with comics stays");
+    }
+
+    #[test]
+    fn removed_library_files_stay_out_of_the_scan_until_imported() {
+        let db = Db::memory().unwrap();
+        let (kept, removed) = (std::path::PathBuf::from("C:/Comics/a.cbz"), std::path::PathBuf::from("C:/Comics/b.cbz"));
+        db.ignore_path(&removed.to_string_lossy());
+        assert_eq!(crate::unseen_books(&db, vec![kept.clone(), removed.clone()]), std::slice::from_ref(&kept));
+        db.unignore(&removed.to_string_lossy()); // what Import and Rescan do for the paths they cover
+        assert_eq!(crate::unseen_books(&db, vec![kept.clone(), removed.clone()]), [kept, removed]);
     }
 
     #[test]

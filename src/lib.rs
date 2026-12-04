@@ -159,7 +159,8 @@ enum View {
     MetronSeries(i64),
     /// Full-page details of one library comic.
     Comic(i64),
-    Lists,
+    /// One library series (local series id): its comics, Pull, Edit, Link.
+    LibrarySeries(i64),
     Reader,
     Settings,
 }
@@ -319,8 +320,6 @@ pub struct App {
 
     // tracker (Metron)
     metron_token: String,
-    /// Series added to the library from Metron without comics: (local id, title, cover URL, Metron id).
-    shelved: Vec<(i64, String, String, i64)>,
     auto_download: bool,
     /// Auto-download also tries issues on the want list.
     auto_wanted: bool,
@@ -389,7 +388,6 @@ impl App {
             downloads: Vec::new(),
             cancelled,
             metron_token: String::new(),
-            shelved: Vec::new(),
             auto_download: true,
             auto_wanted: true,
             auto_next: 5.0, // first check shortly after start-up
@@ -436,6 +434,8 @@ impl App {
         let view = match self.view {
             View::MetronSeries(id) => format!("MetronSeries:{id}"),
             View::Comic(id) => format!("Comic:{id}"),
+            View::LibrarySeries(id) => format!("LibrarySeries:{id}"),
+            View::Library if self.lib.tab == library::LibTab::Lists => "Lists".into(),
             View::Series => "Browse".into(), // the browsed series page isn't kept
             v => format!("{v:?}"),
         };
@@ -449,6 +449,9 @@ impl App {
             self.open_comic(ctx, id);
         }
         self.view = parse_view(view, self.reader.is_some());
+        if view == "Lists" {
+            self.lib.tab = library::LibTab::Lists;
+        }
         self.saved_state = self.state_key();
     }
 
@@ -480,7 +483,6 @@ impl App {
             Err(e) => self.status = format!("Database error: {e}"),
         }
         self.matcher = status::Matcher::build(&self.comics, &self.db.marked_issues());
-        self.shelved = self.db.shelved_series();
         self.comics_dirty = false;
     }
 
@@ -517,7 +519,11 @@ impl App {
         }
     }
 
+    /// Import (files, folder, Rescan): paths picked or scanned explicitly, so ones removed before come back.
     fn import_paths(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        for p in &paths {
+            self.db.unignore(&p.to_string_lossy());
+        }
         let paths: Vec<PathBuf> = paths.into_iter().filter(|p| !self.db.has_path(&p.to_string_lossy())).collect();
         if paths.is_empty() {
             self.status = "Nothing new to import.".into();
@@ -598,7 +604,7 @@ impl App {
                 Msg::BrowseDownload(url, res) => self.browse_download(url, res),
                 Msg::LocalListed(paths) => {
                     self.scanning = false;
-                    let new: Vec<PathBuf> = paths.into_iter().filter(|p| !self.db.has_path(&p.to_string_lossy())).collect();
+                    let new = unseen_books(&self.db, paths);
                     if !new.is_empty() {
                         self.import_paths(new, ctx);
                     }
@@ -1029,14 +1035,14 @@ impl App {
             View::Browse
         };
         [
-            (matches!(v, View::Library | View::Comic(_)), "📚", "Library", Some(View::Library)),
+            (matches!(v, View::Library | View::Comic(_) | View::LibrarySeries(_)), "📚", "Library", Some(View::Library)),
             (matches!(v, View::Browse | View::Series), "🔍", "Discover", Some(browse)),
             (matches!(v, View::Pulls | View::MetronSeries(_)), "📅", "Pulls", Some(View::Pulls)),
-            (matches!(v, View::Settings | View::Lists), "☰", "More", None),
+            (v == View::Settings, "☰", "More", None),
         ]
     }
 
-    /// More's entries (rail menu and phone sheet): Settings, Lists, Full screen (desktop), then the version.
+    /// More's entries (rail menu and phone sheet): Settings, Full screen (desktop), then the version.
     /// Returns the view picked; Full screen acts here.
     fn more_items(&mut self, ui: &mut egui::Ui, width: f32, h: f32) -> Option<View> {
         let mut go = None;
@@ -1046,10 +1052,6 @@ impl App {
         };
         if item(ui, self.view == View::Settings, "⚙   Settings", "") {
             go = Some(View::Settings);
-        }
-        // ponytail: Lists sits here until it becomes a Library tab.
-        if item(ui, self.view == View::Lists, "☰   Lists", "") {
-            go = Some(View::Lists);
         }
         if !MOBILE && item(ui, false, if self.fullscreen { "⛶   Exit full screen" } else { "⛶   Full screen" }, "F11") {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!self.fullscreen));
@@ -1519,7 +1521,7 @@ impl eframe::App for App {
             View::Pulls => self.pulls_ui(ui),
             View::MetronSeries(id) => self.metron_series_ui(ui, id),
             View::Comic(id) => self.comic_page_ui(ui, id),
-            View::Lists => self.lists_ui(ui),
+            View::LibrarySeries(id) => self.library_series_ui(ui, id),
             View::Settings => self.settings_ui(ui),
             View::Reader => {}
         }
@@ -1597,20 +1599,32 @@ fn remote_key(id: i64) -> String {
     format!("remote:{id}")
 }
 
+/// Books found by the background scan that are neither in the library nor removed from it by hand.
+fn unseen_books(db: &Db, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .filter(|p| {
+            let p = p.to_string_lossy();
+            !db.has_path(&p) && !db.is_ignored(&p)
+        })
+        .collect()
+}
+
 /// Download jobs sent to the downloader and not yet started (for the Android notification).
 static QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The view saved as "last_state" (see [`App::state_key`]); unknown or retired names ("Downloads") open the Library.
+/// The view saved as "last_state" (see [`App::state_key`]); unknown or retired names ("Downloads") open the Library,
+/// and "Lists" its Lists tab (set by [`App::restore_state`]).
 fn parse_view(name: &str, reader_open: bool) -> View {
     match name {
         "Browse" => View::Browse,
         "Pulls" => View::Pulls,
-        "Lists" => View::Lists,
         "Settings" => View::Settings,
         "Reader" if reader_open => View::Reader,
         v => match v.split_once(':') {
             Some(("MetronSeries", id)) => id.parse().map_or(View::Library, View::MetronSeries),
             Some(("Comic", id)) => id.parse().map_or(View::Library, View::Comic),
+            Some(("LibrarySeries", id)) => id.parse().map_or(View::Library, View::LibrarySeries),
             _ => View::Library,
         },
     }
@@ -1625,7 +1639,7 @@ fn view_name(v: View) -> &'static str {
         View::Pulls => "Pulls",
         View::MetronSeries(_) => "Series",
         View::Comic(_) => "Comic",
-        View::Lists => "Lists",
+        View::LibrarySeries(_) => "Series",
         View::Reader => "Reader",
         View::Settings => "Settings",
     }
@@ -1822,7 +1836,7 @@ mod tests {
         super::record_import(&worker, &item, Some(&dl)).unwrap(); // a repeat links instead of adding twice
         let comics = ui.comics().unwrap();
         assert_eq!(comics.len(), 1);
-        assert_eq!((comics[0].series.as_str(), comics[0].number.as_str(), comics[0].downloaded), ("Saga", "7", true));
+        assert_eq!((comics[0].series.as_str(), comics[0].number.as_str(), comics[0].source_key.as_str()), ("Saga", "7", "getcomics:7"));
         assert_eq!(ui.comic_by_source_key(&super::dl_key(&dl.series, &dl.issue)), Some(comics[0].id));
     }
 
@@ -1832,6 +1846,8 @@ mod tests {
         assert_eq!(super::parse_view("Pulls", false), super::View::Pulls);
         assert_eq!(super::parse_view("Reader", false), super::View::Library);
         assert_eq!(super::parse_view("MetronSeries:12", false), super::View::MetronSeries(12));
+        assert_eq!(super::parse_view("Lists", false), super::View::Library, "Lists is a Library tab now");
+        assert_eq!(super::parse_view("LibrarySeries:3", false), super::View::LibrarySeries(3));
     }
 
     #[test]

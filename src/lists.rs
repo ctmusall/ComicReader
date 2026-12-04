@@ -86,24 +86,22 @@ impl App {
         self.status = format!("Added to “{name}”");
     }
 
-    pub fn lists_ui(&mut self, ui: &mut egui::Ui) {
+    /// The list that is open, if it still exists.
+    pub fn open_list(&self) -> Option<(i64, String)> {
+        self.lists.selected.and_then(|id| self.lists.cache.iter().find(|l| l.0 == id)).map(|l| (l.0, l.1.clone()))
+    }
+
+    pub fn close_list(&mut self) {
+        self.lists.selected = None;
+    }
+
+    /// Library's Lists tab under its app bar. Phones: the list of lists fills the screen until one is opened; the
+    /// app bar then shows the list's name and a back button.
+    pub fn lists_body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut acts = Vec::new();
-        // Phones: the list of lists fills the screen until one is opened; the opened list has a back button.
         let compact = crate::compact(ui.ctx());
-        let open = self
-            .lists
-            .selected
-            .filter(|id| self.lists.cache.iter().any(|l| l.0 == *id));
-        // The opened list's name and a back button on phones, where it fills the screen.
-        let inside = open.filter(|_| compact);
-        let name = inside.and_then(|id| self.lists.cache.iter().find(|l| l.0 == id)).map_or_else(|| "Lists".to_string(), |l| l.1.clone());
-        egui::Panel::top("lists_back").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
-            let spec = crate::sortbar::BarSpec { back: inside.map(|_| "Lists"), ..Default::default() };
-            if crate::sortbar::app_bar(ui, "lists_back", spec, |ui, part| if part == crate::sortbar::Part::Title { crate::sortbar::title(ui, &name) }).back {
-                self.lists.selected = None;
-            }
-        });
+        let open = self.open_list().map(|l| l.0);
         let side = if compact && open.is_none() {
             egui::Panel::left("lists_side")
                 .exact_size(ui.available_width())

@@ -330,7 +330,6 @@ impl App {
         let mut download: Option<(String, String)> = None;
         let mut cancel: Option<String> = None;
         let mut read: Option<i64> = None;
-        let mut shelve: Option<(String, String)> = None;
         let mut want_more = false;
         let grouped = self.browse.by_series && !self.browse.series_search && !series_source;
         egui::CentralPanel::default().show(ui, |ui| {
@@ -401,9 +400,6 @@ impl App {
                                     if !is_series && matches!(st.file, FileStatus::NotDownloaded | FileStatus::Failed(_)) && ui.button("Download").clicked() {
                                         download = Some((item.url.clone(), item.title.clone()));
                                     }
-                                    if is_series && ui.button("Add series to library").on_hover_text("Puts the series on your shelf; download issues from its page").clicked() {
-                                        shelve = Some((item.url.clone(), pull_title.clone()));
-                                    }
                                     if ui.button("Series").clicked() {
                                         see_series = Some((item.url.clone(), pull_title.clone()));
                                     }
@@ -449,9 +445,6 @@ impl App {
         }
         if let Some((url, title)) = relink {
             self.relink_source_series(&ctx, &url, &title, manga);
-        }
-        if let Some((url, title)) = shelve {
-            self.shelve_source_series(&ctx, &url, &title, manga);
         }
         if let Some(id) = read {
             self.open_comic(&ctx, id);

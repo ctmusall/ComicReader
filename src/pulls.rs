@@ -181,8 +181,6 @@ enum Act {
     OpenSeries(i64),
     Pull(i64, bool),
     Auto(i64, bool),
-    /// Add a Metron series to the library without comics (true), or take it back out.
-    Shelve(i64, bool),
     /// Mark an issue owned outside the library and/or read: (issue, owned, read), None leaves it.
     MarkIssue(i64, Option<bool>, Option<bool>),
     /// A library comic's read state.
@@ -227,8 +225,6 @@ pub enum Then {
     Open,
     /// Pick again, replacing the remembered match.
     Relink,
-    /// Add it to the library without comics.
-    Shelve,
 }
 
 /// A Browse series looked up on Metron/AniList: one series with the same name, or candidates for the user to
@@ -434,38 +430,6 @@ impl App {
         }
     }
 
-    /// Add a Metron series to the library without downloading anything: a series row linked to it.
-    fn shelve(&mut self, id: i64) {
-        let Some((s, _)) = self.db.series_info(id) else {
-            self.status = "The series hasn't loaded yet.".into();
-            return;
-        };
-        let cover = self.db.series_issues(id).into_iter().map(|i| i.image).find(|c| !c.is_empty()).unwrap_or_default();
-        self.shelve_as(&s, cover);
-    }
-
-    /// Add a tracker series to the library without comics.
-    fn shelve_as(&mut self, s: &MSeries, cover: String) {
-        let id = s.id;
-        let meta = crate::db::SeriesMeta {
-            title: s.name.clone(),
-            source: "metron".into(),
-            publisher: s.publisher.clone(),
-            year: if s.year_began > 0 { s.year_began.to_string() } else { String::new() },
-            description: s.description.clone(),
-            genres: s.genres.clone(),
-            cover,
-            ..Default::default()
-        };
-        match self.db.shelve_series(&meta, id) {
-            Ok(_) => {
-                self.comics_dirty = true;
-                self.status = format!("Added {} to your library", s.label());
-            }
-            Err(e) => self.status = format!("Database error: {e}"),
-        }
-    }
-
     pub fn open_metron_series(&mut self, ctx: &egui::Context, id: i64) {
         if !matches!(self.view, View::MetronSeries(_)) {
             self.pulls.back = Some(self.view);
@@ -662,7 +626,6 @@ impl App {
                     }
                 }
                 Act::Auto(id, on) => self.db.set_pull_auto(id, on),
-                Act::Shelve(id, true) => self.shelve(id),
                 Act::MarkIssue(id, owned, read) => {
                     let mut m = self.db.mark("issue", id);
                     m.owned = owned.unwrap_or(m.owned);
@@ -672,10 +635,6 @@ impl App {
                 }
                 Act::ComicRead(comic, read) => {
                     self.db.set_read(comic, read);
-                    self.comics_dirty = true;
-                }
-                Act::Shelve(id, false) => {
-                    self.db.unshelve_series(id);
                     self.comics_dirty = true;
                 }
                 Act::Want(id, on) => {
@@ -1430,18 +1389,6 @@ impl App {
                     if pull_button(ui, on).clicked() {
                         acts.push(Act::Pull(id, !on));
                     }
-                    if !anilist::is_manga(id) {
-                        let shelved = self.shelved.iter().any(|s| s.3 == id);
-                        if shelved {
-                            if ui.button("Remove from library").on_hover_text("Nothing is downloaded yet, so this only takes the series off your shelf").clicked() {
-                                acts.push(Act::Shelve(id, false));
-                            }
-                        } else if !self.db.in_library(id)
-                            && ui.button("Add to library").on_hover_text("Shows the series in your library without downloading anything").clicked()
-                        {
-                            acts.push(Act::Shelve(id, true));
-                        }
-                    }
                     if let Some((_, auto)) = pulled {
                         let mut a = auto;
                         if ui.checkbox(&mut a, "Auto-download").changed() {
@@ -1783,14 +1730,6 @@ impl App {
         self.find_source_series(ctx, url, title, manga, Then::Pull);
     }
 
-    /// "Add series to library" on a Browse card: match it on Metron/AniList, then shelve it.
-    pub fn shelve_source_series(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool) {
-        match self.source_series(url).and_then(|id| self.db.series_info(id)) {
-            Some((s, _)) => self.use_source_series(ctx, url, Then::Shelve, &s),
-            None => self.find_source_series(ctx, url, title, manga, Then::Shelve),
-        }
-    }
-
     /// Pick the tracker series of a Browse series again (its remembered match was wrong).
     pub fn relink_source_series(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool) {
         self.find_source_series(ctx, url, title, manga, Then::Relink);
@@ -1806,14 +1745,6 @@ impl App {
                 self.db.set_pull(s.id, true);
                 self.ensure_series(ctx, s.id, false);
                 self.status = format!("Pulled {}", s.label());
-            }
-            Then::Shelve => {
-                let cover = match &self.browse.listing {
-                    Some(Ok(l)) => l.items.iter().find(|i| i.url == url).map(|i| i.cover.clone()),
-                    _ => None,
-                };
-                self.shelve_as(s, cover.unwrap_or_default());
-                self.ensure_series(ctx, s.id, false);
             }
             Then::Relink => {
                 // A pull of the wrong series moves to the right one.
