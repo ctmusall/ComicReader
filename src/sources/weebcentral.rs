@@ -61,7 +61,7 @@ impl Source for WeebCentral {
     }
 
     fn series(&self, url: &str) -> Result<SeriesInfo, String> {
-        let id = url.split("/series/").nth(1).and_then(|r| r.split('/').next()).ok_or("not a weebcentral series link")?;
+        let id = series_id(url).ok_or("not a weebcentral series link")?;
         let mut info = parse_series_page(&get_text(url)?);
         info.url = url.to_string();
         info.issues = chapters(id)?
@@ -111,6 +111,11 @@ fn parse_series_page(html: &str) -> SeriesInfo {
 }
 
 /// Series id of the search hit whose title (or URL slug) matches one of `names`.
+/// The series id in a weebcentral series link.
+pub fn series_id(url: &str) -> Option<&str> {
+    url.strip_prefix(BASE)?.strip_prefix("/series/")?.split('/').next().filter(|id| !id.is_empty())
+}
+
 pub fn find_series(names: &[String]) -> Result<Option<String>, String> {
     let wanted: Vec<String> = names.iter().map(|n| norm_series(n)).collect();
     for name in names.iter().filter(|n| !n.trim().is_empty()).take(3) {
@@ -147,16 +152,20 @@ pub fn chapters(series_id: &str) -> Result<Vec<(String, String)>, String> {
 fn parse_chapters(html: &str) -> Vec<(String, String)> {
     let doc = Html::parse_document(html);
     let a = Selector::parse(r#"a[href*="/chapters/"]"#).unwrap();
-    let mut out: Vec<(String, String)> = doc
+    let all: Vec<(bool, String, String)> = doc
         .select(&a)
         .filter_map(|a| {
             let id = a.value().attr("href")?.rsplit('/').next()?.to_string();
             let text = a.text().collect::<String>();
-            // Only "Chapter N": specials and episodes would collide with chapter numbers.
-            let n = text.split_whitespace().skip_while(|w| *w != "Chapter").nth(1)?;
-            n.chars().all(|c| c.is_ascii_digit() || c == '.').then(|| (crate::metron::norm_number(n), id))
+            // "Chapter N", or "Episode N" on series numbered in episodes (webtoons). Never specials.
+            let mut words = text.split_whitespace().skip_while(|w| *w != "Chapter" && *w != "Episode");
+            let (kind, n) = (words.next()?, words.next()?);
+            n.chars().all(|c| c.is_ascii_digit() || c == '.').then(|| (kind == "Chapter", crate::metron::norm_number(n), id))
         })
         .collect();
+    // A series with chapters keeps only those: its episode numbers would collide with chapter numbers.
+    let chapters = all.iter().any(|c| c.0);
+    let mut out: Vec<(String, String)> = all.into_iter().filter(|c| c.0 == chapters).map(|(_, n, id)| (n, id)).collect();
     out.reverse(); // the site lists newest first
     out.dedup_by(|a, b| a.0 == b.0);
     out
@@ -262,6 +271,20 @@ mod tests {
                       <a href="/chapters/S1"><span class="">Special 1</span></a>
                       <a href="/chapters/C1"><span class="">Chapter 001</span></a>"#;
         assert_eq!(parse_chapters(html), [("1".to_string(), "C1".to_string()), ("1.5".into(), "C2".into()), ("2".into(), "C3".into())]);
+    }
+
+    #[test]
+    fn series_id_from_link() {
+        assert_eq!(series_id("https://weebcentral.com/series/01JJS59KFNF6MJAEH59CAD0EZ2/magical-girl-dandelion"), Some("01JJS59KFNF6MJAEH59CAD0EZ2"));
+        assert_eq!(series_id("https://example.com/series/01JJS59KFNF6MJAEH59CAD0EZ2/x"), None);
+    }
+
+    #[test]
+    fn episodes_only_on_series_without_chapters() {
+        let episodes = r#"<a href="/chapters/E2"><span class="">Episode 2</span></a><a href="/chapters/E1"><span class="">Episode 1</span></a>"#;
+        assert_eq!(parse_chapters(episodes), [("1".to_string(), "E1".to_string()), ("2".into(), "E2".into())]);
+        let mixed = r#"<a href="/chapters/E1"><span class="">Episode 1</span></a><a href="/chapters/C1"><span class="">Chapter 1</span></a>"#;
+        assert_eq!(parse_chapters(mixed), [("1".to_string(), "C1".to_string())]);
     }
 
     #[test]

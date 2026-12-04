@@ -1849,7 +1849,17 @@ fn spawn_downloader(tx: Sender<Msg>, ctx: egui::Context, cancelled: Arc<Mutex<Ha
                     let dl = DownloadContext { series: job.series.clone(), issue: job.issue.clone(), metron: job.metron };
                     let recorded = paths.iter().try_for_each(|path| {
                         let db = db.as_ref().map_err(Clone::clone)?;
-                        record_import(db, &import::scan(path)?, Some(&dl))
+                        let mut item = import::scan(path)?;
+                        // A chapter's first page is often the scanlators' credits banner: the series cover instead.
+                        if job.source.id() == "weebcentral"
+                            && let Some(jpg) = sources::get_bytes(&job.series.cover, "https://weebcentral.com/")
+                                .ok()
+                                .and_then(|b| image::load_from_memory(&b).ok())
+                                .and_then(|i| import::thumbnail_jpg(&i.to_rgba8()))
+                        {
+                            item.cover_jpg = Some(jpg);
+                        }
+                        record_import(db, &item, Some(&dl))
                     });
                     let _ = tx.send(match recorded {
                         Ok(()) => Msg::Downloaded(key, job.issue.title.clone()),

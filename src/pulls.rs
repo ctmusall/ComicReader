@@ -336,7 +336,8 @@ impl App {
         self.pulls.loading_series.insert(id);
         self.pulls.series_err.remove(&id);
         if manga {
-            self.spawn(ctx, move || Msg::Manga(id, anilist::fetch(id)));
+            let linked = self.db.weebcentral_link(id);
+            self.spawn(ctx, move || Msg::Manga(id, anilist::fetch(id, linked)));
         } else {
             let token = self.token();
             self.spawn(ctx, move || Msg::MSeries(id, metron::series_with_issues(&token, id)));
@@ -1594,7 +1595,12 @@ impl App {
         let old = self.db.source_link(url);
         self.db.set_source_link(url, s.id);
         match then {
-            Then::Open => self.open_metron_series(ctx, s.id),
+            Then::Open => {
+                self.open_metron_series(ctx, s.id);
+                if anilist::is_manga(s.id) {
+                    self.ensure_series(ctx, s.id, true);
+                }
+            }
             Then::Pull => {
                 self.db.set_pull(s.id, true);
                 self.ensure_series(ctx, s.id, false);
@@ -1656,7 +1662,13 @@ impl App {
     /// Open the Metron/AniList page of a Browse series without pulling it.
     pub fn open_source_series(&mut self, ctx: &egui::Context, url: &str, title: &str, manga: bool) {
         match self.source_series(url) {
-            Some(id) => self.open_metron_series(ctx, id),
+            Some(id) => {
+                self.open_metron_series(ctx, id);
+                // The same chapters a tap on the card lists, not a day-old copy.
+                if manga {
+                    self.ensure_series(ctx, id, true);
+                }
+            }
             None => self.find_source_series(ctx, url, title, manga, Then::Open),
         }
     }
