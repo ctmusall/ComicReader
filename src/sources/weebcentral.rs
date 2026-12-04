@@ -64,10 +64,10 @@ impl Source for WeebCentral {
         let id = series_id(url).ok_or("not a weebcentral series link")?;
         let mut info = parse_series_page(&get_text(url)?);
         info.url = url.to_string();
-        info.issues = chapters(id)?
+        info.issues = chapter_list(id)?
             .into_iter()
             .rev() // newest first, as the site lists them
-            .map(|(n, cid)| Issue { id: cid.clone(), title: format!("Chapter {n}"), number: n, url: format!("weebcentral:{cid}"), ..Default::default() })
+            .map(|c| Issue { url: format!("weebcentral:{}", c.id), id: c.id, title: c.label, number: c.number, ..Default::default() })
             .collect();
         Ok(info)
     }
@@ -144,30 +144,59 @@ fn match_series(html: &str, wanted: &[String]) -> Option<String> {
     })
 }
 
-/// Every numbered chapter, oldest first: (chapter number, chapter id).
+/// One entry of a series' chapter list, as the site names it.
+#[derive(Debug, PartialEq)]
+struct Chapter {
+    id: String,
+    /// The site's label, e.g. "Chapter 12", "Dead. 42", "The Final Night".
+    label: String,
+    /// The label's chapter number; empty when it has none.
+    number: String,
+    /// 2: "Chapter N", 1: "Episode N", 0: anything else.
+    kind: u8,
+}
+
+/// Numbered chapters for grouping into volumes, oldest first: (chapter number, chapter id).
 pub fn chapters(series_id: &str) -> Result<Vec<(String, String)>, String> {
+    Ok(numbered(chapter_list(series_id)?))
+}
+
+fn chapter_list(series_id: &str) -> Result<Vec<Chapter>, String> {
     Ok(parse_chapters(&get_text(&format!("{BASE}/series/{series_id}/full-chapter-list"))?))
 }
 
-fn parse_chapters(html: &str) -> Vec<(String, String)> {
+/// Only the best kind present (chapters, else episodes, else other numbered labels), one per number: numbers
+/// across kinds collide, and other labels on a series with chapters are specials.
+fn numbered(all: Vec<Chapter>) -> Vec<(String, String)> {
+    let best = all.iter().filter(|c| !c.number.is_empty()).map(|c| c.kind).max().unwrap_or(0);
+    let mut out: Vec<(String, String)> = all.into_iter().filter(|c| c.kind == best && !c.number.is_empty()).map(|c| (c.number, c.id)).collect();
+    out.dedup_by(|a, b| a.0 == b.0);
+    out
+}
+
+/// Every chapter the site lists, oldest first, in the site's order.
+fn parse_chapters(html: &str) -> Vec<Chapter> {
     let doc = Html::parse_document(html);
     let a = Selector::parse(r#"a[href*="/chapters/"]"#).unwrap();
-    let all: Vec<(bool, String, String)> = doc
+    let label = Selector::parse("span.grow > span:first-child").unwrap();
+    let is_num = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.') && n.chars().any(|c| c.is_ascii_digit());
+    let mut out: Vec<Chapter> = doc
         .select(&a)
         .filter_map(|a| {
             let id = a.value().attr("href")?.rsplit('/').next()?.to_string();
-            let text = a.text().collect::<String>();
-            // "Chapter N", or "Episode N" on series numbered in episodes (webtoons). Never specials.
-            let mut words = text.split_whitespace().skip_while(|w| *w != "Chapter" && *w != "Episode");
-            let (kind, n) = (words.next()?, words.next()?);
-            n.chars().all(|c| c.is_ascii_digit() || c == '.').then(|| (kind == "Chapter", crate::metron::norm_number(n), id))
+            // The label span; the link also holds "Last Read" and the release time.
+            let text = a.select(&label).next().map_or_else(|| a.text().collect::<String>(), |l| l.text().collect());
+            let words: Vec<&str> = text.split_whitespace().map(|w| w.trim_end_matches([':', ','])).collect();
+            let (kind, n) = match words.iter().position(|w| *w == "Chapter" || *w == "Episode") {
+                Some(i) if words.get(i + 1).is_some_and(|n| is_num(n)) => (if words[i] == "Chapter" { 2 } else { 1 }, words[i + 1]),
+                _ => (0, words.iter().rev().copied().find(|w| is_num(w)).unwrap_or("")),
+            };
+            let number = if n.is_empty() { String::new() } else { crate::metron::norm_number(n) };
+            Some(Chapter { id, label: text.split_whitespace().collect::<Vec<_>>().join(" "), number, kind })
         })
         .collect();
-    // A series with chapters keeps only those: its episode numbers would collide with chapter numbers.
-    let chapters = all.iter().any(|c| c.0);
-    let mut out: Vec<(String, String)> = all.into_iter().filter(|c| c.0 == chapters).map(|(_, n, id)| (n, id)).collect();
     out.reverse(); // the site lists newest first
-    out.dedup_by(|a, b| a.0 == b.0);
+    out.dedup_by(|a, b| a.id == b.id);
     out
 }
 
@@ -264,27 +293,44 @@ mod tests {
         assert_eq!(s.cover, "https://temp/c/01ABC.jpg");
     }
 
+    fn ch(id: &str, label: &str, number: &str, kind: u8) -> Chapter {
+        Chapter { id: id.into(), label: label.into(), number: number.into(), kind }
+    }
+
     #[test]
-    fn chapter_list_oldest_first() {
-        let html = r#"<a href="/chapters/C3"><span class="">Chapter 2</span></a>
+    fn every_chapter_listed_under_its_own_name() {
+        let html = r#"<a href="/chapters/C3"><span class="grow"><span class="">Chapter 2: The End</span><span>Last Read</span></span><time>2026-12-04</time></a>
+                      <a href="/chapters/N1"><span class="grow"><span class="">The Final Night</span></span></a>
                       <a href="/chapters/C2"><span class="">Chapter 1.5</span></a>
                       <a href="/chapters/S1"><span class="">Special 1</span></a>
+                      <a href="/chapters/C1"><span class="">Chapter 001</span></a>
                       <a href="/chapters/C1"><span class="">Chapter 001</span></a>"#;
-        assert_eq!(parse_chapters(html), [("1".to_string(), "C1".to_string()), ("1.5".into(), "C2".into()), ("2".into(), "C3".into())]);
+        assert_eq!(
+            parse_chapters(html),
+            [
+                ch("C1", "Chapter 001", "1", 2),
+                ch("S1", "Special 1", "1", 0),
+                ch("C2", "Chapter 1.5", "1.5", 2),
+                ch("N1", "The Final Night", "", 0),
+                ch("C3", "Chapter 2: The End", "2", 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn volumes_use_only_the_main_numbering() {
+        let with_chapters = vec![ch("C1", "Chapter 1", "1", 2), ch("S1", "Special 1", "1", 0), ch("N1", "Extra", "", 0), ch("C2", "Chapter 2", "2", 2)];
+        assert_eq!(numbered(with_chapters), [("1".to_string(), "C1".to_string()), ("2".into(), "C2".into())]);
+        let episodes = vec![ch("E1", "Episode 1", "1", 1), ch("E2", "Episode 2", "2", 1)];
+        assert_eq!(numbered(episodes), [("1".to_string(), "E1".to_string()), ("2".into(), "E2".into())]);
+        let other = vec![ch("D1", "Dead. 39", "39", 0), ch("N1", "Extra", "", 0), ch("D2", "Dead. 39.5", "39.5", 0)];
+        assert_eq!(numbered(other), [("39".to_string(), "D1".to_string()), ("39.5".into(), "D2".into())]);
     }
 
     #[test]
     fn series_id_from_link() {
         assert_eq!(series_id("https://weebcentral.com/series/01JJS59KFNF6MJAEH59CAD0EZ2/magical-girl-dandelion"), Some("01JJS59KFNF6MJAEH59CAD0EZ2"));
         assert_eq!(series_id("https://example.com/series/01JJS59KFNF6MJAEH59CAD0EZ2/x"), None);
-    }
-
-    #[test]
-    fn episodes_only_on_series_without_chapters() {
-        let episodes = r#"<a href="/chapters/E2"><span class="">Episode 2</span></a><a href="/chapters/E1"><span class="">Episode 1</span></a>"#;
-        assert_eq!(parse_chapters(episodes), [("1".to_string(), "E1".to_string()), ("2".into(), "E2".into())]);
-        let mixed = r#"<a href="/chapters/E1"><span class="">Episode 1</span></a><a href="/chapters/C1"><span class="">Chapter 1</span></a>"#;
-        assert_eq!(parse_chapters(mixed), [("1".to_string(), "C1".to_string())]);
     }
 
     #[test]
@@ -310,6 +356,8 @@ mod live {
     fn weebcentral_live() {
         let latest = WeebCentral.latest(1, 10, ListSort::Newest).unwrap();
         println!("latest: {} items, first {:?}", latest.items.len(), latest.items.first().map(|l| &l.title));
+        let gzp = WeebCentral.series("https://weebcentral.com/series/01KQCMCQF106DHTYB86W91PG4Z/girls-zombie-party").unwrap();
+        println!("girls zombie party: {} chapters, newest {:?}", gzp.issues.len(), gzp.issues.first().map(|i| &i.title));
         let hits = WeebCentral.search("frieren", 1, 10, ListSort::Relevance).unwrap();
         let s = WeebCentral.series(&hits.items[0].url).unwrap();
         println!("{}: {} chapters, newest {:?}, cover {}", s.title, s.issues.len(), s.issues.first().map(|i| &i.title), !s.cover.is_empty());
