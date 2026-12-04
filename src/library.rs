@@ -1000,11 +1000,13 @@ impl App {
                     ("Genres", &mut edit.genres),
                 ] {
                     ui.weak(k);
-                    ui.add(egui::TextEdit::singleline(v).desired_width(w));
+                    let r = ui.add(egui::TextEdit::singleline(v).desired_width(w));
+                    crate::widgets::typed(&r, v);
                     ui.end_row();
                 }
                 ui.weak("Summary");
-                ui.add(egui::TextEdit::multiline(&mut edit.summary).desired_width(w).desired_rows(4));
+                let r = ui.add(egui::TextEdit::multiline(&mut edit.summary).desired_width(w).desired_rows(4));
+                crate::widgets::typed(&r, &edit.summary);
                 ui.end_row();
             });
             ui.weak("Typing the name of a series you already have moves this comic into it.");
@@ -1066,11 +1068,13 @@ impl App {
                     ("Artist", &mut edit.artist),
                 ] {
                     ui.weak(k);
-                    ui.add(egui::TextEdit::singleline(v).desired_width(w));
+                    let r = ui.add(egui::TextEdit::singleline(v).desired_width(w));
+                    crate::widgets::typed(&r, v);
                     ui.end_row();
                 }
                 ui.weak("Description");
-                ui.add(egui::TextEdit::multiline(&mut edit.meta.description).desired_width(w).desired_rows(4));
+                let r = ui.add(egui::TextEdit::multiline(&mut edit.meta.description).desired_width(w).desired_rows(4));
+                crate::widgets::typed(&r, &edit.meta.description);
                 ui.end_row();
             });
             ui.checkbox(&mut edit.only_empty, "Writer/artist: only fill comics that don't have one yet");

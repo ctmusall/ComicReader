@@ -487,3 +487,48 @@ pub fn empty_state(ui: &mut egui::Ui, heading: &str, line: &str, buttons: &[&str
     });
     out
 }
+
+/// Call after adding a text field: while it has focus, its text is handed to the Android keyboard bridge
+/// (`android::end_frame`), which egui does not report on focus. Password fields skip it and get raw key input.
+pub fn typed(r: &egui::Response, text: &str) {
+    if cfg!(target_os = "android") && r.has_focus() {
+        r.ctx.data_mut(|d| d.insert_temp(typed_id(), (r.id, text.to_string())));
+    }
+}
+
+/// Where [`typed`] leaves the focused field's (id, text) for this frame.
+pub fn typed_id() -> egui::Id {
+    egui::Id::NULL.with("typed_text")
+}
+
+/// `old` turned into `new`: the char range of `old` that changed and what replaced it, keeping the longest common
+/// prefix and suffix. Used to apply an Android keyboard edit to an egui field as one replacement.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn changed_span(old: &str, new: &str) -> (usize, usize, String) {
+    let (o, n): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    let pre = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+    let max_suf = o.len().min(n.len()) - pre;
+    let suf = o.iter().rev().zip(n.iter().rev()).take(max_suf).take_while(|(a, b)| a == b).count();
+    (pre, o.len() - suf, n[pre..n.len() - suf].iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::changed_span;
+
+    #[test]
+    fn changed_span_finds_the_edit() {
+        assert_eq!(changed_span("batman", "batmen"), (4, 5, "e".into()));
+        assert_eq!(changed_span("bat", "batman"), (3, 3, "man".into()));
+        assert_eq!(changed_span("batman", "man"), (0, 3, String::new()));
+        // Repeated letters: the suffix never overlaps the prefix.
+        assert_eq!(changed_span("aa", "aaa"), (2, 2, "a".into()));
+        assert_eq!(changed_span("aaa", "aa"), (2, 3, String::new()));
+        assert_eq!(changed_span("", "x"), (0, 0, "x".into()));
+        assert_eq!(changed_span("same", "same"), (4, 4, String::new()));
+        // Chars, not bytes.
+        assert_eq!(changed_span("café", "cafés"), (4, 4, "s".into()));
+        assert_eq!(changed_span("naïve", "naive"), (2, 3, "i".into()));
+    }
+}
+

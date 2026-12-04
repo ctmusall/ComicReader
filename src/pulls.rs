@@ -672,6 +672,7 @@ impl App {
         }
         let Some((_, _, text)) = &mut self.pulls.note else { return };
         let resp = ui.add(egui::TextEdit::multiline(text).hint_text("Your notes…").desired_rows(3).desired_width(f32::INFINITY));
+        crate::widgets::typed(&resp, text);
         if resp.changed() {
             let mut m = self.db.mark(kind, reference);
             m.note = text.clone();
@@ -1540,6 +1541,7 @@ impl App {
                 ui.selectable_value(&mut self.pulls.manga, false, "Comics");
                 ui.selectable_value(&mut self.pulls.manga, true, "Manga");
                 let edit = ui.add(egui::TextEdit::singleline(&mut self.pulls.search).desired_width(220.0));
+                crate::widgets::typed(&edit, &self.pulls.search);
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.button("Search").clicked() || enter {
                     self.search_metron(ctx, self.pulls.search.clone());

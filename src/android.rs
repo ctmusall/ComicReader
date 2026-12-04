@@ -33,32 +33,174 @@ pub fn init(app: &AndroidApp) {
     let _ = APP.set(app.clone());
 }
 
-/// winit does not raise the soft keyboard on Android: show it while a text field has focus, hide it after.
+/// The focused egui text field as mirrored into the hidden Android field (`TextBridge.java`), which the soft keyboard
+/// types into. Text and selection are in chars, as egui counts them.
+#[derive(Default)]
+struct Bridge {
+    /// The hidden field is focused with the keyboard up (else `raw`, or nothing).
+    shown: bool,
+    /// A field that does not report its text (a password): the keyboard sends raw key events as before.
+    raw: bool,
+    /// Frames the focused field went without reporting its text.
+    missed: u8,
+    focus: Option<egui::Id>,
+    /// What the hidden field holds.
+    mirror: (String, usize, usize),
+    /// Selection to put on the egui field once this frame's edit is applied.
+    pending: Option<(usize, usize)>,
+}
+
+static BRIDGE: std::sync::Mutex<Option<Bridge>> = std::sync::Mutex::new(None);
+
+/// Start of each frame: open or close the keyboard with text focus, and apply what was typed into the hidden field to
+/// the focused egui field as egui input (replace the changed span, then Enter if pressed).
 /// The keyboard closed some other way (Back, its own hide key): the field gives up focus too, so tapping a field brings
 /// the keyboard back.
 pub fn sync_keyboard(ctx: &egui::Context) {
-    static SHOWN: AtomicBool = AtomicBool::new(false);
     static UP: AtomicBool = AtomicBool::new(false);
+    let mut guard = BRIDGE.lock().unwrap();
+    let b = guard.get_or_insert_with(Bridge::default);
     // Taller than any navigation bar: the keyboard is up.
     let up = insets()[3] / ctx.pixels_per_point() > 150.0;
-    if UP.swap(up, Ordering::Relaxed) && !up && SHOWN.load(Ordering::Relaxed) {
+    if UP.swap(up, Ordering::Relaxed) && !up && (b.shown || b.raw) {
         ctx.memory_mut(|m| m.stop_text_input());
-        SHOWN.store(false, Ordering::Relaxed);
+        close(b);
+        return;
     }
-    let want = ctx.egui_wants_keyboard_input();
-    if want != SHOWN.swap(want, Ordering::Relaxed)
-        && let Some(app) = APP.get()
-    {
-        if want { app.show_soft_input(true) } else { app.hide_soft_input(true) }
+    let (Some(id), true) = (ctx.memory(|m| m.focused()), b.shown) else { return };
+    if b.focus != Some(id) {
+        return;
+    }
+    let Some(polled) = bridge_call(|env, class, _| {
+        let s = env.call_static_method(class, "poll", "()Ljava/lang/String;", &[])?.l()?;
+        if s.is_null() {
+            return Ok(None);
+        }
+        let s = jni::objects::JString::from(s);
+        Ok(Some(String::from(env.get_string(&s)?)))
+    })
+    .ok()
+    .flatten() else {
+        return;
+    };
+    let mut parts = polled.splitn(4, ',');
+    let (Some(s), Some(e), Some(enter), Some(text)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return };
+    let (s, e) = (s.parse().unwrap_or(0), e.parse().unwrap_or(0));
+    if text != b.mirror.0 {
+        let (from, to, insert) = crate::widgets::changed_span(&b.mirror.0, text);
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+            use egui::text::{CCursor, CCursorRange};
+            state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(from), CCursor::new(to))));
+            state.store(ctx, id);
+            let ev = if insert.is_empty() {
+                egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
+            } else {
+                egui::Event::Paste(insert)
+            };
+            ctx.input_mut(|i| i.events.push(ev));
+        }
+    }
+    b.mirror = (text.to_string(), s, e);
+    b.pending = Some((s.min(e), s.max(e)));
+    if enter == "1" {
+        ctx.input_mut(|i| i.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }));
     }
 }
 
-/// End of each frame: drop egui's text-input request; `sync_keyboard` opens and closes the keyboard from focus alone.
-/// The integration would act on it by turning the keyboard off and on: when a tap moves the cursor ("interrupt
-/// composition"), and on frames where the focused field is out of view (the opening keyboard covers it). Each of those
-/// closed and reopened the keyboard. On Android the request carries nothing else (no cursor area, no purpose).
-pub fn drop_ime(ctx: &egui::Context) {
+fn close(b: &mut Bridge) {
+    if b.shown {
+        let _ = bridge_call(|env, class, activity| {
+            env.call_static_method(class, "hide", "(Landroid/app/Activity;)V", &[activity.into()]).map(|_| ())
+        });
+    }
+    if b.raw && let Some(app) = APP.get() {
+        app.hide_soft_input(true);
+    }
+    *b = Bridge::default();
+}
+
+/// End of each frame: track the focused text field and keep the hidden field in step with it.
+///
+/// Also drops egui's text-input request: the integration would act on it by turning the keyboard off and on when a tap
+/// moves the cursor ("interrupt composition") and on frames where the focused field is out of view (the opening
+/// keyboard covers it), closing and reopening the keyboard each time.
+pub fn end_frame(ctx: &egui::Context) {
     ctx.output_mut(|o| o.ime = None);
+    let mut guard = BRIDGE.lock().unwrap();
+    let b = guard.get_or_insert_with(Bridge::default);
+    let focus = ctx.memory(|m| m.focused()).filter(|_| ctx.egui_wants_keyboard_input());
+    let Some(id) = focus else {
+        if b.shown || b.raw {
+            close(b);
+        }
+        return;
+    };
+    if b.focus != Some(id) {
+        close(b);
+        b.focus = Some(id);
+    }
+    if b.raw {
+        return;
+    }
+    // The field reports its text through `widgets::typed`; one that doesn't (a password) gets raw key input as before.
+    let typed = ctx.data_mut(|d| {
+        let t = d.get_temp::<(egui::Id, String)>(crate::widgets::typed_id());
+        d.remove::<(egui::Id, String)>(crate::widgets::typed_id());
+        t
+    });
+    let Some(text) = typed.filter(|t| t.0 == id).map(|t| t.1) else {
+        // A field focused this frame reports from the next one on.
+        b.missed += 1;
+        if b.missed < 2 {
+            return;
+        }
+        close(b);
+        b.focus = Some(id);
+        b.raw = true;
+        if let Some(app) = APP.get() {
+            app.show_soft_input(true);
+        }
+        return;
+    };
+    let Some(mut state) = egui::TextEdit::load_state(ctx, id) else { return };
+    if let Some((s, e)) = b.pending.take() {
+        use egui::text::{CCursor, CCursorRange};
+        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(s), CCursor::new(e))));
+        state.clone().store(ctx, id);
+    }
+    let (s, e) = state.cursor.char_range().map_or((0, 0), |r| {
+        let r = r.as_sorted_char_range();
+        (r.start.0, r.end.0)
+    });
+    // The hidden field changes without waking egui: look again soon while the keyboard is up.
+    ctx.request_repaint_after(std::time::Duration::from_millis(30));
+    if b.shown && b.mirror == (text.clone(), s, e) {
+        return;
+    }
+    let method = if b.shown { "update" } else { "show" };
+    let r = bridge_call(|env, class, activity| {
+        let t = env.new_string(&text)?;
+        env.call_static_method(class, method, "(Landroid/app/Activity;Ljava/lang/String;II)V", &[activity.into(), (&t).into(), (s as i32).into(), (e as i32).into()])
+            .map(|_| ())
+    });
+    match r {
+        Ok(()) => {
+            b.shown = true;
+            b.mirror = (text, s, e);
+        }
+        Err(err) => log::warn!("text bridge: {err}"),
+    }
+}
+
+/// Runs `f` with `TextBridge`, loaded through the app's class loader (FindClass from a native thread sees only system
+/// classes).
+fn bridge_call<T>(f: impl FnOnce(&mut JNIEnv, &jni::objects::JClass, &JObject) -> jni::errors::Result<T>) -> Result<T, String> {
+    with_activity(|env, activity| {
+        let loader = env.call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+        let name = env.new_string("io.github.ctmusall.comicreader.TextBridge")?;
+        let class = env.call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[(&name).into()])?.l()?;
+        f(env, &jni::objects::JClass::from(class), activity)
+    })
 }
 
 pub fn data_dir() -> Option<PathBuf> {

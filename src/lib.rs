@@ -834,10 +834,12 @@ impl App {
                 let w = ui.available_width().min(360.0);
                 ui.label("Address");
                 let r = ui.add(egui::TextEdit::singleline(&mut self.remote_form[0]).hint_text(r"\\nas\comics, ftp://host/path or https://host/dav").desired_width(w));
+                crate::widgets::typed(&r, &self.remote_form[0]);
                 add |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.end_row();
                 ui.label("User name");
-                ui.add(egui::TextEdit::singleline(&mut self.remote_form[1]).hint_text("blank for guest").desired_width(w));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.remote_form[1]).hint_text("blank for guest").desired_width(w));
+                crate::widgets::typed(&r, &self.remote_form[1]);
                 ui.end_row();
                 ui.label("Password");
                 ui.add(egui::TextEdit::singleline(&mut self.remote_form[2]).password(true).desired_width(w));
@@ -1602,7 +1604,7 @@ impl eframe::App for App {
             View::Reader => {}
         }
         #[cfg(target_os = "android")]
-        android::drop_ime(ui.ctx());
+        android::end_frame(ui.ctx());
     }
 }
 
