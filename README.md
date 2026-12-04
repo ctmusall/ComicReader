@@ -115,6 +115,17 @@ iOS builds need macOS. CI builds an unsigned `PanelPeeper-ios-arm64.ipa` (iOS 15
 
 PDF rendering uses [pdfium](https://pdfium.googlesource.com/pdfium/). Download a prebuilt library from [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) and put `pdfium.dll` (Windows) or `libpdfium.so` (Linux) next to the executable. Without it, PDFs show an error and everything else works. Settings shows whether the library was found.
 
+## Releasing
+
+Releases are built on a Windows PC and published with `gh`; GitHub Actions is not needed.
+
+1. Set `version` in `Cargo.toml`, run `cargo build` (updates `Cargo.lock`), and commit on `main`.
+2. Run `.elease.ps1`. It runs the tests, builds the Windows installer and zip, the signed Android APK and the Linux archive (both in WSL) into `dist/release`, then tags `vX.Y.Z`, pushes, and creates the GitHub release. `-NoPublish` only builds.
+
+It needs everything the build scripts above need, `libasound2-dev` and `pkg-config` in WSL, and the Android release key (`panelpeeper-release.jks` in `%USERPROFILE%\PanelPeeper-signing`, alias `panelpeeper`). It asks for the key's password unless `ANDROID_KEYSTORE_PASSWORD` is set. Every release must be signed with this key, or installed copies can't update to it; never commit the key.
+
+Installed copies find the release in Settings > Updates, which needs a GitHub token that can read this repository (the card links to GitHub's token page and lists what to tick). The release files must keep their names, which the app looks for (`ASSET` in `src/update.rs`).
+
 ## Usage
 
 - `PanelPeeper path/to/comic.cbz` adds the file to the library and opens it. This also works as the target of "Open with".
