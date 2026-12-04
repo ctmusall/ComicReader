@@ -106,6 +106,8 @@ fn find(luma: &[u8], w: usize, h: usize) -> Vec<Bounds> {
     // No gutters to cut along: perhaps panels set over a splash, whose frames still show. Not on a double-page spread
     // (one picture across both pages), nor on a long webtoon strip, which scrolls.
     let found = if out.len() >= 2 { out } else if h > w && h < w * 3 { cut.insets((0, 0, w, h)) } else { Vec::new() };
+    // Slivers of art bleeding off the page's edge, left beside the panels: not panels.
+    let found: Vec<Bounds> = found.into_iter().filter(|b| (b.2 - b.0) * (b.3 - b.1) * 30 >= w * h || !(b.0 == 0 || b.1 == 0 || b.2 == w || b.3 == h)).collect();
     let whole = |b: &Bounds| (b.2 - b.0) * (b.3 - b.1) * 10 >= w * h * 9;
     if found.len() < 2 || found.iter().any(whole) {
         return Vec::new();
