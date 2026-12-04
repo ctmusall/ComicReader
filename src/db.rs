@@ -101,7 +101,19 @@ const MIGRATIONS: &[&str] = &[
     // v8: issues marked owned (a copy outside the library) or read by hand.
     "ALTER TABLE marks ADD COLUMN owned INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE marks ADD COLUMN read INTEGER NOT NULL DEFAULT 0;",
+    // v9: the download queue and its history; `item` is the JSON of the post (without its issue list) and issue.
+    "CREATE TABLE downloads(
+        key TEXT PRIMARY KEY,
+        item TEXT NOT NULL,
+        metron_series INTEGER,
+        metron_issue INTEGER,
+        state TEXT NOT NULL,
+        error TEXT NOT NULL DEFAULT '',
+        updated INTEGER NOT NULL);",
 ];
+
+/// A saved download: (key, item JSON, Metron series and issue, state, error).
+pub type SavedDownload = (String, String, Option<(i64, i64)>, String, String);
 
 #[derive(Clone, Debug, Default)]
 pub struct Comic {
@@ -477,6 +489,34 @@ impl Db {
     /// Library comic downloaded from a source issue (key "source:issue id"), if any.
     pub fn comic_by_source_key(&self, key: &str) -> Option<i64> {
         self.0.query_row("SELECT id FROM comics WHERE source_chapter_id=? LIMIT 1", [key], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    /// Insert or update a download; the row keeps its place in the list.
+    pub fn save_download(&self, d: &SavedDownload) {
+        let (key, item, metron, state, error) = d;
+        let _ = self.0.execute(
+            "INSERT INTO downloads(key, item, metron_series, metron_issue, state, error, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(key) DO UPDATE SET item=?2, metron_series=?3, metron_issue=?4, state=?5, error=?6, updated=?7",
+            params![key, item, metron.map(|m| m.0), metron.map(|m| m.1), state, error, now()],
+        );
+    }
+
+    pub fn forget_download(&self, key: &str) {
+        let _ = self.0.execute("DELETE FROM downloads WHERE key=?", [key]);
+    }
+
+    /// Saved downloads, oldest first.
+    pub fn saved_downloads(&self) -> Vec<SavedDownload> {
+        let Ok(mut st) = self.0.prepare("SELECT key, item, metron_series, metron_issue, state, error FROM downloads ORDER BY rowid") else { return Vec::new() };
+        st.query_map([], |r| {
+            let metron = match (r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?) {
+                (Some(s), Some(i)) => Some((s, i)),
+                _ => None,
+            };
+            Ok((r.get(0)?, r.get(1)?, metron, r.get(4)?, r.get(5)?))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
 }
 

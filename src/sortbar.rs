@@ -11,11 +11,16 @@ pub fn sort_bar<T: Copy + PartialEq>(ui: &mut egui::Ui, id: &str, options: &[(T,
             changed |= ui.selectable_value(current, *value, *name).changed();
         }
     });
-    if ui.button(if *desc { "Descending" } else { "Ascending" }).on_hover_text("Reverse the order").clicked() {
-        *desc = !*desc;
-        changed = true;
+    changed | dir_toggle(ui, desc, "Descending", "Ascending")
+}
+
+/// The one sort-direction toggle, next to Sort: shows `on` while set, `off` otherwise. Returns true when flipped.
+pub fn dir_toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -> bool {
+    let flip = ui.button(if *value { on } else { off }).on_hover_text("Reverse the order").clicked();
+    if flip {
+        *value = !*value;
     }
-    changed
+    flip
 }
 
 /// Text filter box with a Clear button once it has text.
@@ -123,8 +128,8 @@ pub fn in_narrow_bar(ui: &egui::Ui) -> bool {
 /// What [`app_bar`] lays out besides the title.
 #[derive(Clone, Copy, Default)]
 pub struct BarSpec {
-    /// A "‹" back button before the title (phones).
-    pub back: bool,
+    /// A back button before the title, naming where it goes: "‹ Library" on wide windows, "‹" on phones.
+    pub back: Option<&'static str>,
     /// A search field (`Part::Search`); phones open it with 🔍.
     pub search: bool,
     /// Options in a sheet (`Part::More`); phones open it with ⚙.
@@ -139,26 +144,42 @@ pub struct Bar {
     pub search_closed: bool,
 }
 
-/// A view's top bar. Wide windows: one wrapped strip of search, actions and options. Phones: one row with the
-/// title and icon buttons (🔍 search, ⚙ options sheet, actions); 🔍 turns the whole row into the search field.
+/// The Activity button at the right end of every app bar: the count and progress the app stored this frame;
+/// a click opens or closes the Activity panel.
+fn activity_button(ui: &mut egui::Ui) {
+    let (count, progress) = ui.data(|d| d.get_temp::<(usize, f32)>(egui::Id::NULL.with("activity"))).unwrap_or_default();
+    let open_id = egui::Id::NULL.with("activity_open");
+    let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    if crate::widgets::activity_button(ui, count, progress, open).clicked() {
+        ui.data_mut(|d| d.insert_temp(open_id, !open));
+    }
+}
+
+/// A view's top bar: back, title, search, actions, options, then Activity at the right end. Wide windows: one
+/// wrapped strip with the options inline. Phones: one row with the title and icon buttons (🔍 search, ⚙ options
+/// sheet, actions); 🔍 turns the whole row into the search field.
 pub fn app_bar(ui: &mut egui::Ui, id: &str, spec: BarSpec, mut add: impl FnMut(&mut egui::Ui, Part)) -> Bar {
     let mut bar = Bar::default();
     let narrow = bar_narrow(ui);
     ui.data_mut(|d| d.insert_temp(narrow_id(), narrow));
     if !narrow {
-        ui.horizontal_wrapped(|ui| {
-            // Detail pages: back and title on wide windows too.
-            if spec.back {
-                bar.back = ui.button("‹ Back").clicked();
-                add(ui, Part::Title);
-            }
-            if spec.search {
-                add(ui, Part::Search);
-            }
-            add(ui, Part::Actions);
-            if spec.sheet {
-                add(ui, Part::More);
-            }
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                activity_button(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
+                    if let Some(parent) = spec.back {
+                        bar.back = ui.button(format!("‹ {parent}")).clicked();
+                    }
+                    add(ui, Part::Title);
+                    if spec.search {
+                        add(ui, Part::Search);
+                    }
+                    add(ui, Part::Actions);
+                    if spec.sheet {
+                        add(ui, Part::More);
+                    }
+                });
+            });
         });
         return bar;
     }
@@ -179,10 +200,11 @@ pub fn app_bar(ui: &mut egui::Ui, id: &str, spec: BarSpec, mut add: impl FnMut(&
             });
             return;
         }
-        if spec.back && icon(ui, "‹").clicked() {
+        if spec.back.is_some() && icon(ui, "‹").clicked() {
             bar.back = true;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            activity_button(ui);
             if spec.sheet && icon(ui, "⚙").clicked() {
                 open = true;
             }
@@ -233,7 +255,7 @@ pub fn overflow(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     }
 }
 
-/// A view title in the phone app bar.
+/// A view's title in its app bar.
 pub fn title(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(egui::RichText::new(text).heading()).truncate());
 }

@@ -220,7 +220,9 @@ impl App {
             let bar = crate::sortbar::app_bar(ui, "browse_tools", spec, |ui, part| {
                 let searching = self.browse.active_query.is_some();
                 match part {
-                    crate::sortbar::Part::Title => self.source_picker(ui, &ctx),
+                    // Phones: the source picker is the title.
+                    crate::sortbar::Part::Title if crate::sortbar::in_narrow_bar(ui) => self.source_picker(ui, &ctx),
+                    crate::sortbar::Part::Title => crate::sortbar::title(ui, "Discover"),
                     crate::sortbar::Part::Search => {
                         if !crate::sortbar::in_narrow_bar(ui) {
                             self.source_picker(ui, &ctx);
@@ -243,7 +245,7 @@ impl App {
                         ui.spinner();
                     }
                     crate::sortbar::Part::More => {
-                        crate::sortbar::group(ui, "Browse", |ui| {
+                        crate::sortbar::group(ui, "Discover", |ui| {
                             if searching && ui.button("Clear search").clicked() {
                                 go_home = true;
                             }
@@ -272,28 +274,34 @@ impl App {
                             }
                         });
                         crate::sortbar::group(ui, "Sort and filter", |ui| {
-                            let mut options = vec![
-                                (ListSort::Newest, "Newest"),
-                                (ListSort::Oldest, "Oldest"),
-                                (ListSort::TitleAz, "Title A–Z"),
-                                (ListSort::TitleZa, "Title Z–A"),
-                            ];
-                            if self.browse.active_query.is_some() {
-                                options.insert(0, (ListSort::Relevance, "Best match"));
-                            }
+                            // A field and the one direction toggle; the site takes them as one order.
                             let before = self.browse.sort;
-                            let label = options
-                                .iter()
-                                .find(|o| o.0 == self.browse.sort)
-                                .map(|o| o.1)
-                                .unwrap_or("Newest");
-                            egui::ComboBox::from_id_salt("browse_sort")
-                                .selected_text(format!("Sort: {label}"))
-                                .show_ui(ui, |ui| {
-                                    for (v, l) in &options {
-                                        ui.selectable_value(&mut self.browse.sort, *v, *l);
-                                    }
-                                });
+                            let (field, mut desc) = match before {
+                                ListSort::Relevance => ("Best match", false),
+                                ListSort::Newest => ("Date", true),
+                                ListSort::Oldest => ("Date", false),
+                                ListSort::TitleAz => ("Title", false),
+                                ListSort::TitleZa => ("Title", true),
+                            };
+                            let mut picked = field;
+                            let fields: &[&str] = if self.browse.active_query.is_some() { &["Best match", "Date", "Title"] } else { &["Date", "Title"] };
+                            egui::ComboBox::from_id_salt("browse_sort").selected_text(format!("Sort: {field}")).show_ui(ui, |ui| {
+                                for f in fields {
+                                    ui.selectable_value(&mut picked, *f, *f);
+                                }
+                            });
+                            if picked != field {
+                                desc = picked == "Date"; // newest first, titles A–Z
+                            } else if picked != "Best match" {
+                                crate::sortbar::dir_toggle(ui, &mut desc, "Descending", "Ascending");
+                            }
+                            self.browse.sort = match (picked, desc) {
+                                ("Best match", _) => ListSort::Relevance,
+                                ("Date", true) => ListSort::Newest,
+                                ("Date", false) => ListSort::Oldest,
+                                (_, false) => ListSort::TitleAz,
+                                (_, true) => ListSort::TitleZa,
+                            };
                             if before != self.browse.sort {
                                 self.browse.page = 1;
                                 self.browse.load(&self.tx, &ctx);
@@ -506,7 +514,7 @@ impl App {
         let mut all_issues = None;
         egui::Panel::top("series_tools").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
             let title = self.browse.series.as_ref().map(|s| s.title.clone()).unwrap_or_default();
-            let spec = crate::sortbar::BarSpec { back: true, ..Default::default() };
+            let spec = crate::sortbar::BarSpec { back: Some("Discover"), ..Default::default() };
             let bar = crate::sortbar::app_bar(ui, "series_tools", spec, |ui, part| match part {
                 crate::sortbar::Part::Title => crate::sortbar::title(ui, &title),
                 crate::sortbar::Part::Actions => {

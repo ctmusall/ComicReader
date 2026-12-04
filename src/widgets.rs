@@ -284,6 +284,34 @@ pub fn state_pill(ui: &mut egui::Ui, s: &FileStatus, read: ReadStatus, want: Opt
     resp.on_hover_text(hint).clicked().then_some(next)
 }
 
+/// The Activity button: a ring filled to the overall `progress` of the `count` active downloads, the count in a
+/// badge, a down arrow inside. Highlighted while the Activity panel is `open`.
+pub fn activity_button(ui: &mut egui::Ui, count: usize, progress: f32, open: bool) -> egui::Response {
+    let side = ui.spacing().interact_size.y.max(32.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if open || resp.hovered() {
+            p.rect_filled(rect, theme::RADIUS, if open { theme::HI } else { theme::RAISED });
+        }
+        let c = rect.center();
+        let r = 11.0;
+        let busy = count > 0;
+        p.circle_stroke(c, r, Stroke::new(2.0, if busy { Color32::from_white_alpha(64) } else { theme::LINE }));
+        if busy && progress > 0.0 {
+            let top = -std::f32::consts::FRAC_PI_2;
+            p.add(egui::Shape::line(arc(c, r, top, top + std::f32::consts::TAU * progress.min(1.0)), Stroke::new(2.0, theme::ACCENT)));
+        }
+        paint_icon(p, c, 5.0, Icon::Down, if busy { theme::TEXT } else { theme::WEAK });
+        if busy {
+            let b = rect.right_top() + vec2(-6.0, 6.0);
+            p.circle_filled(b, 7.0, theme::ACCENT);
+            p.text(b, egui::Align2::CENTER_CENTER, count.min(99).to_string(), FontId::proportional(10.0), Color32::WHITE);
+        }
+    }
+    resp.on_hover_text(if count > 0 { format!("Activity: {count} active") } else { "Activity".into() })
+}
+
 /// A small filled label on a cover.
 fn badge(painter: &egui::Painter, at: egui::Pos2, text: &str, fill: Color32) {
     let g = painter.layout_no_wrap(text.to_owned(), FontId::proportional(theme::SMALL), theme::ink_on(fill));

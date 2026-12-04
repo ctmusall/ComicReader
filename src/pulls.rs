@@ -586,16 +586,18 @@ impl App {
                 if !self.pulls.finding.remove(&is.id) {
                     return;
                 }
-                match res {
+                let error = match res {
                     Ok(Some(info)) if !info.issues.is_empty() => {
+                        self.forget_dl(&format!("metron:{}", is.id));
                         let issue = info.issues[0].clone();
                         self.queue_download_linked(&info, &issue, Some((is.series_id, is.id)));
                         self.status = format!("{} {}", if auto { "Auto-downloading" } else { "Downloading" }, is.label());
+                        return;
                     }
-                    Ok(_) if !auto => self.status = format!("{} isn't on GetComics yet.", is.label()),
-                    Err(e) if !auto => self.status = format!("GetComics search failed: {e}"),
-                    _ => {}
-                }
+                    Ok(_) => format!("{} isn't on GetComics yet.", is.label()),
+                    Err(e) => format!("GetComics search failed: {e}"),
+                };
+                self.lookup_failed(&is, auto, error);
             }
             _ => {}
         }
@@ -684,10 +686,7 @@ impl App {
                 Act::Download(is) => self.find_and_download(ctx, is, false),
                 Act::Cancel(id) => self.cancel_issue(id),
                 Act::ImportFile(is) => {
-                    // File under the library series already linked to this Metron series, so it groups with its issues.
-                    let title = self.comics.iter().find(|c| c.series_metron_id == Some(is.series_id)).map(|c| c.series.clone()).unwrap_or_else(|| is.series_name.clone());
-                    let series = SeriesInfo { source: "metron".into(), title, ..Default::default() };
-                    let issue = Issue { id: is.id.to_string(), title: is.label(), number: is.number.clone(), ..Default::default() };
+                    let (series, issue) = self.tracker_item(&is);
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     self.import_for_issue(ctx, series, issue, Some((is.series_id, is.id)));
                     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -771,9 +770,12 @@ impl App {
             } else {
                 [(Tab::Home, "This week"), (Tab::Week, "Releases"), (Tab::Pulls, "My pulls"), (Tab::Want, "Want list")]
             };
-            let spec = crate::sortbar::BarSpec { search: true, ..Default::default() };
+            let results = self.showing_results();
+            let title = if results { format!("Series matching “{}”", self.pulls.search.trim()) } else { "Pulls".into() };
+            let spec = crate::sortbar::BarSpec { search: true, sheet: results || self.pulls.tab != Tab::Home, back: results.then_some("Pulls") };
             let bar = crate::sortbar::app_bar(ui, "pulls_tools", spec, |ui, part| match part {
-                crate::sortbar::Part::Title => crate::sortbar::title(ui, "Pulls"),
+                crate::sortbar::Part::Title => crate::sortbar::title(ui, &title),
+                crate::sortbar::Part::More => self.pulls_options(ui),
                 crate::sortbar::Part::Search => {
                     if compact {
                         // Comics or manga picks what the search finds.
@@ -802,6 +804,10 @@ impl App {
             if bar.search_closed {
                 self.pulls.search.clear();
             }
+            if bar.back {
+                self.pulls.search_results = None;
+                self.pulls.search_loading = false;
+            }
             if compact {
                 crate::sortbar::tabs(ui, &mut self.pulls.tab, &names);
             }
@@ -813,17 +819,10 @@ impl App {
         }
         egui::CentralPanel::default().show(ui, |ui| {
             self.metron_banner(ui);
-            if (self.pulls.search_results.is_some() || self.pulls.search_loading) && self.pulls.linking.is_none() {
-                ui.horizontal(|ui| {
-                    if ui.button("‹ Back").clicked() {
-                        self.pulls.search_results = None;
-                        self.pulls.search_loading = false;
-                    }
-                    ui.heading(format!("Series matching “{}”", self.pulls.search.trim()));
-                    if self.pulls.search_loading {
-                        ui.spinner();
-                    }
-                });
+            if self.showing_results() {
+                if self.pulls.search_loading {
+                    ui.spinner();
+                }
                 ui.weak("Press Pull to follow a series (new issues show up on This week). Click a cover to see all its issues first.");
                 ui.separator();
                 self.search_results_ui(ui, None, &mut acts);
@@ -837,6 +836,39 @@ impl App {
             }
         });
         self.apply(&ctx, acts);
+    }
+
+    /// Series search results replace the tab's contents (not while linking a library series).
+    fn showing_results(&self) -> bool {
+        (self.pulls.search_results.is_some() || self.pulls.search_loading) && self.pulls.linking.is_none()
+    }
+
+    /// Filter and sort for the search results or the current tab: in the app bar's options.
+    fn pulls_options(&mut self, ui: &mut egui::Ui) {
+        if self.showing_results() {
+            if let Some(Ok(all)) = &self.pulls.search_results {
+                let all = all.clone();
+                self.series_filter_bar(ui, &all);
+            }
+            return;
+        }
+        let p = &mut self.pulls;
+        match p.tab {
+            Tab::Home => {}
+            Tab::Week => crate::sortbar::group(ui, "Filter and sort", |ui| {
+                filter_box(ui, &mut p.filter, "Filter…");
+                sort_bar(ui, "week_sort", &[(IssueSort::Series, "Series"), (IssueSort::Released, "Release day")], &mut p.week_sort, &mut p.week_desc);
+            }),
+            Tab::Pulls => crate::sortbar::group(ui, "Filter and sort", |ui| {
+                filter_box(ui, &mut p.pulls_filter, "Filter series…");
+                let options = [(PullSort::Name, "Name"), (PullSort::Latest, "Latest release"), (PullSort::Next, "Next release"), (PullSort::NotDownloaded, "Not downloaded")];
+                sort_bar(ui, "pulls_sort", &options, &mut p.pulls_sort, &mut p.pulls_desc);
+            }),
+            Tab::Want => crate::sortbar::group(ui, "Filter and sort", |ui| {
+                filter_box(ui, &mut p.want_filter, "Filter…");
+                sort_bar(ui, "want_sort", &[(IssueSort::Released, "Release date"), (IssueSort::Series, "Series")], &mut p.want_sort, &mut p.want_desc);
+            }),
+        }
     }
 
     fn search_metron(&mut self, ctx: &egui::Context, q: String) {
@@ -860,7 +892,7 @@ impl App {
                 let all = all.clone();
                 let v = filter_series(&all, &self.pulls.series_filter);
                 if link_to.is_none() {
-                    self.series_filter_bar(ui, &all, v.len());
+                    ui.weak(format!("{} of {} shown", v.len(), all.len()));
                     ui.separator();
                 }
                 if v.is_empty() {
@@ -945,9 +977,9 @@ impl App {
         }
     }
 
-    fn series_filter_bar(&mut self, ui: &mut egui::Ui, all: &[(MSeries, String)], shown: usize) {
+    fn series_filter_bar(&mut self, ui: &mut egui::Ui, all: &[(MSeries, String)]) {
         let f = &mut self.pulls.series_filter;
-        ui.horizontal_wrapped(|ui| {
+        crate::sortbar::group(ui, "Filter and sort", |ui| {
             filter_box(ui, &mut f.text, "Filter results…");
             let pubs: std::collections::BTreeSet<String> = all.iter().map(|(s, _)| s.publisher.clone()).filter(|p| !p.is_empty()).collect();
             let label = if f.publisher.is_empty() { "Any publisher".to_string() } else { f.publisher.clone() };
@@ -971,7 +1003,6 @@ impl App {
                 &mut f.sort,
                 &mut f.desc,
             );
-            ui.weak(format!("{shown} of {} shown", all.len()));
         });
     }
 
@@ -1100,14 +1131,6 @@ impl App {
             if ui.button("Refresh").clicked() {
                 acts.push(Act::RefreshWeek);
             }
-            filter_box(ui, &mut self.pulls.filter, "Filter…");
-            sort_bar(
-                ui,
-                "week_sort",
-                &[(IssueSort::Series, "Series"), (IssueSort::Released, "Release day")],
-                &mut self.pulls.week_sort,
-                &mut self.pulls.week_desc,
-            );
             if self.pulls.loading_weeks.contains(&start) {
                 ui.spinner();
                 ui.weak("Loading releases from Metron…");
@@ -1256,16 +1279,6 @@ impl App {
                 }
             })
             .collect();
-        ui.horizontal_wrapped(|ui| {
-            filter_box(ui, &mut self.pulls.pulls_filter, "Filter series…");
-            sort_bar(
-                ui,
-                "pulls_sort",
-                &[(PullSort::Name, "Name"), (PullSort::Latest, "Latest release"), (PullSort::Next, "Next release"), (PullSort::NotDownloaded, "Not downloaded")],
-                &mut self.pulls.pulls_sort,
-                &mut self.pulls.pulls_desc,
-            );
-        });
         let f = self.pulls.pulls_filter.to_lowercase();
         rows.retain(|r| has(&r.name, &f));
         let date = |i: &Option<MIssue>| i.as_ref().map(|i| i.store_date.clone()).unwrap_or_default();
@@ -1317,16 +1330,6 @@ impl App {
             widgets::empty_state(ui, "Nothing wanted", "Your want list is empty. Use Want on an issue you don't own.", &[]);
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            filter_box(ui, &mut self.pulls.want_filter, "Filter…");
-            sort_bar(
-                ui,
-                "want_sort",
-                &[(IssueSort::Released, "Release date"), (IssueSort::Series, "Series")],
-                &mut self.pulls.want_sort,
-                &mut self.pulls.want_desc,
-            );
-        });
         let f = self.pulls.want_filter.to_lowercase();
         wanted.retain(|i| has(&i.label(), &f));
         sort_issues(&mut wanted, self.pulls.want_sort, self.pulls.want_desc);
@@ -1368,7 +1371,7 @@ impl App {
 
         egui::Panel::top("mseries_top").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
             let title = info.as_ref().map(|s| s.label()).unwrap_or_else(|| "Series".into());
-            let spec = crate::sortbar::BarSpec { back: true, ..Default::default() };
+            let spec = crate::sortbar::BarSpec { back: Some(crate::view_name(self.pulls.back.unwrap_or(View::Pulls))), ..Default::default() };
             let bar = crate::sortbar::app_bar(ui, "mseries_top", spec, |ui, part| match part {
                 crate::sortbar::Part::Title => crate::sortbar::title(ui, &title),
                 crate::sortbar::Part::Actions => {
@@ -1502,7 +1505,7 @@ impl App {
                     ui.selectable_value(&mut self.pulls.issue_status, f, format!("{label} ({n})"));
                 }
                 ui.separator();
-                ui.checkbox(&mut self.pulls.issues_newest_first, "Newest first");
+                crate::sortbar::dir_toggle(ui, &mut self.pulls.issues_newest_first, "Newest first", "Oldest first");
             });
             // Selected issue: an inline card above the list (no side split).
             if let Some(sel) = self.pulls.selected_issue.and_then(|s| issues.iter().find(|i| i.id == s).cloned()) {
@@ -1675,15 +1678,33 @@ impl App {
     fn download_volume(&mut self, is: &MIssue, auto: bool) {
         let chapters = self.db.manga_chapters(is.id);
         if chapters.is_empty() {
-            if !auto {
-                self.status = format!("{} isn't on weebcentral yet.", is.label());
-            }
+            self.lookup_failed(is, auto, format!("{} isn't on weebcentral yet.", is.label()));
             return;
         }
+        self.forget_dl(&format!("metron:{}", is.id));
         let info = self.manga_series_info(is.series_id, &is.image);
         let issue = Issue { id: is.id.to_string(), title: is.label(), number: is.number.clone(), url: format!("weebcentral:{}", chapters.join(",")), ..Default::default() };
         self.queue_download_linked(&info, &issue, Some((is.series_id, is.id)));
         self.status = format!("{} {}", if auto { "Auto-downloading" } else { "Downloading" }, is.label());
+    }
+
+    /// An issue not found on the download site is a Failed row in Activity, automatic or not. Its row is the one
+    /// Import file… uses for the issue; Retry looks it up again.
+    fn lookup_failed(&mut self, is: &MIssue, auto: bool, error: String) {
+        if !auto {
+            self.status = error.clone();
+        }
+        let (series, issue) = self.tracker_item(is);
+        let series = SeriesInfo { cover: is.image.clone(), ..series };
+        self.add_dl(crate::DlEntry { key: crate::dl_key(&series, &issue), series, issue, metron: Some((is.series_id, is.id)), state: crate::DlState::Failed(error) });
+    }
+
+    /// A tracker issue as a download item ("metron:<issue id>"): filed under the library series already linked
+    /// to its Metron series, so it groups with its issues.
+    fn tracker_item(&self, is: &MIssue) -> (SeriesInfo, Issue) {
+        let title = self.comics.iter().find(|c| c.series_metron_id == Some(is.series_id)).map(|c| c.series.clone()).unwrap_or_else(|| is.series_name.clone());
+        let series = SeriesInfo { source: "metron".into(), title, ..Default::default() };
+        (series, Issue { id: is.id.to_string(), title: is.label(), number: is.number.clone(), ..Default::default() })
     }
 
     /// Chapters past the last known volume: one CBZ each, not linked to a volume.

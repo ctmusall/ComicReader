@@ -95,15 +95,15 @@ impl App {
             .lists
             .selected
             .filter(|id| self.lists.cache.iter().any(|l| l.0 == *id));
-        if let Some(id) = open.filter(|_| compact) {
-            let name = self.lists.cache.iter().find(|l| l.0 == id).map(|l| l.1.clone()).unwrap_or_default();
-            egui::Panel::top("lists_back").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
-                let spec = crate::sortbar::BarSpec { back: true, ..Default::default() };
-                if crate::sortbar::app_bar(ui, "lists_back", spec, |ui, part| if part == crate::sortbar::Part::Title { crate::sortbar::title(ui, &name) }).back {
-                    self.lists.selected = None;
-                }
-            });
-        }
+        // The opened list's name and a back button on phones, where it fills the screen.
+        let inside = open.filter(|_| compact);
+        let name = inside.and_then(|id| self.lists.cache.iter().find(|l| l.0 == id)).map_or_else(|| "Lists".to_string(), |l| l.1.clone());
+        egui::Panel::top("lists_back").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
+            let spec = crate::sortbar::BarSpec { back: inside.map(|_| "Lists"), ..Default::default() };
+            if crate::sortbar::app_bar(ui, "lists_back", spec, |ui, part| if part == crate::sortbar::Part::Title { crate::sortbar::title(ui, &name) }).back {
+                self.lists.selected = None;
+            }
+        });
         let side = if compact && open.is_none() {
             egui::Panel::left("lists_side")
                 .exact_size(ui.available_width())
@@ -114,7 +114,6 @@ impl App {
         if !compact || open.is_none() {
             side.frame(crate::sortbar::toolbar_frame(ui).inner_margin(12))
                 .show(ui, |ui| {
-                    ui.heading("Lists");
                     ui.horizontal(|ui| {
                         let edit = ui.add(
                             egui::TextEdit::singleline(&mut self.lists.new_name)

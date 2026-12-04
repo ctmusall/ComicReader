@@ -24,14 +24,24 @@ public class DownloadService extends Service {
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Downloads", NotificationManager.IMPORTANCE_LOW));
         Intent open = getPackageManager().getLaunchIntentForPackage(getPackageName());
-        Notification n = new Notification.Builder(this, CHANNEL)
+        // Sent again by the app with the current issue ("title"), its percent ("progress", -1 unknown) and the
+        // number of active downloads ("active"); updates the same notification.
+        String title = intent == null ? null : intent.getStringExtra("title");
+        Notification.Builder b = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setContentTitle("Downloading comics")
                 .setContentText("Panel Peeper keeps downloading while you use other apps.")
                 .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE))
-                .setOngoing(true)
-                .build();
-        startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                .setOnlyAlertOnce(true)
+                .setOngoing(true);
+        if (title != null) {
+            int active = intent.getIntExtra("active", 1);
+            int progress = intent.getIntExtra("progress", -1);
+            b.setContentTitle(active == 1 ? "Downloading 1 comic" : "Downloading " + active + " comics")
+                    .setContentText(title)
+                    .setProgress(100, Math.max(progress, 0), progress < 0);
+        }
+        startForeground(1, b.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         if (lock == null) {
             // Keeps the CPU running with the screen off.
             lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PanelPeeper:download");

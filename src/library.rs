@@ -241,7 +241,7 @@ impl App {
                 if crate::MOBILE {
                     self.empty_library_mobile(ui, &ctx);
                 } else {
-                    widgets::empty_state(ui, "Your library is empty", "Import CBZ / CBR / PDF / EPUB files, or download issues from Browse.", &[]);
+                    widgets::empty_state(ui, "Your library is empty", "Import CBZ / CBR / PDF / EPUB files, or download issues from Discover.", &[]);
                 }
                 return;
             }
@@ -498,8 +498,8 @@ impl App {
 
     /// Mobile has no file picker: comics come from the library folder (after granting access) or from Browse.
     fn empty_library_mobile(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let line = format!("Copy comics into {}, or download them from Browse.", self.lib_dir.display());
-        match widgets::empty_state(ui, "Your library is empty", &line, &["🔍 Browse comics", "⟳ Rescan folders"]) {
+        let line = format!("Copy comics into {}, or download them from Discover.", self.lib_dir.display());
+        match widgets::empty_state(ui, "Your library is empty", &line, &["🔍 Discover comics", "⟳ Rescan folders"]) {
             Some(0) => self.view = crate::View::Browse,
             Some(_) => self.rescan(ctx),
             None => {}
@@ -704,10 +704,10 @@ impl App {
         };
         let mut actions = Vec::new();
         egui::Panel::top("comic_top").frame(sortbar::toolbar_frame(ui)).show(ui, |ui| {
-            let spec = sortbar::BarSpec { back: true, ..Default::default() };
+            let spec = sortbar::BarSpec { back: Some(crate::view_name(self.back_target())), ..Default::default() };
             let title = c.display_title();
             if sortbar::app_bar(ui, "comic_top", spec, |ui, part| if part == sortbar::Part::Title { sortbar::title(ui, &title) }).back {
-                self.view = View::Library;
+                self.go_back();
                 self.lib.edit = None;
                 self.lib.confirm_remove = None;
             }

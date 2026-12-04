@@ -229,10 +229,7 @@ pub fn set_downloading(on: bool) {
         if on {
             request_notifications(env, activity)?;
         }
-        let pkg = env.call_method(activity, "getPackageName", "()Ljava/lang/String;", &[])?.l()?;
-        let class = env.new_string("io.github.ctmusall.comicreader.DownloadService")?;
-        let intent = env.new_object("android/content/Intent", "()V", &[])?;
-        env.call_method(&intent, "setClassName", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;", &[(&pkg).into(), (&class).into()])?;
+        let intent = service_intent(env, activity)?;
         if on {
             env.call_method(activity, "startForegroundService", "(Landroid/content/Intent;)Landroid/content/ComponentName;", &[(&intent).into()])?;
         } else {
@@ -242,6 +239,44 @@ pub fn set_downloading(on: bool) {
     });
     if let Err(e) = r {
         log::warn!("download service: {e}");
+    }
+}
+
+fn service_intent<'l>(env: &mut JNIEnv<'l>, activity: &JObject) -> jni::errors::Result<JObject<'l>> {
+    let pkg = env.call_method(activity, "getPackageName", "()Ljava/lang/String;", &[])?.l()?;
+    let class = env.new_string("io.github.ctmusall.comicreader.DownloadService")?;
+    let intent = env.new_object("android/content/Intent", "()V", &[])?;
+    env.call_method(&intent, "setClassName", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;", &[(&pkg).into(), (&class).into()])?;
+    Ok(intent)
+}
+
+/// The download notification shows the current issue, its progress and how many are active. Called from the
+/// downloader thread on every progress tick; updates the notification when the issue, the count or the percent
+/// (in steps of 5) changes.
+pub fn download_progress(title: &str, done: usize, total: usize, left: usize) {
+    static LAST: std::sync::Mutex<(String, i32, usize)> = std::sync::Mutex::new((String::new(), -2, 0));
+    let pct = if total > 0 { (done * 100 / total) as i32 / 5 * 5 } else { -1 };
+    {
+        let mut last = LAST.lock().unwrap();
+        if last.0 == title && last.1 == pct && last.2 == left {
+            return;
+        }
+        *last = (title.to_string(), pct, left);
+    }
+    let r = with_activity(|env, activity| {
+        let intent = service_intent(env, activity)?;
+        let put = "(Ljava/lang/String;I)Landroid/content/Intent;";
+        let (k, v) = (env.new_string("title")?, env.new_string(title)?);
+        env.call_method(&intent, "putExtra", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;", &[(&k).into(), (&v).into()])?;
+        let k = env.new_string("progress")?;
+        env.call_method(&intent, "putExtra", put, &[(&k).into(), pct.into()])?;
+        let k = env.new_string("active")?;
+        env.call_method(&intent, "putExtra", put, &[(&k).into(), (left as i32 + 1).into()])?;
+        env.call_method(activity, "startForegroundService", "(Landroid/content/Intent;)Landroid/content/ComponentName;", &[(&intent).into()])?;
+        Ok(())
+    });
+    if let Err(e) = r {
+        log::warn!("download notification: {e}");
     }
 }
 
