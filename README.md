@@ -120,7 +120,7 @@ PDF rendering uses [pdfium](https://pdfium.googlesource.com/pdfium/). Download a
 Releases are built on a Windows PC and published with `gh`; GitHub Actions is not needed.
 
 1. Set `version` in `Cargo.toml`, run `cargo build` (updates `Cargo.lock`), and commit on `main`.
-2. Run `.elease.ps1`. It runs the tests, builds the Windows installer and zip, the signed Android APK and the Linux archive (both in WSL) into `dist/release`, then tags `vX.Y.Z`, pushes, and creates the GitHub release. `-NoPublish` only builds.
+2. Run `.\release.ps1`. It runs the tests, builds the Windows installer and zip, the signed Android APK and the Linux archive (both in WSL) into `dist/release`, then tags `vX.Y.Z`, pushes, and creates the GitHub release. `-NoPublish` only builds.
 
 It needs everything the build scripts above need, `libasound2-dev` and `pkg-config` in WSL, and the Android release key (`panelpeeper-release.jks` in `%USERPROFILE%\PanelPeeper-signing`, alias `panelpeeper`). It asks for the key's password unless `ANDROID_KEYSTORE_PASSWORD` is set. Every release must be signed with this key, or installed copies can't update to it; never commit the key.
 
