@@ -147,16 +147,20 @@ pub fn chapters(series_id: &str) -> Result<Vec<(String, String)>, String> {
 fn parse_chapters(html: &str) -> Vec<(String, String)> {
     let doc = Html::parse_document(html);
     let a = Selector::parse(r#"a[href*="/chapters/"]"#).unwrap();
-    let mut out: Vec<(String, String)> = doc
+    let all: Vec<(bool, String, String)> = doc
         .select(&a)
         .filter_map(|a| {
             let id = a.value().attr("href")?.rsplit('/').next()?.to_string();
             let text = a.text().collect::<String>();
-            // Only "Chapter N": specials and episodes would collide with chapter numbers.
-            let n = text.split_whitespace().skip_while(|w| *w != "Chapter").nth(1)?;
-            n.chars().all(|c| c.is_ascii_digit() || c == '.').then(|| (crate::metron::norm_number(n), id))
+            // "Chapter N", or "Episode N" on series numbered in episodes (webtoons). Never specials.
+            let mut words = text.split_whitespace().skip_while(|w| *w != "Chapter" && *w != "Episode");
+            let (kind, n) = (words.next()?, words.next()?);
+            n.chars().all(|c| c.is_ascii_digit() || c == '.').then(|| (kind == "Chapter", crate::metron::norm_number(n), id))
         })
         .collect();
+    // A series with chapters keeps only those: its episode numbers would collide with chapter numbers.
+    let chapters = all.iter().any(|c| c.0);
+    let mut out: Vec<(String, String)> = all.into_iter().filter(|c| c.0 == chapters).map(|(_, n, id)| (n, id)).collect();
     out.reverse(); // the site lists newest first
     out.dedup_by(|a, b| a.0 == b.0);
     out
@@ -262,6 +266,14 @@ mod tests {
                       <a href="/chapters/S1"><span class="">Special 1</span></a>
                       <a href="/chapters/C1"><span class="">Chapter 001</span></a>"#;
         assert_eq!(parse_chapters(html), [("1".to_string(), "C1".to_string()), ("1.5".into(), "C2".into()), ("2".into(), "C3".into())]);
+    }
+
+    #[test]
+    fn episodes_only_on_series_without_chapters() {
+        let episodes = r#"<a href="/chapters/E2"><span class="">Episode 2</span></a><a href="/chapters/E1"><span class="">Episode 1</span></a>"#;
+        assert_eq!(parse_chapters(episodes), [("1".to_string(), "E1".to_string()), ("2".into(), "E2".into())]);
+        let mixed = r#"<a href="/chapters/E1"><span class="">Episode 1</span></a><a href="/chapters/C1"><span class="">Chapter 1</span></a>"#;
+        assert_eq!(parse_chapters(mixed), [("1".to_string(), "C1".to_string())]);
     }
 
     #[test]

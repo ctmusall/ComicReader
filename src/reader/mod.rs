@@ -184,7 +184,7 @@ impl Loader {
                     queue.extend(req_rx.try_iter());
                     let img = book.page(i, h).map(|img| Decoded {
                         // The cover is one picture: its logo and credits boxes aren't panels.
-                        panels: if i == 0 { Default::default() } else { [panels::detect(&img, false), panels::detect(&img, true)] },
+                        panels: if i == 0 { Default::default() } else { panels::detect(&img) },
                         image: ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()),
                     });
                     if res_tx.send((i, h, img)).is_err() {
@@ -286,6 +286,8 @@ const SLIDE_SECS: f32 = 0.25;
 const DEFAULT_ASPECT: f32 = 0.66;
 const PANEL_SECS: f32 = 0.3;
 const WHOLE_PAGE: Rect = Rect { min: Pos2::ZERO, max: pos2(1.0, 1.0) };
+/// `panel` coming back onto a page: its last panel, whenever its panels are known.
+const LAST_PANEL: usize = usize::MAX;
 
 /// Gutter shadow widths (left, right of the spine) at `page` of `pages`: the side holding more of
 /// the book gets the wider shadow. Read pages lie on the left, or on the right reading right-to-left.
@@ -404,7 +406,8 @@ impl Reader {
                     if first_known && i == self.page && self.settings.panels && !self.panel_free {
                         self.panel_from = Some((ctx.input(|inp| inp.time), WHOLE_PAGE));
                     }
-                    self.panels.insert(i, d.panels);
+                    // A sharper decode finds the same panels; keeping the first keeps `panel` on the one shown.
+                    self.panels.entry(i).or_insert(d.panels);
                 }
                 Err(e) => {
                     self.failed.insert(i, e);
@@ -613,10 +616,15 @@ impl Reader {
         found
     }
 
+    /// Where `panel` points in a page's list of `len` (its panels, then the whole page).
+    fn panel_at(&self, len: usize) -> usize {
+        if self.panel == LAST_PANEL { len.saturating_sub(2) } else { self.panel.min(len - 1) }
+    }
+
     /// The part of the page panel view shows now, mid-animation included.
     fn panel_shown(&self, now: f64) -> Rect {
         let list = self.page_panels();
-        let to = list[self.panel.min(list.len() - 1)];
+        let to = list[self.panel_at(list.len())];
         match self.panel_from {
             Some((t0, from)) => {
                 let t = curl::ease(((now - t0) as f32 / PANEL_SECS).min(1.0));
@@ -628,9 +636,13 @@ impl Reader {
 
     /// Next/previous panel, crossing onto the next/previous page at the ends (onto its last panel going back).
     fn step_panel(&mut self, forward: bool, now: f64) {
+        // Not past a page whose panels aren't known yet: a quick tap while it loads would skip it.
+        if forward && !self.panels.contains_key(&self.page) && !self.failed.contains_key(&self.page) {
+            return;
+        }
         let shown = if self.panel_free { WHOLE_PAGE } else { self.panel_shown(now) };
         let last = self.page_panels().len() - 1;
-        let i = self.panel.min(last);
+        let i = self.panel_at(last + 1);
         if forward && i < last {
             self.panel = i + 1;
         } else if !forward && i > 0 {
@@ -642,7 +654,7 @@ impl Reader {
             };
             self.set_page(p);
             // Straight onto the new page's first (or last) panel: zooming out to the whole page first reads as a jump.
-            self.panel = if forward { 0 } else { usize::MAX };
+            self.panel = if forward { 0 } else { LAST_PANEL };
             return;
         }
         (self.panel_free, self.panel_set, self.panel_from) = (false, None, Some((now, shown)));
@@ -669,6 +681,31 @@ impl Reader {
             self.panel_from = None;
         } else if self.panel_from.is_some() {
             ctx.request_repaint();
+        }
+    }
+
+    /// Dims the art round the current panel, so the eye stays on it (neighbours still show where it sits on the page).
+    fn dim_round_panel(&self, painter: &egui::Painter, avail: Rect, now: f64) {
+        if !self.settings.panels || self.panel_free {
+            return;
+        }
+        let r = self.panel_shown(now).expand(0.01);
+        let Some(&(_, page)) = self.layout(avail, self.page).first() else { return };
+        if r.contains_rect(WHOLE_PAGE) {
+            return;
+        }
+        let at = |p: Pos2| page.min + p.to_vec2() * page.size();
+        let lit = Rect::from_min_max(at(r.min), at(r.max)).intersect(avail);
+        let dim = Color32::from_black_alpha(170);
+        for band in [
+            Rect::from_min_max(avail.min, pos2(avail.max.x, lit.min.y)),
+            Rect::from_min_max(pos2(avail.min.x, lit.max.y), avail.max),
+            Rect::from_min_max(pos2(avail.min.x, lit.min.y), pos2(lit.min.x, lit.max.y)),
+            Rect::from_min_max(pos2(lit.max.x, lit.min.y), pos2(avail.max.x, lit.max.y)),
+        ] {
+            if band.is_positive() {
+                painter.rect_filled(band, 0.0, dim);
+            }
         }
     }
 
@@ -753,6 +790,7 @@ impl Reader {
             for (i, r) in self.layout(avail, self.page) {
                 self.paint_page(&painter, i, r);
             }
+            self.dim_round_panel(&painter, avail, now);
             if n == 2 && self.settings.shadow {
                 // Gutter shading between facing pages. The side holding more pages curves deeper into
                 // the spine, so its shadow is wider: unread side at the start, read side near the end.
@@ -810,7 +848,7 @@ impl Reader {
             self.turn = None;
             self.slide = None;
             (self.zoom, self.pan) = (1.0, Vec2::ZERO);
-            (self.panel_set, self.panel_free, self.panel_from) = (None, false, None);
+            (self.panel, self.panel_set, self.panel_free, self.panel_from) = (0, None, false, None);
             self.page = self.spread_at(self.page).0;
             self.events.push(ReaderEvent::SettingsChanged(self.settings));
         }
