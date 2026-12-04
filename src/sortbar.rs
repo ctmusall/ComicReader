@@ -168,10 +168,19 @@ pub fn app_bar(ui: &mut egui::Ui, id: &str, spec: BarSpec, mut add: impl FnMut(&
     let mut bar = Bar::default();
     let narrow = bar_narrow(ui);
     ui.data_mut(|d| d.insert_temp(narrow_id(), narrow));
+    let search_id = ui.make_persistent_id(id).with("search_open");
+    let sheet_id = ui.make_persistent_id(id).with("options_open");
+    let mut searching = spec.search && ui.data(|d| d.get_temp::<bool>(search_id).unwrap_or(false));
+    let mut open = ui.data(|d| d.get_temp::<bool>(sheet_id).unwrap_or(false));
+    let icon = icon_button;
     if !narrow {
+        // Options go in the same sheet as on phones: inline they wrapped into three rows of unlabelled choices.
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 activity_button(ui);
+                if spec.sheet && icon(ui, "⚙").on_hover_text("Options").clicked() {
+                    open = true;
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
                     if let Some(parent) = spec.back {
                         bar.back = ui.button(format!("‹ {parent}")).clicked();
@@ -181,19 +190,11 @@ pub fn app_bar(ui: &mut egui::Ui, id: &str, spec: BarSpec, mut add: impl FnMut(&
                         add(ui, Part::Search);
                     }
                     add(ui, Part::Actions);
-                    if spec.sheet {
-                        add(ui, Part::More);
-                    }
                 });
             });
         });
-        return bar;
-    }
-    let search_id = ui.make_persistent_id(id).with("search_open");
-    let sheet_id = ui.make_persistent_id(id).with("options_open");
-    let mut searching = spec.search && ui.data(|d| d.get_temp::<bool>(search_id).unwrap_or(false));
-    let mut open = ui.data(|d| d.get_temp::<bool>(sheet_id).unwrap_or(false));
-    let icon = icon_button;
+        searching = false;
+    } else {
     ui.horizontal(|ui| {
         ui.set_min_height(44.0);
         if searching {
@@ -222,6 +223,7 @@ pub fn app_bar(ui: &mut egui::Ui, id: &str, spec: BarSpec, mut add: impl FnMut(&
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| add(ui, Part::Title));
         });
     });
+    }
     if open {
         let screen = ui.ctx().content_rect();
         let modal = egui::Modal::new(sheet_id.with("sheet")).show(ui.ctx(), |ui| {
