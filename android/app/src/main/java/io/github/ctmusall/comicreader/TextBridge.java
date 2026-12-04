@@ -1,6 +1,8 @@
 package io.github.ctmusall.comicreader;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.text.Editable;
 import android.text.InputType;
@@ -50,8 +52,22 @@ public final class TextBridge {
         }
     }
 
-    /** Focus the hidden field holding this text and selection, and raise the keyboard. */
-    public static void show(Activity a, String t, int s, int e) {
+    /** The clipboard's text, or null. */
+    public static String clip(Activity a) {
+        ClipboardManager cm = (ClipboardManager) a.getSystemService(Context.CLIPBOARD_SERVICE);
+        ClipData c = cm.getPrimaryClip();
+        if (c == null || c.getItemCount() == 0) return null;
+        CharSequence t = c.getItemAt(0).coerceToText(a);
+        return t == null ? null : t.toString();
+    }
+
+    public static void setClip(Activity a, String t) {
+        ClipboardManager cm = (ClipboardManager) a.getSystemService(Context.CLIPBOARD_SERVICE);
+        cm.setPrimaryClip(ClipData.newPlainText("Panel Peeper", t));
+    }
+
+    /** Focus the hidden field holding this text and selection, and raise the keyboard (in password mode for one). */
+    public static void show(Activity a, String t, int s, int e, boolean password) {
         a.runOnUiThread(() -> {
             if (field == null) {
                 field = new Field(a);
@@ -69,10 +85,12 @@ public final class TextBridge {
                     }
                     return true;
                 });
-                field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT);
                 field.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN);
                 a.addContentView(field, new ViewGroup.LayoutParams(1, 1));
             }
+            field.setInputType(password
+                ? InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
+                : InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT);
             set(t, s, e);
             field.setFocusableInTouchMode(true);
             field.requestFocus();

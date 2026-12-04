@@ -488,17 +488,118 @@ pub fn empty_state(ui: &mut egui::Ui, heading: &str, line: &str, buttons: &[&str
     out
 }
 
-/// Call after adding a text field: while it has focus, its text is handed to the Android keyboard bridge
-/// (`android::end_frame`), which egui does not report on focus. Password fields skip it and get raw key input.
+/// Call after adding a text field. Android: while it has focus its text goes to the keyboard bridge
+/// (`android::end_frame`; egui does not report it on focus), and a long press opens [`text_menu`].
 pub fn typed(r: &egui::Response, text: &str) {
-    if cfg!(target_os = "android") && r.has_focus() {
-        r.ctx.data_mut(|d| d.insert_temp(typed_id(), (r.id, text.to_string())));
+    typed_as(r, text, false);
+}
+
+/// [`typed`] for a password field: the keyboard switches to password mode and the menu offers no Copy or Cut.
+pub fn secret(r: &egui::Response, text: &str) {
+    typed_as(r, text, true);
+}
+
+fn typed_as(r: &egui::Response, text: &str, password: bool) {
+    if !cfg!(target_os = "android") {
+        return;
+    }
+    if r.long_touched() {
+        r.request_focus();
+        r.ctx.data_mut(|d| d.insert_temp(menu_id(), r.id));
+    }
+    if r.has_focus() {
+        r.ctx.data_mut(|d| d.insert_temp(typed_id(), Typed { id: r.id, text: text.to_string(), password }));
+    }
+    text_menu(r, text, password);
+}
+
+/// The focused field as [`typed`] reported it this frame (read by the Android keyboard bridge).
+#[derive(Clone)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub struct Typed {
+    pub id: egui::Id,
+    pub text: String,
+    pub password: bool,
+}
+
+/// Where [`typed`] leaves the focused field's [`Typed`] for this frame.
+pub fn typed_id() -> egui::Id {
+    egui::Id::NULL.with("typed_text")
+}
+
+pub fn menu_id() -> egui::Id {
+    egui::Id::NULL.with("text_menu")
+}
+
+/// What the long-press menu asked for: applied to the field at the start of the next frame (`android::sync_keyboard`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MenuAction {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+/// Paste the clipboard into the field `id` (focus it first): the Android clipboard there, the system one elsewhere.
+pub fn paste_into(ctx: &egui::Context, id: egui::Id) {
+    if cfg!(target_os = "android") {
+        ctx.data_mut(|d| d.insert_temp(menu_action_id(), (id, MenuAction::Paste)));
+        ctx.request_repaint();
+    } else {
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
     }
 }
 
-/// Where [`typed`] leaves the focused field's (id, text) for this frame.
-pub fn typed_id() -> egui::Id {
-    egui::Id::NULL.with("typed_text")
+/// Where [`text_menu`] leaves (field id, action) for the next frame.
+pub fn menu_action_id() -> egui::Id {
+    egui::Id::NULL.with("text_menu_action")
+}
+
+/// The long-press menu above a text field: Cut, Copy, Paste, Select all, as Android's own fields offer.
+fn text_menu(r: &egui::Response, text: &str, password: bool) {
+    let ctx = &r.ctx;
+    if ctx.data(|d| d.get_temp::<egui::Id>(menu_id())) != Some(r.id) {
+        return;
+    }
+    let selected = egui::TextEdit::load_state(ctx, r.id).and_then(|s| s.cursor.char_range()).is_some_and(|c| !c.is_empty());
+    let mut picked = None;
+    let area = egui::Area::new(r.id.with("menu"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(r.rect.left_top() - vec2(0.0, 6.0))
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (action, label, show) in [
+                        (MenuAction::Cut, "Cut", selected && !password),
+                        (MenuAction::Copy, "Copy", selected && !password),
+                        (MenuAction::Paste, "Paste", true),
+                        (MenuAction::SelectAll, "Select all", !text.is_empty()),
+                    ] {
+                        if show && ui.button(label).clicked() {
+                            picked = Some(action);
+                        }
+                    }
+                });
+            });
+        });
+    // A tap anywhere else closes it (the long press that opened it does not count).
+    let away = ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() && !r.contains_pointer();
+    // Select all keeps it open for Copy or Cut, as on Android.
+    // Focus gone some other way (Done, Back, another field): close.
+    let lost = !r.has_focus() && !area.response.contains_pointer() && !r.long_touched();
+    if picked.is_some_and(|a| a != MenuAction::SelectAll) || away || lost {
+        ctx.data_mut(|d| d.remove::<egui::Id>(menu_id()));
+    }
+    // egui drops a field's focus on a tap outside it, the menu included: not while the menu is open.
+    let open = ctx.data(|d| d.get_temp::<egui::Id>(menu_id())).is_some();
+    ctx.options_mut(|o| {
+        o.input_options.surrender_focus_on = if open { egui::SurrenderFocusOn::Never } else { egui::SurrenderFocusOn::Clicks };
+    });
+    if let Some(a) = picked {
+        ctx.data_mut(|d| d.insert_temp(menu_action_id(), (r.id, a)));
+        ctx.request_repaint();
+    }
 }
 
 /// `old` turned into `new`: the char range of `old` that changed and what replaced it, keeping the longest common

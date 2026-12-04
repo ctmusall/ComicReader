@@ -67,6 +67,33 @@ pub fn sync_keyboard(ctx: &egui::Context) {
         close(b);
         return;
     }
+    // The long-press menu's choice, from the last frame.
+    let action = ctx.data_mut(|d| {
+        let a = d.get_temp::<(egui::Id, crate::widgets::MenuAction)>(crate::widgets::menu_action_id());
+        d.remove::<(egui::Id, crate::widgets::MenuAction)>(crate::widgets::menu_action_id());
+        a
+    });
+    if let Some((id, a)) = action
+        && ctx.memory(|m| m.has_focus(id))
+    {
+        use crate::widgets::MenuAction;
+        let ev = match a {
+            MenuAction::Cut => Some(egui::Event::Cut),
+            MenuAction::Copy => Some(egui::Event::Copy),
+            MenuAction::Paste => clipboard().filter(|t| !t.is_empty()).map(egui::Event::Paste),
+            MenuAction::SelectAll => {
+                if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+                    use egui::text::{CCursor, CCursorRange};
+                    state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(b.mirror.0.chars().count()))));
+                    state.store(ctx, id);
+                }
+                None
+            }
+        };
+        if let Some(ev) = ev {
+            ctx.input_mut(|i| i.events.push(ev));
+        }
+    }
     let (Some(id), true) = (ctx.memory(|m| m.focused()), b.shown) else { return };
     if b.focus != Some(id) {
         return;
@@ -126,6 +153,26 @@ fn close(b: &mut Bridge) {
 /// keyboard covers it), closing and reopening the keyboard each time.
 pub fn end_frame(ctx: &egui::Context) {
     ctx.output_mut(|o| o.ime = None);
+    // No field focused (navigated away with its menu open): drop the menu and egui's usual focus rule.
+    if ctx.memory(|m| m.focused()).is_none() {
+        ctx.data_mut(|d| d.remove::<egui::Id>(crate::widgets::menu_id()));
+        ctx.options_mut(|o| o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Clicks);
+    }
+    // egui's Copy and Cut (menu or hardware keys) go to the Android clipboard; the integration has none here.
+    let copied: Vec<String> = ctx.output_mut(|o| {
+        let mut out = Vec::new();
+        o.commands.retain(|c| match c {
+            egui::OutputCommand::CopyText(t) => {
+                out.push(t.clone());
+                false
+            }
+            _ => true,
+        });
+        out
+    });
+    if let Some(t) = copied.last() {
+        set_clipboard(t);
+    }
     let mut guard = BRIDGE.lock().unwrap();
     let b = guard.get_or_insert_with(Bridge::default);
     let focus = ctx.memory(|m| m.focused()).filter(|_| ctx.egui_wants_keyboard_input());
@@ -142,13 +189,13 @@ pub fn end_frame(ctx: &egui::Context) {
     if b.raw {
         return;
     }
-    // The field reports its text through `widgets::typed`; one that doesn't (a password) gets raw key input as before.
+    // The field reports its text through `widgets::typed`; one that doesn't gets raw key input as before.
     let typed = ctx.data_mut(|d| {
-        let t = d.get_temp::<(egui::Id, String)>(crate::widgets::typed_id());
-        d.remove::<(egui::Id, String)>(crate::widgets::typed_id());
+        let t = d.get_temp::<crate::widgets::Typed>(crate::widgets::typed_id());
+        d.remove::<crate::widgets::Typed>(crate::widgets::typed_id());
         t
     });
-    let Some(text) = typed.filter(|t| t.0 == id).map(|t| t.1) else {
+    let Some(crate::widgets::Typed { text, password, .. }) = typed.filter(|t| t.id == id) else {
         // A field focused this frame reports from the next one on.
         b.missed += 1;
         if b.missed < 2 {
@@ -177,11 +224,15 @@ pub fn end_frame(ctx: &egui::Context) {
     if b.shown && b.mirror == (text.clone(), s, e) {
         return;
     }
-    let method = if b.shown { "update" } else { "show" };
     let r = bridge_call(|env, class, activity| {
         let t = env.new_string(&text)?;
-        env.call_static_method(class, method, "(Landroid/app/Activity;Ljava/lang/String;II)V", &[activity.into(), (&t).into(), (s as i32).into(), (e as i32).into()])
-            .map(|_| ())
+        let args = [activity.into(), (&t).into(), (s as i32).into(), (e as i32).into()];
+        if b.shown {
+            env.call_static_method(class, "update", "(Landroid/app/Activity;Ljava/lang/String;II)V", &args)
+        } else {
+            env.call_static_method(class, "show", "(Landroid/app/Activity;Ljava/lang/String;IIZ)V", &[args[0], args[1], args[2], args[3], password.into()])
+        }
+        .map(|_| ())
     });
     match r {
         Ok(()) => {
@@ -189,6 +240,29 @@ pub fn end_frame(ctx: &egui::Context) {
             b.mirror = (text, s, e);
         }
         Err(err) => log::warn!("text bridge: {err}"),
+    }
+}
+
+/// The Android clipboard's text, if any.
+fn clipboard() -> Option<String> {
+    bridge_call(|env, class, activity| {
+        let s = env.call_static_method(class, "clip", "(Landroid/app/Activity;)Ljava/lang/String;", &[activity.into()])?.l()?;
+        if s.is_null() {
+            return Ok(None);
+        }
+        let s = jni::objects::JString::from(s);
+        Ok(Some(String::from(env.get_string(&s)?)))
+    })
+    .ok()
+    .flatten()
+}
+
+fn set_clipboard(text: &str) {
+    if let Err(e) = bridge_call(|env, class, activity| {
+        let t = env.new_string(text)?;
+        env.call_static_method(class, "setClip", "(Landroid/app/Activity;Ljava/lang/String;)V", &[activity.into(), (&t).into()]).map(|_| ())
+    }) {
+        log::warn!("clipboard: {e}");
     }
 }
 

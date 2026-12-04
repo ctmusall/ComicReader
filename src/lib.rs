@@ -842,7 +842,8 @@ impl App {
                 crate::widgets::typed(&r, &self.remote_form[1]);
                 ui.end_row();
                 ui.label("Password");
-                ui.add(egui::TextEdit::singleline(&mut self.remote_form[2]).password(true).desired_width(w));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.remote_form[2]).password(true).desired_width(w));
+                crate::widgets::secret(&r, &self.remote_form[2]);
                 ui.end_row();
                 ui.label("");
                 add |= ui.add_enabled(!self.remote_form[0].trim().is_empty(), egui::Button::new("Add and scan")).clicked();
@@ -1407,6 +1408,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             let r = ui.add(egui::TextEdit::singleline(&mut self.metron_token).password(true).desired_width(ui.available_width().min(320.0)));
+                            crate::widgets::secret(&r, &self.metron_token);
                             if r.changed() {
                                 self.db.set_setting("metron_token", self.metron_token.trim());
                                 sources::metron_src::set_token(&self.metron_token);
@@ -1415,7 +1417,7 @@ impl App {
                             if ui.button("Paste").clicked() {
                                 self.metron_token.clear();
                                 r.request_focus();
-                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                                crate::widgets::paste_into(ui.ctx(), r.id);
                             }
                             if !self.metron_token.is_empty() && ui.button("Clear").clicked() {
                                 self.metron_token.clear();
