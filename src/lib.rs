@@ -17,6 +17,7 @@ mod sortbar;
 mod sources;
 mod status;
 mod theme;
+mod update;
 mod widgets;
 
 use db::{Comic, Db, SeriesMeta};
@@ -72,8 +73,8 @@ fn status_toast(ctx: &egui::Context, status: &str) {
     let lift = if compact(ctx) { 88.0 } else { 24.0 };
     egui::Area::new(id).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -lift)).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
-            ui.set_max_width(480.0);
-            ui.label(status);
+            ui.set_max_width((ctx.content_rect().width() - 32.0).min(480.0));
+            ui.add(egui::Label::new(status).wrap());
         });
     });
 }
@@ -137,6 +138,12 @@ fn android_data_dir() -> Option<PathBuf> {
 #[cfg(not(target_os = "android"))]
 fn android_data_dir() -> Option<PathBuf> {
     None
+}
+
+/// Android: the database copy kept in the library folder, which outlives the app (see `App::restore_backup`).
+#[cfg(target_os = "android")]
+fn backup_path() -> PathBuf {
+    default_library_dir().join(".panelpeeper/library.db")
 }
 
 /// iOS: the app's Documents folder, which the Files app shows under "On My iPhone > Panel Peeper".
@@ -213,6 +220,12 @@ enum Msg {
     RemoteProgress(i64, u64, u64),
     /// A network comic copied and scanned: (comic id, downloaded for offline? else cached for reading, scan).
     RemoteDone(i64, bool, Result<ImportItem, String>),
+    /// The release check: the latest version and, if newer, its APK URL; whether the user asked for it.
+    UpdateChecked(Result<(String, Option<String>), String>, bool),
+    /// The update download downloading: (bytes done, total).
+    UpdateProgress(u64, u64),
+    /// The update download downloaded, ready to install.
+    UpdateReady(Result<PathBuf, String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -307,6 +320,19 @@ pub struct App {
     nav_collapsed: bool,
     /// Android: a download needs "All files access"; ask for it.
     need_storage: bool,
+    /// A newer release (version, download URL), and whether it is downloading.
+    update: Option<(String, String)>,
+    updating: bool,
+    /// Reads the releases of the private GitHub repository.
+    github_token: String,
+    /// What the last "Check for updates" found, shown under the button.
+    update_note: String,
+    /// Android: when to next look for "All files access" to restore a backup (see `App::restore_backup`), and the
+    /// database's change count at the last backup.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    backup_next: f64,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    backed_up: i64,
     app_icon: Option<TextureHandle>,
 
     // library view
@@ -346,7 +372,12 @@ pub struct App {
 impl App {
     fn new(ctx: &egui::Context, open: Option<PathBuf>) -> App {
         let db_path = app_dir().join("library.db");
+        let fresh = !db_path.exists();
         let db = Db::open(&db_path).unwrap_or_else(|e| panic!("cannot open {}: {e}", db_path.display()));
+        if fresh && cfg!(target_os = "android") {
+            // A new install: look for a backup of the library before making any (see `App::backup`).
+            db.set_setting("backup", "restore");
+        }
         let (tx, rx) = channel();
         let lib_dir = db.setting("library_dir").map(PathBuf::from).unwrap_or_else(default_library_dir);
         let touch_mode = match db.setting("touch_mode").as_deref() {
@@ -382,6 +413,12 @@ impl App {
             fullscreen: false,
             nav_collapsed: false,
             need_storage: false,
+            update: None,
+            updating: false,
+            github_token: String::new(),
+            update_note: String::new(),
+            backup_next: 0.0,
+            backed_up: -1,
             app_icon: None,
             covers: HashMap::new(),
             lib: Default::default(),
@@ -428,7 +465,22 @@ impl App {
             app.restore_state(ctx);
         }
         app.background_scan(ctx);
+        // A finished update's download.
+        let _ = std::fs::remove_file(app_dir().join(update::ASSET));
+        app.github_token = app.db.setting("github_token").unwrap_or_default();
+        if !cfg!(target_os = "ios") && !app.github_token.is_empty() {
+            app.check_update(ctx, false);
+        }
         app
+    }
+
+    /// Looks for a newer release in the background; `manual` also reports "up to date" and errors.
+    fn check_update(&self, ctx: &egui::Context, manual: bool) {
+        let (tx, ctx, token) = (self.tx.clone(), ctx.clone(), self.github_token.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::UpdateChecked(update::check(&token), manual));
+            ctx.request_repaint();
+        });
     }
 
     /// "view|comic id" of what's on screen; the comic is kept open behind other views ("Resume reading").
@@ -486,6 +538,39 @@ impl App {
         }
         self.matcher = status::Matcher::build(&self.comics, &self.db.marked_issues());
         self.comics_dirty = false;
+    }
+
+    /// Android: keeps a copy of the database in the library folder, which outlives the app, and restores it into a new
+    /// install, so reinstalling keeps the library, read progress and where you were. A new install restores once "All
+    /// files access" is on (checked every second until then).
+    #[cfg(target_os = "android")]
+    fn restore_backup(&mut self, ctx: &egui::Context) {
+        if self.db.setting("backup").as_deref() != Some("restore") {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        if now < self.backup_next {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            return;
+        }
+        self.backup_next = now + 1.0;
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        if !android::has_storage_access() {
+            return;
+        }
+        self.db.set_setting("backup", "on");
+        let path = backup_path();
+        if !path.exists() {
+            return;
+        }
+        match self.db.restore_from(&path) {
+            Ok(()) => {
+                self.db.set_setting("backup", "on");
+                *self = App::new(ctx, None);
+                self.status = "Restored your library from its backup".into();
+            }
+            Err(e) => self.status = format!("Couldn't restore your library backup: {e}"),
+        }
     }
 
     /// Right-to-left as last set for the comic's series, else for manga, else the default.
@@ -610,6 +695,38 @@ impl App {
                 }
                 Msg::RemoteListed(Ok(urls)) => self.import_paths(urls.into_iter().map(PathBuf::from).collect(), ctx),
                 Msg::RemoteListed(Err(e)) => self.status = e,
+                Msg::UpdateChecked(Ok((v, Some(url))), _) => {
+                    self.status = format!("Panel Peeper {v} is available: update in Settings");
+                    self.update_note = format!("Version {v} is available.");
+                    self.update = Some((v, url));
+                }
+                Msg::UpdateChecked(Ok((v, None)), manual) => {
+                    self.update_note = format!("Up to date: {v} is the latest release.");
+                    if manual {
+                        self.status = self.update_note.clone();
+                    }
+                }
+                Msg::UpdateChecked(Err(e), manual) => {
+                    #[cfg(target_os = "android")]
+                    log::warn!("update check: {e}");
+                    self.update_note = format!("Couldn't check for updates: {e}");
+                    if manual {
+                        self.status = self.update_note.clone();
+                    }
+                }
+                Msg::UpdateProgress(done, total) => {
+                    self.status = (done * 100).checked_div(total).map_or("Downloading update…".into(), |p| format!("Downloading update: {p}%"));
+                }
+                Msg::UpdateReady(r) => {
+                    self.updating = false;
+                    match r.and_then(|p| update::install(&p)) {
+                        // Android shows its own install screen; the desktop installers replace the app and restart it.
+                        Ok(true) if cfg!(target_os = "android") => self.status = String::new(),
+                        Ok(true) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                        Ok(false) => self.status = "Allow Panel Peeper to install apps, then tap Update again".into(),
+                        Err(e) => self.status = format!("Update failed: {e}"),
+                    }
+                }
                 Msg::BrowseDownload(url, res) => self.browse_download(url, res),
                 Msg::LocalListed(paths) => {
                     self.scanning = false;
@@ -1318,7 +1435,69 @@ impl App {
         });
     }
 
+    /// The GitHub token, "Check for updates", and installing a newer release.
+    #[cfg(not(target_os = "ios"))]
+    fn updates_card(&mut self, ui: &mut egui::Ui) {
+        sortbar::titled_card(ui, "Updates", |ui| {
+            ui.label(format!("This is Panel Peeper {}.", env!("CARGO_PKG_VERSION")));
+            if let Some((v, url)) = self.update.clone() {
+                if ui.add_enabled(!self.updating, egui::Button::new(format!("Update to {v}"))).clicked() {
+                    self.updating = true;
+                    let (tx, ctx, token) = (self.tx.clone(), ui.ctx().clone(), self.github_token.clone());
+                    let path = app_dir().join(update::ASSET);
+                    std::thread::spawn(move || {
+                        let mut shown = u64::MAX;
+                        let r = update::download(&url, &token, &path, |d, t| {
+                            // Once per percent (per MB when the size is unknown).
+                            let step = (d * 100).checked_div(t).unwrap_or(d >> 20);
+                            if std::mem::replace(&mut shown, step) != step {
+                                let _ = tx.send(Msg::UpdateProgress(d, t));
+                                ctx.request_repaint();
+                            }
+                        });
+                        let _ = tx.send(Msg::UpdateReady(r.map(|()| path)));
+                        ctx.request_repaint();
+                    });
+                }
+            } else if ui.add_enabled(!self.github_token.is_empty(), egui::Button::new("Check for updates")).clicked() {
+                self.update_note = "Checking…".into();
+                self.check_update(ui.ctx(), true);
+            }
+            if !self.update_note.is_empty() {
+                ui.add(egui::Label::new(&self.update_note).wrap());
+            }
+            ui.add_space(6.0);
+            ui.label("GitHub token");
+            ui.horizontal_wrapped(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut self.github_token).password(true).desired_width(ui.available_width().min(320.0)));
+                crate::widgets::secret(&r, &self.github_token);
+                if r.changed() {
+                    self.db.set_setting("github_token", self.github_token.trim());
+                }
+                // For touch (no Ctrl+V): replace the field with the clipboard contents.
+                if ui.button("Paste").clicked() {
+                    self.github_token.clear();
+                    r.request_focus();
+                    crate::widgets::paste_into(ui.ctx(), r.id);
+                }
+                if !self.github_token.is_empty() && ui.button("Clear").clicked() {
+                    self.github_token.clear();
+                    self.db.set_setting("github_token", "");
+                }
+                if ui.button("Get a token").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(update::TOKEN_URL));
+                }
+            });
+            ui.weak(update::TOKEN_HELP);
+        });
+    }
+
     fn settings_contents(&mut self, ui: &mut egui::Ui) {
+        #[cfg(not(target_os = "ios"))]
+        {
+            self.updates_card(ui);
+            ui.add_space(10.0);
+        }
         {
             sortbar::titled_card(ui, "Library", |ui| {
                 sortbar::form(ui, "set_library", |ui| {
@@ -1469,12 +1648,27 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// eframe calls this every 30 seconds and when Android suspends the app (backgrounded, or the update screen).
+    #[cfg(target_os = "android")]
+    fn save(&mut self, _: &mut dyn eframe::Storage) {
+        let changes = self.db.change_count();
+        if changes == self.backed_up || self.db.setting("backup").as_deref() == Some("restore") || !android::has_storage_access() {
+            return;
+        }
+        match self.db.backup_to(&backup_path()) {
+            Ok(()) => self.backed_up = changes,
+            Err(e) => log::warn!("library backup: {e}"),
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_messages(&ctx);
         self.apply_touch_style(&ctx);
         #[cfg(target_os = "android")]
         android::sync_keyboard(&ctx);
+        #[cfg(target_os = "android")]
+        self.restore_backup(&ctx);
         // Back with a menu or sheet open closes just that, not the page underneath.
         let popup = egui::Popup::is_any_open(&ctx);
         if (popup || ctx.memory(|m| m.top_modal_layer().is_some())) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)) {

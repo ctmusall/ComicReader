@@ -58,11 +58,26 @@ static BRIDGE: std::sync::Mutex<Option<Bridge>> = std::sync::Mutex::new(None);
 /// the keyboard back.
 pub fn sync_keyboard(ctx: &egui::Context) {
     static UP: AtomicBool = AtomicBool::new(false);
+    static AWAY: AtomicBool = AtomicBool::new(false);
     let mut guard = BRIDGE.lock().unwrap();
     let b = guard.get_or_insert_with(Bridge::default);
     // Taller than any navigation bar: the keyboard is up.
     let up = insets()[3] / ctx.pixels_per_point() > 150.0;
-    if UP.swap(up, Ordering::Relaxed) && !up && (b.shown || b.raw) {
+    let was_up = UP.swap(up, Ordering::Relaxed);
+    // A system window has focus (the keyboard picker from a long-pressed space bar): the keyboard hides for it, but
+    // closing the field here would dismiss the picker. On return, raise the keyboard again (maybe a new one).
+    let away = ctx.input(|i| i.viewport().focused) == Some(false);
+    if away {
+        AWAY.store(true, Ordering::Relaxed);
+        return;
+    }
+    if AWAY.swap(false, Ordering::Relaxed) {
+        if !up && b.shown {
+            b.shown = false;
+        }
+        return;
+    }
+    if was_up && !up && (b.shown || b.raw) {
         ctx.memory_mut(|m| m.stop_text_input());
         close(b);
         return;
@@ -269,11 +284,24 @@ fn set_clipboard(text: &str) {
 /// Runs `f` with `TextBridge`, loaded through the app's class loader (FindClass from a native thread sees only system
 /// classes).
 fn bridge_call<T>(f: impl FnOnce(&mut JNIEnv, &jni::objects::JClass, &JObject) -> jni::errors::Result<T>) -> Result<T, String> {
+    class_call("TextBridge", f)
+}
+
+/// Runs `f` with one of the app's own Java classes, by simple name.
+fn class_call<T>(class: &str, f: impl FnOnce(&mut JNIEnv, &jni::objects::JClass, &JObject) -> jni::errors::Result<T>) -> Result<T, String> {
     with_activity(|env, activity| {
         let loader = env.call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
-        let name = env.new_string("io.github.ctmusall.comicreader.TextBridge")?;
+        let name = env.new_string(format!("io.github.ctmusall.comicreader.{class}"))?;
         let class = env.call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[(&name).into()])?.l()?;
         f(env, &jni::objects::JClass::from(class), activity)
+    })
+}
+
+/// Hands a downloaded APK to Android's installer (`Updater.java`). Ok(false): the user was sent to allow installs first.
+pub fn install_apk(path: &std::path::Path) -> Result<bool, String> {
+    class_call("Updater", |env, class, activity| {
+        let p = env.new_string(path.to_string_lossy())?;
+        env.call_static_method(class, "install", "(Landroid/app/Activity;Ljava/lang/String;)Z", &[activity.into(), (&p).into()])?.z()
     })
 }
 

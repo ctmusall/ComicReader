@@ -219,8 +219,9 @@ impl Db {
     }
 
     fn init(conn: Connection) -> rusqlite::Result<Db> {
-        // busy_timeout: the downloader thread writes through its own connection.
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+        // busy_timeout: the downloader thread writes through its own connection. secure_delete: a cleared token or
+        // password is overwritten, not left in free pages (and in the library backup, see `backup_to`).
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA secure_delete=ON;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
             let tx = conn.unchecked_transaction()?;
@@ -229,6 +230,33 @@ impl Db {
             tx.commit()?;
         }
         Ok(Db(conn))
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    /// Changes so far by this connection plus commits by others (the downloader's): unchanged means nothing to back up.
+    pub fn change_count(&self) -> i64 {
+        let others: i64 = self.0.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap_or(0);
+        self.0.total_changes() as i64 + others
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    /// Copies the whole database to `path` (written beside it, then renamed, so a copy is never half written).
+    pub fn backup_to(&self, path: &Path) -> Result<(), String> {
+        let tmp = path.with_extension("tmp");
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        self.0.backup(rusqlite::MAIN_DB, &tmp, None::<fn(rusqlite::backup::Progress)>).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    /// Replaces the database's contents with the copy at `path`, then brings its schema up to date.
+    pub fn restore_from(&mut self, path: &Path) -> Result<(), String> {
+        self.0.restore(rusqlite::MAIN_DB, path, None::<fn(rusqlite::backup::Progress)>).map_err(|e| e.to_string())?;
+        let conn = std::mem::replace(&mut self.0, Connection::open_in_memory().map_err(|e| e.to_string())?);
+        *self = Self::init(conn).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn setting(&self, key: &str) -> Option<String> {
@@ -553,6 +581,26 @@ mod tests {
         assert_eq!((c.series.as_str(), c.metron_issue_id, c.series_metron_id), ("Saga", None, None));
         let v: i64 = db.0.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn backup_restores_progress_into_a_fresh_database() {
+        let dir = std::env::temp_dir().join(format!("panelpeeper_backup_{}", std::process::id()));
+        let backup = dir.join("library.db");
+        let db = Db::memory().unwrap();
+        db.0.execute_batch("INSERT INTO comics(title, path, added) VALUES ('Saga #1', 'C:/saga1.cbz', 0);").unwrap();
+        let id = db.comics().unwrap()[0].id;
+        db.set_progress(id, 7, false);
+        db.set_setting("last_state", "Reader|1");
+        db.backup_to(&backup).unwrap();
+        db.set_progress(id, 9, false);
+        db.backup_to(&backup).unwrap(); // over an earlier copy
+
+        let mut fresh = Db::memory().unwrap();
+        fresh.restore_from(&backup).unwrap();
+        assert_eq!(fresh.comics().unwrap()[0].last_page, 9);
+        assert_eq!(fresh.setting("last_state").as_deref(), Some("Reader|1"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
