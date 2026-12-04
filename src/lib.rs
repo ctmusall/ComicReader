@@ -514,6 +514,12 @@ impl App {
                 }
                 self.reader = Some(r);
                 self.view = View::Reader;
+                if self.db.setting("reader_hint_shown").is_none() {
+                    self.db.set_setting("reader_hint_shown", "true");
+                    if let Some(r) = &mut self.reader {
+                        r.hint = true;
+                    }
+                }
             }
             Err(e) => self.status = format!("Cannot open {}: {e}", c.display_title()),
         }
@@ -1205,6 +1211,95 @@ impl App {
         }
     }
 
+    /// Over the last page when the reader tries to go on: Mark read, the next issue with its state, Back to series.
+    fn end_card(&mut self, ctx: &egui::Context, id: i64) {
+        use widgets::Next;
+        let Some(c) = self.comics.iter().find(|c| c.id == id).cloned() else { return };
+        let next = library::adjacent_issues(&self.comics, id).1.map(|i| self.comics[i].clone());
+        // Not in the library: the tracker's next issue, when the series is linked.
+        let tracker_next = match (&next, c.series_metron_id) {
+            (None, Some(sid)) if !c.number.is_empty() => self
+                .db
+                .series_issues(sid)
+                .into_iter()
+                .filter(|is| formats::natural_cmp(&is.number, &c.number).is_gt())
+                .min_by(|a, b| formats::natural_cmp(&a.number, &b.number)),
+            _ => None,
+        };
+        let tracker_st = tracker_next.as_ref().map(|is| self.tracker_status(is));
+        enum Act {
+            Read(bool),
+            Open(i64),
+            Download(metron::MIssue),
+            Cancel(i64),
+            Series,
+        }
+        let mut act = None;
+        let width = (ctx.content_rect().width() - 48.0).min(420.0);
+        let modal = egui::Modal::new(egui::Id::unique("end_of_issue")).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.label(egui::RichText::new(c.display_title()).strong().size(theme::TITLE));
+            ui.label(egui::RichText::new("End of this issue").color(theme::WEAK));
+            ui.add_space(8.0);
+            let read = ui.add(egui::Button::selectable(c.read, if c.read { "Read ✔" } else { "Mark read" }));
+            if read.on_hover_text(if c.read { "Mark unread" } else { "Mark this issue read" }).clicked() {
+                act = Some(Act::Read(!c.read));
+            }
+            ui.add_space(4.0);
+            if let Some(n) = &next {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Next: {}", n.display_title()));
+                    let file = if n.streamed() { status::FileStatus::OnNetwork } else { status::FileStatus::OnDevice };
+                    if widgets::state_pill(ui, &file, status::read_status(n), None).is_some() {
+                        act = Some(Act::Open(n.id));
+                    }
+                });
+            } else if let (Some(is), Some(st)) = (&tracker_next, &tracker_st) {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Next: {} #{}", is.series_name, is.number));
+                    match widgets::state_pill(ui, &st.file, st.read, None) {
+                        Some(Next::Read) => act = st.comic.map(Act::Open),
+                        Some(Next::Download | Next::Retry) => act = Some(Act::Download(is.clone())),
+                        Some(Next::Cancel) => act = Some(Act::Cancel(is.id)),
+                        Some(Next::Want) => {}
+                        None => {
+                            ui.label(egui::RichText::new(st.file.label()).color(st.file.color()));
+                        }
+                    }
+                });
+            }
+            ui.add_space(8.0);
+            ui.vertical_centered_justified(|ui| {
+                if ui.button(if c.series_id.is_some() { "Back to series" } else { "Back to library" }).clicked() {
+                    act = Some(Act::Series);
+                }
+            });
+        });
+        // Tap outside, Escape or Back; Mark read and downloads keep the card up.
+        if modal.should_close()
+            && let Some(r) = &mut self.reader
+        {
+            r.end = false;
+        }
+        match act {
+            Some(Act::Read(read)) => {
+                self.db.set_read(id, read);
+                if let Some(c) = self.comics.iter_mut().find(|c| c.id == id) {
+                    c.read = read;
+                }
+                self.comics_dirty = true;
+            }
+            Some(Act::Open(other)) => self.open_comic(ctx, other),
+            Some(Act::Download(is)) => self.find_and_download(ctx, is, false),
+            Some(Act::Cancel(issue)) => self.cancel_issue(issue),
+            Some(Act::Series) => {
+                self.reader = None;
+                self.go_to(c.series_id.map_or(View::Library, View::LibrarySeries));
+            }
+            None => {}
+        }
+    }
+
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("settings_top").frame(sortbar::toolbar_frame(ui)).show(ui, |ui| {
             sortbar::app_bar(ui, "settings_top", Default::default(), |ui, part| if part == sortbar::Part::Title { sortbar::title(ui, "Settings") });
@@ -1261,6 +1356,29 @@ impl App {
             ui.add_space(10.0);
             self.remote_folders_ui(ui);
             ui.add_space(10.0);
+            sortbar::titled_card(ui, "Reader", |ui| {
+                let before = self.reader_settings.encode();
+                reader::options_ui(ui, &mut self.reader_settings, None);
+                let s = self.reader_settings;
+                if before != s.encode() {
+                    self.db.set_setting("reader", &s.encode());
+                    // The comic left open ("Resume reading") picks the change up too, keeping its reading direction.
+                    if let Some(r) = &mut self.reader {
+                        r.settings = reader::ReaderSettings { rtl: r.settings.rtl, ..s };
+                    }
+                }
+                ui.add_space(4.0);
+                sortbar::form(ui, "set_reader", |ui| {
+                    ui.label("PDF support");
+                    if formats::pdfium_available() {
+                        ui.label(format!("{} found", formats::PDFIUM_LIB));
+                    } else {
+                        ui.label(format!("{0} not found. Put {0} (from github.com/bblanchon/pdfium-binaries) next to the Panel Peeper executable.", formats::PDFIUM_LIB));
+                    }
+                    ui.end_row();
+                });
+            });
+            ui.add_space(10.0);
             sortbar::titled_card(ui, "Display", |ui| {
                 sortbar::form(ui, "set_display", |ui| {
                     ui.label("Touch mode");
@@ -1278,64 +1396,7 @@ impl App {
                 });
             });
             ui.add_space(10.0);
-            sortbar::titled_card(ui, "Reader", |ui| {
-                sortbar::form(ui, "set_reader", |ui| {
-                    ui.label("Reader defaults");
-                    // One row per option group: a single wrapped strip overlapped the next grid row when it wrapped.
-                    ui.vertical(|ui| {
-                        use reader::{Anim, Mode};
-                        let before = self.reader_settings.encode();
-                        let s = &mut self.reader_settings;
-                        let row = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
-                            ui.horizontal_wrapped(|ui| add(ui));
-                        };
-                        row(ui, &mut |ui| {
-                            ui.selectable_value(&mut s.mode, Mode::Single, "Single");
-                            ui.selectable_value(&mut s.mode, Mode::Dual, "Dual");
-                            ui.selectable_value(&mut s.mode, Mode::DualCover, "Dual + cover");
-                        });
-                        row(ui, &mut |ui| {
-                            ui.checkbox(&mut s.rtl, "Right-to-left");
-                            ui.checkbox(&mut s.shadow, "Spine shadow");
-                        });
-                        row(ui, &mut |ui| {
-                            ui.selectable_value(&mut s.anim, Anim::Curl, "Curl");
-                            ui.selectable_value(&mut s.anim, Anim::Slide, "Slide");
-                            ui.selectable_value(&mut s.anim, Anim::None, "No animation");
-                        });
-                        row(ui, &mut |ui| {
-                            ui.label("Light:");
-                            ui.selectable_value(&mut s.ambience, reader::Ambience::Off, "Off");
-                            ui.selectable_value(&mut s.ambience, reader::Ambience::Beach, "Beach");
-                            ui.selectable_value(&mut s.ambience, reader::Ambience::Meadow, "Meadow");
-                            ui.selectable_value(&mut s.ambience, reader::Ambience::Woods, "Woods");
-                        });
-                        ui.checkbox(&mut s.sound, "Ambient sound");
-                        ui.checkbox(&mut s.panels, "Panel by panel");
-                        if before != s.encode() {
-                            self.db.set_setting("reader", &s.encode());
-                            // The comic left open ("Resume reading") picks the change up too, keeping its reading direction.
-                            if let Some(r) = &mut self.reader {
-                                r.settings = reader::ReaderSettings {
-                                    rtl: r.settings.rtl,
-                                    ..*s
-                                };
-                            }
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("PDF support");
-                    if formats::pdfium_available() {
-                        ui.label(format!("{} found", formats::PDFIUM_LIB));
-                    } else {
-                        ui.label(format!("{0} not found. Put {0} (from github.com/bblanchon/pdfium-binaries) next to the Panel Peeper executable.", formats::PDFIUM_LIB));
-                    }
-                    ui.end_row();
-                });
-            });
-            ui.add_space(10.0);
-            sortbar::titled_card(ui, "Tracking", |ui| {
+            sortbar::titled_card(ui, "Pulls and tracking", |ui| {
                 sortbar::form(ui, "set_tracking", |ui| {
                     ui.label("Metron API token");
                     ui.vertical(|ui| {
@@ -1455,11 +1516,23 @@ impl eframe::App for App {
             }
         }
 
+        // What the Activity button in every app bar (and the reader's) shows: active count and their overall progress.
+        let active: Vec<f32> = self.downloads.iter().filter_map(|e| e.state.fraction()).collect();
+        let progress = if active.is_empty() { 0.0 } else { active.iter().sum::<f32>() / active.len() as f32 };
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("activity"), (active.len(), progress)));
+
         if self.view == View::Reader
-            && let Some(reader) = &mut self.reader
+            && let Some(id) = self.reader.as_ref().map(|r| r.comic_id)
         {
+            self.activity(ui);
+            let (prev, next) = library::adjacent_issues(&self.comics, id);
+            let issue = |i: Option<usize>| i.map(|i| (self.comics[i].id, format!("#{}", self.comics[i].number)));
+            let issues = [issue(prev), issue(next)];
+            let back = view_name(self.back_target());
+            let Some(reader) = &mut self.reader else { return };
+            (reader.issues, reader.back) = (issues, back);
             let events = egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| reader.ui(ui)).inner;
-            let id = reader.comic_id;
+            let end = reader.end;
             for ev in events {
                 match ev {
                     ReaderEvent::Progress { page, finished } => {
@@ -1490,7 +1563,11 @@ impl eframe::App for App {
                         self.reader = None;
                         self.go_back();
                     }
+                    ReaderEvent::Open(other) => self.open_comic(&ctx, other),
                 }
+            }
+            if end && self.reader.as_ref().is_some_and(|r| r.comic_id == id) {
+                self.end_card(&ctx, id);
             }
             return;
         }
@@ -1507,10 +1584,6 @@ impl eframe::App for App {
         }
 
         self.auto_tick(&ctx);
-        // What the Activity button in every app bar shows: active count and their overall progress.
-        let active: Vec<f32> = self.downloads.iter().filter_map(|e| e.state.fraction()).collect();
-        let progress = if active.is_empty() { 0.0 } else { active.iter().sum::<f32>() / active.len() as f32 };
-        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("activity"), (active.len(), progress)));
         self.nav(ui);
         self.activity(ui);
         status_toast(&ctx, &self.status);
@@ -1568,6 +1641,11 @@ impl App {
 
     /// Back key outside the reader: previous view, or (Android) leave the app from the library.
     fn go_back(&mut self) {
+        // Library › Lists with a list open: back to the list of lists.
+        if self.view == View::Library && self.lib.tab == library::LibTab::Lists && self.open_list().is_some() {
+            self.close_list();
+            return;
+        }
         while let Some(v) = self.history.pop() {
             if v != self.view && v != View::Reader {
                 self.view = v;

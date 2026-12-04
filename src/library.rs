@@ -166,6 +166,26 @@ fn next_up(comics: &[Comic]) -> Vec<usize> {
     out.into_iter().map(|(_, i)| i).collect()
 }
 
+/// The issues just before and after comic `id` in its series (indices into `comics`), by issue number as in Next up:
+/// the nearest other numbers, so missing issues are skipped.
+pub(crate) fn adjacent_issues(comics: &[Comic], id: i64) -> (Option<usize>, Option<usize>) {
+    use std::cmp::Ordering::{Greater, Less};
+    let nat = crate::formats::natural_cmp;
+    let Some(cur) = comics.iter().find(|c| c.id == id).filter(|c| c.series_id.is_some() && !c.number.is_empty()) else { return (None, None) };
+    let (mut prev, mut next): (Option<usize>, Option<usize>) = (None, None);
+    for (i, c) in comics.iter().enumerate() {
+        if c.series_id != cur.series_id || c.number.is_empty() {
+            continue;
+        }
+        match nat(&c.number, &cur.number) {
+            Less if prev.is_none_or(|p| nat(&c.number, &comics[p].number) == Greater) => prev = Some(i),
+            Greater if next.is_none_or(|n| nat(&c.number, &comics[n].number) == Less) => next = Some(i),
+            _ => {}
+        }
+    }
+    (prev, next)
+}
+
 #[derive(Default)]
 pub struct LibraryState {
     search: String,
@@ -1197,6 +1217,22 @@ mod tests {
         ];
         let ids: Vec<i64> = next_up(&comics).into_iter().map(|i| comics[i].id).collect();
         assert_eq!(ids, [7, 4], "series 3 read most recently; series 1 continues at #3, not #10");
+    }
+
+    #[test]
+    fn adjacent_issues_skip_gaps_and_stop_at_the_ends() {
+        let c = |id, series: Option<i64>, number: &str| Comic { id, series_id: series, number: number.into(), ..Default::default() };
+        let comics = vec![c(1, Some(1), "10"), c(2, Some(1), "2"), c(3, Some(1), "1"), c(4, Some(1), "4"), c(5, Some(2), "3"), c(6, Some(1), "002"), c(7, None, "3"), c(8, Some(1), "")];
+        let ids = |id| {
+            let (p, n) = adjacent_issues(&comics, id);
+            (p.map(|i| comics[i].id), n.map(|i| comics[i].id))
+        };
+        assert_eq!(ids(2), (Some(3), Some(4)), "#2: #1 before, #4 after (no #3 in this series), its duplicate skipped");
+        assert_eq!(ids(4), (Some(2), Some(1)), "#4 then #10, not #3 of another series");
+        assert_eq!(ids(3), (None, Some(2)), "first issue");
+        assert_eq!(ids(1), (Some(4), None), "last issue");
+        assert_eq!(ids(7), (None, None), "no series");
+        assert_eq!(ids(8), (None, None), "no number");
     }
 
     #[test]

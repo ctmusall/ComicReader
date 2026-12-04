@@ -95,11 +95,9 @@ pub fn scaled_card(ctx: &egui::Context, card: egui::Vec2, cover_h: f32) -> (egui
     )
 }
 
-/// Which part of a toolbar ([`toolbar`], [`app_bar`]) is asking for.
+/// Which part of an [`app_bar`] is asking for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Part {
-    /// [`toolbar`]: always visible (back button and title in the reader).
-    Main,
     /// Filters, sort and settings, laid out in [`group`]s: in the strip on wide windows, in a sheet on phones.
     More,
     /// [`app_bar`] on phones: the title (a heading, or a picker such as the browse source).
@@ -146,13 +144,18 @@ pub struct Bar {
 
 /// The Activity button at the right end of every app bar: the count and progress the app stored this frame;
 /// a click opens or closes the Activity panel.
-fn activity_button(ui: &mut egui::Ui) {
+pub fn activity_button(ui: &mut egui::Ui) {
     let (count, progress) = ui.data(|d| d.get_temp::<(usize, f32)>(egui::Id::NULL.with("activity"))).unwrap_or_default();
     let open_id = egui::Id::NULL.with("activity_open");
     let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
     if crate::widgets::activity_button(ui, count, progress, open).clicked() {
         ui.data_mut(|d| d.insert_temp(open_id, !open));
     }
+}
+
+/// A frameless 44 point button showing one glyph (phone bars).
+pub fn icon_button(ui: &mut egui::Ui, glyph: &str) -> egui::Response {
+    ui.add(egui::Button::new(egui::RichText::new(glyph).size(crate::theme::HEADING)).frame(false).min_size(egui::vec2(44.0, 44.0)))
 }
 
 /// A view's top bar: back, title, search, actions, options, then Activity at the right end. Wide windows: one
@@ -187,7 +190,7 @@ pub fn app_bar(ui: &mut egui::Ui, id: &str, spec: BarSpec, mut add: impl FnMut(&
     let sheet_id = ui.make_persistent_id(id).with("options_open");
     let mut searching = spec.search && ui.data(|d| d.get_temp::<bool>(search_id).unwrap_or(false));
     let mut open = ui.data(|d| d.get_temp::<bool>(sheet_id).unwrap_or(false));
-    let icon = |ui: &mut egui::Ui, glyph: &str| ui.add(egui::Button::new(egui::RichText::new(glyph).size(crate::theme::HEADING)).frame(false).min_size(egui::vec2(44.0, 44.0)));
+    let icon = icon_button;
     ui.horizontal(|ui| {
         ui.set_min_height(44.0);
         if searching {
@@ -258,49 +261,6 @@ pub fn overflow(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 /// A view's title in its app bar.
 pub fn title(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(egui::RichText::new(text).heading()).truncate());
-}
-
-/// A view's toolbar. `add` is called once per [`Part`]. Wide windows show both parts in one wrapped strip. Phones
-/// show `Main` with an "Options" button that opens `More` in a sheet, one labeled group per section.
-pub fn toolbar(ui: &mut egui::Ui, id: &str, mut add: impl FnMut(&mut egui::Ui, Part)) {
-    if !crate::compact(ui.ctx()) {
-        ui.horizontal_wrapped(|ui| {
-            add(ui, Part::Main);
-            add(ui, Part::More);
-        });
-        return;
-    }
-    let open_id = ui.make_persistent_id(id).with("options_open");
-    let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
-    ui.horizontal(|ui| {
-        // The button is laid out right to left first so `Main` gets whatever width is left.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Options").clicked() {
-                open = true;
-            }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                add(ui, Part::Main)
-            });
-        });
-    });
-    if open {
-        let screen = ui.ctx().content_rect();
-        let modal = egui::Modal::new(open_id.with("sheet")).show(ui.ctx(), |ui| {
-            ui.set_width((screen.width() - 48.0).min(480.0));
-            egui::ScrollArea::vertical()
-                .max_height(screen.height() * 0.7)
-                .show(ui, |ui| {
-                    add(ui, Part::More);
-                });
-            ui.add_space(8.0);
-            ui.vertical_centered_justified(|ui| ui.button("Done").clicked())
-                .inner
-        });
-        if modal.inner || modal.should_close() {
-            open = false;
-        }
-    }
-    ui.data_mut(|d| d.insert_temp(open_id, open));
 }
 
 /// One section of a toolbar's `More` part: inline after a separator in the wide strip, or a titled row of

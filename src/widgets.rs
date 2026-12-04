@@ -312,6 +312,23 @@ pub fn activity_button(ui: &mut egui::Ui, count: usize, progress: f32, open: boo
     resp.on_hover_text(if count > 0 { format!("Activity: {count} active") } else { "Activity".into() })
 }
 
+/// An on/off switch (label beside it is the caller's). The response is marked changed when flipped.
+pub fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(44.0, ui.spacing().interact_size.y), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let track = Rect::from_center_size(rect.center(), vec2(36.0, 20.0));
+        let t = ui.ctx().animate_bool(resp.id, *on);
+        let p = ui.painter();
+        p.rect(track, 10.0, if *on { theme::ACCENT } else { theme::RAISED }, Stroke::new(1.0, if resp.hovered() { theme::TEXT } else { theme::LINE }), egui::StrokeKind::Inside);
+        p.circle_filled(pos2(track.left() + 10.0 + 16.0 * t, track.center().y), 7.0, theme::TEXT);
+    }
+    resp
+}
+
 /// A small filled label on a cover.
 fn badge(painter: &egui::Painter, at: egui::Pos2, text: &str, fill: Color32) {
     let g = painter.layout_no_wrap(text.to_owned(), FontId::proportional(theme::SMALL), theme::ink_on(fill));
